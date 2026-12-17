@@ -58,6 +58,7 @@ def stage(destination):
         if not (assets / required).is_file():
             raise SystemExit(f"OpenBVE UI file missing: {source / required}")
     shutil.copyfile(ROOT / "crates/openbve-app/branding/ModernBVE-128.png", assets / "ModernBVE-128.png")
+    shutil.copyfile(ROOT / "crates/openbve-app/branding/ModernBVE.png", assets / "ModernBVE.png")
     readme = (ROOT / "README.md").read_text(encoding="utf-8")
     (destination / "README.md").write_text(
         readme.replace("crates/openbve-app/branding/", "assets/"), encoding="utf-8"

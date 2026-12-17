@@ -1,38 +1,65 @@
 name: Experimental desktop builds
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
   build:
-    name: Link on ${{ matrix.os }}
+    name: Package on ${{ matrix.os }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        os: [ubuntu-22.04, macos-15]
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: leezer3/OpenBVE
+          ref: '1.14.1.4'
+          path: target/upstream
+          persist-credentials: false
+          sparse-checkout: assets
       - name: Linux SDL2
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y libsdl2-dev
-      - name: macOS SDL2
+      - name: macOS SDL2 and MoltenVK
         if: runner.os == 'macOS'
         run: |
-          brew install sdl2
-          echo "LIBRARY_PATH=$(brew --prefix sdl2)/lib" >> "$GITHUB_ENV"
+          test "$(uname -m)" = arm64
+          brew install sdl2 molten-vk
       - name: Check packaging script syntax
         run: |
           bash -n scripts/package-linux.sh
           bash -n scripts/package-macos.sh
           python3 -m py_compile scripts/stage-unix-assets.py
-      - name: Compile and link the desktop application
+      - name: Build and package the desktop application
+        env:
+          OPENBVE_REFERENCE: ${{ github.workspace }}/target/upstream
         run: |
           rustup toolchain install stable --profile minimal
-          cargo +stable build --locked -p openbve-app
+          rustup default stable
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            bash scripts/package-macos.sh
+          else
+            bash scripts/package-linux.sh
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ModernBVE-${{ runner.os }}-${{ runner.arch }}
+          retention-days: 7
+          if-no-files-found: error
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/*.sha256

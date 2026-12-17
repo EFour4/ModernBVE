@@ -2,9 +2,12 @@
 
 ## ModernBVE v1.14.1.4rs beta 1
 
-First public Windows x64 beta. Git tag `v1.14.1.4rs-beta.1`, Cargo version `1.14.1-rs.4.beta.1`.
+First public beta. Git tag `v1.14.1.4rs-beta.1`, Cargo version `1.14.1-rs.4.beta.1`.
 
 ### Added
+
+- Updated orange ModernBVE icon and README artwork.
+- Experimental macOS Apple Silicon and Linux x86_64 builds using Vulkan and SDL2. Gameplay on these platforms remains untested. ATS plugins require Windows.
 
 - Classic route and train browser, localized menus, controls, review, route illustrations and HUD.
 - Native Vulkan 1.3, DX12 and DX11 rendering with optional hardware ray queries and raster lighting.

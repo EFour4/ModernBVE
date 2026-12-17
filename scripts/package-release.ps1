@@ -124,6 +124,7 @@ try {
     $assets = "$stage\assets"
     New-ReleaseDirectory $assets
     Copy-ReleaseFile "$root\crates\openbve-app\branding\ModernBVE-128.png" $assets
+    Copy-ReleaseFile "$root\crates\openbve-app\branding\ModernBVE.png" $assets
     $readme = [IO.File]::ReadAllText("$stage\README.md").Replace("crates/openbve-app/branding/", "assets/")
     [IO.File]::WriteAllText("$stage\README.md", $readme, $utf8)
     New-ReleaseDirectory "$assets\Compatibility"

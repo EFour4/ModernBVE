@@ -60,8 +60,12 @@ codesign --verify --strict "$app"
 (
     cd "$tmp"
     "$exe" --version
-    "$exe" --backend vulkan --rt off --headless-frames 1 --preview hud --dump-frame "$tmp/smoke.png"
-    test -s "$tmp/smoke.png"
+    if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+        echo "Hosted build checks packaging only. No Metal GPU smoke test."
+    else
+        "$exe" --backend vulkan --rt off --headless-frames 1 --preview hud --dump-frame "$tmp/smoke.png"
+        test -s "$tmp/smoke.png"
+    fi
     ditto -c -k --keepParent ModernBVE.app "$name.zip"
     shasum -a 256 "$name.zip" > "$name.zip.sha256"
 )

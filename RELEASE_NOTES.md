@@ -1,12 +1,22 @@
 # ModernBVE v1.14.1.4rs beta 1
 
-**Windows x64 public pre-release.** ModernBVE is an independent project unaffiliated with the OpenBVE team. Expect bugs, parser edge cases and driver-specific rendering issues. Please [report problems to ModernBVE](https://github.com/EFour4/ModernBVE/issues/new/choose), separately from upstream OpenBVE.
+**Beta 1 refresh.** This release includes the new orange ModernBVE logo, a Windows x64 build and experimental builds for Apple Silicon Macs and Linux x86_64. If you downloaded the first Windows ZIP, download its updated checksum as well.
+
+**macOS and Linux gameplay is untested.** The builds check startup with `--version`. Rendering, audio, gamepads and driving have not been verified on either platform. Windows ATS plugins are unavailable, so plugin-dependent cab displays, train protection and automatic driving may be missing.
+
+ModernBVE is an independent project unaffiliated with the OpenBVE team. Expect bugs, parser edge cases and driver-specific rendering issues. Please [report problems to ModernBVE](https://github.com/EFour4/ModernBVE/issues/new/choose), separately from upstream OpenBVE.
 
 ### Install
 
-Download `ModernBVE-v1.14.1.4rs-beta1-win64.zip` and its SHA-256 file. Verify the hash, extract the whole archive into a writable directory outside UserData and run `ModernBVE.exe`. The GitHub source archives do not contain the Windows build.
+Download the matching archive and its SHA-256 file. Verify the hash and extract the whole archive outside UserData. The GitHub source archives do not contain builds.
 
-Bring your own route and train. Set `MODERNBVE_CONTENT` to the folder containing Railway and Train if the launcher cannot find your installation. ModernBVE reads installed add-ons without modifying them. The x86 worker needs .NET Framework 4.8. Plugins receive temporary train copies and run with your permissions. Use trusted plugins only.
+- **Windows x64** — extract the `win64.zip` archive to a writable folder and run `ModernBVE.exe`.
+- **macOS Apple Silicon** — install `brew install sdl2 molten-vk` and extract `macos-arm64.zip`. The app is ad hoc signed and has not been notarized.
+- **Linux x86_64** — extract `linux-x86_64.tar.gz`. Install SDL2 and a Vulkan 1.3 driver for Wayland or X11.
+
+See [installation commands](https://github.com/EFour4/ModernBVE#experimental-macos-and-linux-ports) for macOS and Linux.
+
+Bring your own route and train. Set `MODERNBVE_CONTENT` to the folder containing Railway and Train if the launcher cannot find your installation. ModernBVE reads installed add-ons without modifying them. The Windows x86 worker needs .NET Framework 4.8. Plugins receive temporary train copies and run with your permissions. Use trusted plugins only.
 
 ### Try in this build
 
