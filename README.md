@@ -2,7 +2,7 @@
   <img src="crates/openbve-app/branding/ModernBVE.png" alt="ModernBVE logo" width="176" height="176">
 </p>
 
-# ModernBVE · v1.14.1.4rs beta 1
+# ModernBVE
 
 ModernBVE is an independent, native 64-bit Rust re-implementation of OpenBVE. It is not affiliated with or endorsed by the OpenBVE project. Drive existing routes with the classic launcher, a 120 Hz simulation and a choice of Vulkan 1.3, DirectX 12 or DirectX 11 on Windows.
 
