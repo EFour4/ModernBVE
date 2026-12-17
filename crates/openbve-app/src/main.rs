@@ -245,12 +245,36 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         let dat = read_train_dat(&file("train.dat")?, encoding("train"))
             .with_context(|| format!("loading train {}", folder.display()))?;
         let ext = file("extensions.cfg")?;
-        let consist = if ext.is_file() {
+        let mut consist = if ext.is_file() {
             read_extensions_cfg(&ext, encoding("train"), &dat)?
         } else {
             dat.consist()?
         };
-        let train = Train::with_consist(dat, consist.clone(), opts.start_position, 0.)?;
+        let xml = file("train.xml")?;
+        let supervision = if xml.is_file() {
+            let mut configured = consist.clone();
+            match configured.apply_train_xml(&xml, dat.cab.car) {
+                Ok(device) => {
+                    consist = configured;
+                    device
+                }
+                Err(error) => {
+                    plugin_warning = Some(format!("{}: {error}", xml.display()));
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        let mut train = Train::with_consist(dat, consist.clone(), opts.start_position, 0.)?;
+        if let Some(device) = supervision {
+            train.configure_supervision(device);
+        }
+        if let Some(path) = &opts.msts_engine {
+            let steam = openbve_formats::train::SteamEquipment::read(path)
+                .with_context(|| format!("reading steam equipment {}", path.display()))?;
+            train.fit_cylinder_cocks(steam.automatic);
+        }
         let plugin = if !opts.no_plugins && file("ats.cfg")?.is_file() {
             if cfg!(windows) {
                 Some(safety::Safety::load(folder, train.specification())?)
@@ -395,6 +419,12 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    if args == ["--help"] {
+        println!(
+            "{MODERNBVE_VERSION_DISPLAY}\nModernBVE [/route=<route file>] [/train=<BVE train folder>] [--backend vulkan|dx12|dx11] [--rt auto|on|off]\n  --msts-engine <steam.eng>  Add cylinder-cock controls from a text SIMISA steam engine to the specified /train. Uses BVE train.dat physics. Does not load .con consists, MSTS models or sounds."
+        );
+        return Ok(());
+    }
     if args == ["--version"] {
         println!(
             "{MODERNBVE_VERSION_DISPLAY} ({}-{})",

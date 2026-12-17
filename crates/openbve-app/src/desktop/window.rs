@@ -85,6 +85,7 @@ struct Simulator<'a> {
     input: Bindings,
     camera: Camera,
     mouse_grab: bool,
+    ui_scale: crate::ui::ScaleChoice,
     mouse_delta: [f64; 2],
     loaded: bool,
     next: crate::Next,
@@ -117,6 +118,10 @@ impl Simulator<'_> {
             Command::Ats => self.engine.ui.ats_debug ^= true,
             Command::Backface => self.engine.ui.toggle_backface(),
             Command::RouteInfo => self.engine.ui.route_info.cycle(),
+            Command::SwitchMenu => self.engine.toggle_switch_map()?,
+            Command::Menu(_) if self.engine.ui.switch_map.is_some() => {
+                self.engine.ui.switch_map = None
+            }
             Command::Menu(key) => {
                 use crate::overlay::Menu;
                 use winit::keyboard::KeyCode::{Enter, Escape, NumpadEnter};
@@ -327,6 +332,29 @@ impl Simulator<'_> {
                     self.execute(event_loop, command)?;
                 }
             }
+            WindowEvent::CursorMoved { position, .. } if self.engine.ui.switch_map.is_some() => {
+                if let (Some(window), Some(map)) = (&self.window, &mut self.engine.ui.switch_map) {
+                    let scale = self
+                        .ui_scale
+                        .resolve(window.scale_factor())
+                        .fit(window.inner_size().into(), [400, 225]);
+                    map.pointer = scale.pointer([position.x, position.y]);
+                }
+            }
+            WindowEvent::MouseInput {
+                button: winit::event::MouseButton::Left,
+                state: winit::event::ElementState::Pressed,
+                ..
+            } if self.engine.ui.switch_map.is_some() => {
+                if let Some(window) = &self.window {
+                    let extent = window.inner_size().into();
+                    let scale = self
+                        .ui_scale
+                        .resolve(window.scale_factor())
+                        .fit(extent, [400, 225]);
+                    self.engine.switch_click(scale.extent(extent), None);
+                }
+            }
             WindowEvent::MouseInput {
                 button: winit::event::MouseButton::Right,
                 state: winit::event::ElementState::Pressed,
@@ -340,6 +368,10 @@ impl Simulator<'_> {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y.signum() as i32,
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y.signum() as i32,
                 };
+                if self.engine.ui.switch_map.is_some() {
+                    self.engine.switch_click([0, 0], Some(sign > 0));
+                    return Ok(());
+                }
                 if self.engine.ui.menu == crate::overlay::Menu::Assign {
                     return Ok(());
                 }
@@ -491,6 +523,7 @@ pub(super) fn run(
         .unwrap_or(120);
     engine.start_trial()?;
     let mut simulator = Simulator {
+        ui_scale: crate::ui::ScaleChoice::read(&preferences),
         frame_log: if preferences.get("quality", "frameLog") == Some("true") {
             use std::io::Write;
             let mut out = std::io::BufWriter::new(std::fs::File::create(

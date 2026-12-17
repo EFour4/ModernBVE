@@ -1,0 +1,20 @@
+<openBVE>
+  <Train>
+    <Car/>
+    <Coupler>
+      <Minimum>0.2</Minimum>
+      <Maximum>0.35</Maximum>
+      <CanUncouple>false</CanUncouple>
+    </Coupler>
+    <Car>driver.xml</Car>
+    <Coupler>
+      <Minimum>0.25</Minimum>
+      <Maximum>0.25</Maximum>
+      <CanUncouple>1</CanUncouple>
+      <UncouplingBehaviour>ReleasedUncoupledConsist</UncouplingBehaviour>
+    </Coupler>
+    <Car/>
+    <Car/>
+    <Car/>
+  </Train>
+</openBVE>

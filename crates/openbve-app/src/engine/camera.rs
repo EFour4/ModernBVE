@@ -401,7 +401,7 @@ impl Engine<'_> {
         alpha: f64,
         mode: Camera,
     ) -> Result<(Pose, f64)> {
-        let mut pose = crate::scene::eye(self.route, train, mode, self.car, self.anchor, alpha)?;
+        let mut pose = crate::scene::eye(&self.world, train, mode, self.car, self.anchor, alpha)?;
         let mut view = self.rig.saved[mode as usize];
         if self.lookahead && mode == Camera::Cab {
             let cab = train.specification().cab;
@@ -412,8 +412,8 @@ impl Engine<'_> {
                 .0;
             let distance = 20. + 3. * (train.speed().max(0.).hypot(1.) - 1.);
             let ahead = self
-                .route
-                .track
+                .world
+                .track_at(center + distance)
                 .follow(TrackDistance(center + distance), false)?
                 .position;
             let direction =
@@ -441,7 +441,11 @@ impl Engine<'_> {
                 .render(CarIndex(0), alpha)
                 .context("missing front car")?
                 .position;
-            let (at, _) = self.route.track.follow(head, false)?.banked_pose();
+            let (at, _) = self
+                .world
+                .track_at(head.0)
+                .follow(head, false)?
+                .banked_pose();
             let direction =
                 at.0 + DVec3::Y * (train.specification().car.height * 0.75) - pose.position.0;
             if let Some(frame) = Orientation64::from_direction_up(direction, DVec3::Y) {

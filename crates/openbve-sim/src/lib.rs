@@ -2,6 +2,8 @@
 //! forces newtons and angles radians. Position is the front of the first car.
 #![forbid(unsafe_code)]
 
+mod auxiliary;
+pub use auxiliary::SupervisionState;
 pub mod brakes;
 mod couplers;
 mod dynamics;
@@ -57,6 +59,8 @@ pub struct Controls {
     pub direction: Direction,
     pub power: u32,
     pub brake: u32,
+    /// HoldBrakeHandle is separate from service brake notches.
+    pub hold: bool,
     pub emergency: bool,
 }
 
@@ -73,6 +77,9 @@ pub struct RenderState {
 
 #[derive(Debug)]
 pub struct Train {
+    reverse_route: bool,
+    has_driver_cab: bool,
+    auxiliary: auxiliary::Equipment,
     dat: TrainDat,
     cars: Vec<Car>,
     length: f64,
@@ -124,6 +131,9 @@ impl Train {
             cars.push(Car::new(&dat, spec, i, offset, position, speed));
         }
         Ok(Self {
+            has_driver_cab: true,
+            reverse_route: false,
+            auxiliary: Default::default(),
             dat,
             cars,
             length,
@@ -246,6 +256,7 @@ impl Train {
         }
         self.move_cars();
         self.step_count = self.step_count.saturating_add(1);
+        let controls = self.monitor(controls, controls, false);
         self.integrate(controls, self.step_count as f64 * STEP);
     }
 
@@ -265,7 +276,8 @@ impl Train {
             &self.dat.delays.power,
             self.dat.handles.reduce_steps,
         );
-        if !self.doors.secured() || controls.emergency {
+        controls.hold &= self.dat.devices.hold_brake && controls.brake == 0 && !controls.emergency;
+        if !self.doors.secured() || controls.emergency || controls.hold {
             controls.power = 0;
         }
         if controls.emergency {

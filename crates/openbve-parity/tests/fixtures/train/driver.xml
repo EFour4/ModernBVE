@@ -1,0 +1,8 @@
+<openBVE>
+  <Car>
+    <DriverSupervisionDevice>
+      <Type>ApplyBrake</Type>
+      <InterventionTime>21</InterventionTime>
+    </DriverSupervisionDevice>
+  </Car>
+</openBVE>

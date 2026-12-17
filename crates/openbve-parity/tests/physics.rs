@@ -88,6 +88,7 @@ fn compare(
     // Same charged equipment and car. Swap the valve and handle for the
     // two service applications below the electric brake control speed.
     match name {
+        "hold" => dat.devices.hold_brake = true,
         "constant" => dat.devices.constant_speed = true,
         "automatic" => {
             dat.brake.system = BrakeSystem::AutomaticAir;
@@ -104,8 +105,9 @@ fn compare(
         _ => 0,
     };
     let braking = brake > 0;
-    let controls = Controls {
+    let mut controls = Controls {
         power: u32::from(matches!(name, "power" | "slip" | "constant")),
+        hold: false,
         brake,
         emergency: name == "emergency",
         direction: Direction::Forward,
@@ -148,6 +150,7 @@ fn compare(
         assert!(when > tick && when <= final_tick);
         while tick < when {
             train.set_constant_speed(name == "constant" && (120..420).contains(&tick));
+            controls.hold = name == "hold" && (120..840).contains(&tick);
             if braking {
                 assert!(train.speed() > 0., "{name} stopped early at tick {tick}");
             }
@@ -185,6 +188,11 @@ fn compare(
         assert_eq!(train.speed(), 0.);
     }
     Ok(())
+}
+
+#[test]
+fn downhill_hold_below_regenerative_control_speed_and_release() -> TestResult {
+    compare("hold", 5., -0.03 / 0.03_f64.hypot(1.), 1., 960)
 }
 
 #[test]

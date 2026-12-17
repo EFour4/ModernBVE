@@ -1,6 +1,9 @@
 //! Win32 audio playback and gamepad polling.
 use crate::{Result, RhiError};
 use windows::Win32::{Media::Audio::*, System::Com::*};
+#[path = "microphone.rs"]
+mod microphone;
+pub use microphone::MonoInput;
 
 /// Enumerate mounted drive letters without opening removable or network volumes.
 pub fn drive_roots() -> impl Iterator<Item = std::path::PathBuf> {

@@ -84,7 +84,7 @@ abstract class Brake {
     protected BrakeType BrakeType = BrakeType.Main;
     protected EletropneumaticBrakeType electropneumaticBrakeType = EletropneumaticBrakeType.DelayFillingControl;
     int MotorBrakeNotch = int.MaxValue, lastHandlePosition = 0;
-    protected double motorDeceleration = Math.Sqrt(7.2 * Car.Kmh * (4.5 * Car.Kmh));
+    public double motorDeceleration = Math.Sqrt(7.2 * Car.Kmh * (4.5 * Car.Kmh));
     double motorDecelerationDelayUp = 0, motorDecelerationDelayDown = 0;
     double motorDecelerationDelayTimer, lastMotorDeceleration = 0;
     protected Sound airSound, AirZero = new Sound(), AirHigh = new Sound(), Air = new Sound();
@@ -149,6 +149,12 @@ class CarConstSpeed {
     const double UpdateInterval = 0.5;
     /*ConstantSpeed*/
 }
+class CarHoldBrake {
+    public Car Car;
+    double CurrentDecelerationOutput, NextUpdateTime;
+    const double UpdateInterval = 0.5;
+    /*HoldBrake*/
+}
 class SafetySystems {
     public CarConstSpeed Device;
     public bool TryGetTypedValue(SafetySystem key, out CarConstSpeed value) { value = Device; return value != null; }
@@ -193,6 +199,7 @@ class Car {
                       double slope = 0, double frontAdhesion = 1) {
         const double dt = 1.0 / 120;
         Car car = new Car { CurrentSpeed = speed, PerceivedSpeed = speed };
+        var hold = new CarHoldBrake { Car = car };
         if (name == "constant") car.SafetySystems.Device = new CarConstSpeed { baseCar = car };
         car.TractionModel = new Motor { BaseCar = car };
         car.FrontAxle = new Axle(car, slope, frontAdhesion);
@@ -210,10 +217,12 @@ class Car {
             distance += car.CurrentSpeed * dt;
             TrainManagerBase.currentHost.InGameTime = tick * dt;
             handle.Update(dt);
-            // Train/BrakeSystem.cs:204-220, single main brake, forward reverser.
+            // Train/BrakeSystem.cs:204-223, single main brake, forward reverser.
             air.Update(dt, car.CurrentSpeed, handle, out double pneumatic);
             double motor = !(air is AutomaticBrake) && Math.Abs(car.CurrentSpeed) >= air.BrakeControlSpeed && !emergency
                 ? air.CurrentMotorDeceleration(dt, handle) : 0;
+            car.HoldBrake.Actual = name == "hold" && tick > 120 && tick <= 840;
+            hold.Update(ref motor, car.HoldBrake.Actual);
             car.CurrentConstSpeed = name == "constant" && tick > 120 && tick <= 420;
             car.UpdateSpeed(dt, motor, pneumatic, out double next);
             car.Acceleration = (next - car.CurrentSpeed) / dt;
@@ -242,6 +251,8 @@ class Car {
             Trace(output, "emergency", 25, 6000, brake: 1, emergency: true);
             Trace(output, "automatic", 9, 3600, brake: 2);
             Trace(output, "straight", 9, 3600, brake: 1);
+            // Coast below the electric brake control speed, apply hold for six seconds and release.
+            Trace(output, "hold", 5, 960, slope: -0.03 / Math.Sqrt(1 + 0.03 * 0.03));
         }
     }
 }

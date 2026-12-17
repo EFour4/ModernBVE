@@ -1,6 +1,6 @@
 //! Station stop markers, dwell and side-specific door interlocks.
 use super::*;
-use openbve_formats::route::{Side, Station, StationType, Stop, StopMode};
+use openbve_formats::route::{RailId, Side, Station, StationType, Stop, StopMode};
 use openbve_formats::train::DoorMode;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -11,7 +11,7 @@ pub enum StationState {
     Missed(usize),
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct Doors {
     fraction: [f64; 2],
     target: [bool; 2],
@@ -74,10 +74,10 @@ impl Doors {
 
 // RouteStation.GetStopIndex scans backwards. Its all-cars slot holds the
 // current longer-train candidate, with the final marker as the fallback.
-fn marker(station: &Station, cars: usize) -> Option<&Stop> {
+fn marker(station: &Station, cars: usize, rail: RailId) -> Option<&Stop> {
     let mut longer: Option<&Stop> = None;
     let mut all = None;
-    for stop in station.stops.iter().rev().filter(|s| s.rail.0 == 0) {
+    for stop in station.stops.iter().rev().filter(|s| s.rail == rail) {
         if stop.cars == cars as i32 {
             return Some(stop);
         }
@@ -89,12 +89,21 @@ fn marker(station: &Station, cars: usize) -> Option<&Stop> {
         }
     }
     all.or(longer)
-        .or_else(|| station.stops.last().filter(|s| s.rail.0 == 0))
+        .or_else(|| station.stops.last().filter(|s| s.rail == rail))
 }
 
 impl Train {
+    pub fn front_rail(&self) -> RailId {
+        // TrainBase.TrainMovement.FrontCarTrackIndex uses route direction,
+        // not the current sign of velocity or reverser handle.
+        if self.reverse_route {
+            self.cars.last().map_or(RailId(0), |c| c.followers[1].rail)
+        } else {
+            self.cars.first().map_or(RailId(0), |c| c.followers[0].rail)
+        }
+    }
     pub fn station_stop<'a>(&self, station: &'a Station) -> Option<&'a Stop> {
-        marker(station, self.cars.len())
+        marker(station, self.cars.len(), self.front_rail())
     }
     pub(super) fn jump_to(&mut self, station: usize, target: &Station, position: TrackDistance) {
         self.front = position;
@@ -136,7 +145,7 @@ impl Train {
                 if !call || s.dummy {
                     return None;
                 }
-                Some((i, s, marker(s, self.cars.len())?))
+                Some((i, s, self.station_stop(s)?))
             })
     }
     pub(super) fn service(&mut self, stations: &[Station], time: f64, ai: bool) {

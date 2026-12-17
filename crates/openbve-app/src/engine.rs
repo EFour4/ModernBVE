@@ -14,14 +14,39 @@ use openbve_sim::{Controls, Direction, Driver, HZ, StationState, Train, TrainId,
 
 // TrainManager/Handles/CabHandles.cs. Cross neutral one notch at a time.
 // The driver handle is independent of any restriction applied by ATS.
-pub(crate) fn step_single(c: &mut Controls, action: Action, power: u32, brake: u32) {
+pub(crate) fn step_single(
+    c: &mut Controls,
+    action: Action,
+    power: u32,
+    brake: u32,
+    has_hold: bool,
+) {
     use Action::*;
     match action {
         BrakeUp | Neutral if c.power > 0 => c.power -= 1,
-        PowerUp | Neutral if c.emergency => c.emergency = false,
-        PowerUp | Neutral if c.brake > 0 => c.brake -= 1,
+        PowerUp | Neutral | BrakeDown if c.emergency => c.emergency = false,
+        PowerUp | Neutral | BrakeDown if c.brake > 0 => {
+            c.brake -= 1;
+            c.hold = has_hold && c.brake == 0;
+        }
+        PowerUp | Neutral | BrakeDown if c.hold => c.hold = false,
         PowerUp => c.power = c.power.saturating_add(1).min(power),
-        BrakeUp => c.brake = c.brake.saturating_add(1).min(brake),
+        BrakeUp if has_hold && c.brake == 0 && !c.hold && !c.emergency => c.hold = true,
+        BrakeUp if !c.emergency => {
+            c.hold = false;
+            c.brake = c.brake.saturating_add(1).min(brake);
+        }
+        HoldBrake if has_hold && !c.emergency && c.brake <= 1 => {
+            c.power = 0;
+            c.brake = 0;
+            c.hold = true;
+        }
+        Emergency => {
+            c.hold = false;
+            c.power = 0;
+            c.brake = brake;
+            c.emergency = true;
+        }
         _ => {}
     }
 }
@@ -43,6 +68,12 @@ pub enum Action {
     PowerDown,
     BrakeUp,
     BrakeDown,
+    HoldBrake,
+    CylinderCocks,
+    DriverSupervision(bool),
+    HandleReleased { power: bool },
+    PlayMicSounds,
+    Uncouple(openbve_sim::CouplerEnd),
     LocoBrake(i32),
     Emergency,
     Forward,
@@ -226,15 +257,53 @@ impl<'a> Engine<'a> {
             .is_some_and(|p| p.disable_time_acceleration);
         self.ui.toggle_fast(self.time_factor, inhibited);
     }
+    pub fn toggle_switch_map(&mut self) -> Result<()> {
+        if self.ui.switch_map.take().is_none() {
+            let t = self.train()?;
+            let front = t
+                .render(openbve_formats::train::CarIndex(0), 1.)
+                .context("missing front axle")?
+                .position
+                .0
+                + t.cars()[0].axle_offsets()[1];
+            let center = if self.camera == Camera::Track {
+                self.anchor
+            } else {
+                front
+            };
+            self.ui.switch_map = Some(crate::overlay::switches::Dialog::new(
+                self.route,
+                &self.world,
+                front,
+                center,
+            ));
+        }
+        Ok(())
+    }
+    pub fn switch_click(&mut self, size: [i32; 2], wheel: Option<bool>) {
+        use crate::overlay::switches::Hit;
+        if let Some(map) = self.ui.switch_map.as_mut()
+            && let Some(hit) = wheel.map(Hit::Zoom).or_else(|| map.hit(&self.world, size))
+            && map.activate(self.route, &mut self.world, hit)
+        {
+            self.ui.switch_map = None;
+        }
+    }
     pub fn input(&mut self, action: Action) -> Result<()> {
         use Action::*;
         let dat = self.train()?.specification();
         let single = self.is_single();
-        let hold = u32::from(dat.devices.hold_brake);
+        let has_hold = dat.devices.hold_brake;
         let (power, brake) = (
             dat.handles.driver_power.min(dat.handles.power),
             brake_limit(dat).min(dat.handles.driver_brake),
         );
+        if !single && matches!(action, PowerUp | PowerDown | BrakeUp | BrakeDown) {
+            self.world
+                .train_mut(self.id)
+                .context("missing train")?
+                .supervision_handle(matches!(action, PowerUp | PowerDown));
+        }
         let c = &mut self.controls;
         match action {
             PowerAxis(_) | BrakeAxis(_) | SingleAxis(_) | ReverserAxis(_) if self.automatic => {}
@@ -254,10 +323,11 @@ impl<'a> Engine<'a> {
                 let signed = f64::from(v) / 32767.;
                 let combined = matches!(action, SingleAxis(_));
                 let b = if combined { -signed } else { signed };
-                let requested = ((b * (f64::from(brake) + 1. + f64::from(hold))).round_ties_even()
-                    as u32)
-                    .saturating_sub(hold);
-                if requested <= brake || self.axis_emergency {
+                let notch =
+                    (b * (f64::from(brake) + 1. + f64::from(has_hold))).round_ties_even() as u32;
+                let requested = notch.saturating_sub(u32::from(has_hold));
+                if requested <= brake || self.axis_emergency || (!combined && has_hold) {
+                    c.hold = has_hold && notch == 1;
                     c.emergency = requested > brake;
                     c.brake = requested.min(brake);
                     if combined {
@@ -309,6 +379,42 @@ impl<'a> Engine<'a> {
                 self.ui.scroll = 0;
             }
             ToggleMute => self.audio.muted = !self.audio.muted,
+            PlayMicSounds => self.audio.toggle_mic(),
+            HandleReleased { power } => self
+                .world
+                .train_mut(self.id)
+                .context("missing train")?
+                .supervision_handle(power),
+            CylinderCocks => self
+                .world
+                .train_mut(self.id)
+                .context("missing train")?
+                .toggle_cylinder_cocks(),
+            DriverSupervision(down) => self
+                .world
+                .train_mut(self.id)
+                .context("missing train")?
+                .driver_supervision(down),
+            Uncouple(end) => {
+                let selected = self.car;
+                let result = (self.camera == crate::Camera::Exterior).then(|| {
+                    if !self.automatic {
+                        self.world
+                            .set_driver(self.id, Driver::Manual(self.controls));
+                    }
+                    self.world
+                        .uncouple(self.id, openbve_formats::train::CarIndex(selected), end)
+                });
+                if let Some(Ok(car)) = result {
+                    self.car = car.0;
+                    self.audio.uncouple(end);
+                    if let Some(Driver::Manual(controls)) = self.world.driver(self.id) {
+                        self.controls = controls;
+                    }
+                }
+                self.ui
+                    .uncouple_notice(selected, end, result.map(|r| r.map(|_| ())));
+            }
             ToggleConstantSpeed => {
                 let train = self
                     .world
@@ -390,21 +496,22 @@ impl<'a> Engine<'a> {
                     self.automatic = false;
                 }
                 match action {
-                    PowerUp | BrakeUp | Neutral if single => step_single(c, action, power, brake),
+                    PowerUp | BrakeUp | BrakeDown | Neutral | HoldBrake if single => {
+                        step_single(c, action, power, brake, has_hold)
+                    }
                     PowerUp if !c.emergency && c.brake == 0 => {
                         c.power = c.power.saturating_add(1).min(power)
                     }
                     PowerDown => c.power = c.power.saturating_sub(1),
-                    BrakeUp => {
-                        c.power = 0;
-                        c.brake = c.brake.saturating_add(1).min(brake);
-                    }
-                    BrakeDown if c.emergency => c.emergency = false,
-                    BrakeDown => c.brake = c.brake.saturating_sub(1),
-                    Emergency => {
-                        c.power = 0;
-                        c.brake = brake;
-                        c.emergency = true;
+                    BrakeUp | BrakeDown | Emergency | HoldBrake => {
+                        if action == BrakeUp {
+                            c.power = 0;
+                        }
+                        let prior = c.power;
+                        step_single(c, action, power, brake, has_hold);
+                        if action == HoldBrake {
+                            c.power = prior;
+                        }
                     }
                     Forward if c.power == 0 => {
                         c.direction = if c.direction == Direction::Reverse {
@@ -501,6 +608,7 @@ impl<'a> Engine<'a> {
             }
         }
         let t = self.world.train(self.id).context("missing player train")?;
+        self.actual = t.supervised_controls(self.actual);
         if let StationState::Completed(station) = t.station()
             && self.ui.boarding_complete.is_none_or(|(i, _)| i != station)
         {
@@ -522,13 +630,14 @@ impl<'a> Engine<'a> {
             && self.world.ticks().is_multiple_of(12)
         {
             crate::scene::trace_motion(
-                self.route,
+                &self.world,
                 t,
                 self.world.ticks(),
                 self.display.has_animated_cab(),
                 eye,
             )?;
         }
+        self.audio.set_interior(self.camera == Camera::Cab);
         self.audio.tick(t, self.route, eye.position.0)?;
         Ok(())
     }
@@ -603,10 +712,22 @@ impl<'a> Engine<'a> {
                 self.controls.direction,
                 self.controls.power,
                 self.controls.brake,
-                if self.controls.emergency { "EB" } else { "" },
+                if self.controls.emergency {
+                    "EB"
+                } else if self.controls.hold {
+                    "HLD"
+                } else {
+                    ""
+                },
                 c.power,
                 c.brake,
-                if c.emergency { "EB" } else { "" },
+                if c.emergency {
+                    "EB"
+                } else if c.hold {
+                    "HLD"
+                } else {
+                    ""
+                },
                 self.world.ticks()
             ),
             format!(
@@ -675,7 +796,17 @@ impl<'a> Engine<'a> {
         if let Some(kind @ ("departure" | "hmi" | "drm" | "motion")) = preview {
             return self.departure(dump.context("missing PNG output")?, kind);
         }
-        self.input(Action::ToggleAi)?;
+        if preview == Some("hold") {
+            anyhow::ensure!(
+                self.is_single() && self.train()?.specification().devices.hold_brake,
+                "hold preview requires a single-handle train fitted with a hold brake"
+            );
+            self.controls = Controls::default();
+            self.input(Action::BrakeUp)?;
+            anyhow::ensure!(self.controls.hold, "combined handle did not enter hold");
+        } else {
+            self.input(Action::ToggleAi)?;
+        }
         match preview {
             Some("ats") => self.ui.ats_debug = true,
             Some("instruments") => {
@@ -724,6 +855,9 @@ impl<'a> Engine<'a> {
             }
             self.ui.elapsed = frame as f64 / f64::from(hz);
             self.remainder = (target % u128::from(hz)) as f64 / f64::from(hz);
+            if frame == n && preview == Some("switches") {
+                self.toggle_switch_map()?;
+            }
             let start = profile.then(std::time::Instant::now);
             let view = self.view(if preview.is_some() && frame == n {
                 Output::Composited

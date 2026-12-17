@@ -36,6 +36,32 @@ impl Default for Emitter {
     }
 }
 
+impl Emitter {
+    /// Inverse distance attenuation and equal-power panning, shared by
+    /// recorded clips and the live Track.MicSound monitor.
+    pub fn stereo_gain(self, listener: Listener, level: f64) -> [f32; 2] {
+        if self.radius <= 0. || !level.is_finite() {
+            return [0.; 2];
+        }
+        let offset = self.position - listener.position;
+        let d = offset.length() / self.radius;
+        let gain = level
+            * if d < 2. {
+                1. - d * d * (4. - d) / 16.
+            } else {
+                1. / d
+            };
+        let pan = offset
+            .normalize_or_zero()
+            .dot(listener.right.normalize_or_zero())
+            .clamp(-1., 1.);
+        [
+            (gain * ((1. - pan) * 0.5).sqrt()) as f32,
+            (gain * ((1. + pan) * 0.5).sqrt()) as f32,
+        ]
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Playback {
     pub pitch: f64,
@@ -73,22 +99,16 @@ impl Voice {
         let step = self.playback.pitch * self.clip.rate() as f64 / rate as f64
             * radial(listener.velocity)
             / radial(source.velocity);
-        // OpenBVE/Audio/Sounds.Update.cs inverse distance model.
-        let d = offset.length() / source.radius;
-        let gain = self.playback.gain
-            * if d < 2. {
-                1. - d * d * (4. - d) / 16.
-            } else {
-                1. / d
-            };
-        if !step.is_finite() || step <= 0. || !gain.is_finite() || source.radius <= 0. || c <= 0. {
+        let [left, right] = source.stereo_gain(listener, self.playback.gain);
+        if !step.is_finite()
+            || step <= 0.
+            || !left.is_finite()
+            || !right.is_finite()
+            || source.radius <= 0.
+            || c <= 0.
+        {
             return;
         }
-        let pan = direction
-            .dot(listener.right.normalize_or_zero())
-            .clamp(-1., 1.);
-        let left = (gain * ((1. - pan) * 0.5).sqrt()) as f32;
-        let right = (gain * ((1. + pan) * 0.5).sqrt()) as f32;
         let samples = self.clip.samples();
         for frame in out {
             let i = self.cursor as usize;

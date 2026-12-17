@@ -3,6 +3,7 @@
 //! See Plugins/Formats.OpenBve/CFG/ConfigFile.cs and Block.cs.
 mod panel;
 mod sound;
+mod supervision;
 use crate::{
     FormatError, ResolvedAssetPath,
     encoding::{TextEncoding, read_text},
@@ -11,6 +12,7 @@ use crate::{
 pub use panel::*;
 pub use sound::*;
 use std::{collections::BTreeMap, path::Path};
+pub use supervision::*;
 
 /// Normalized values plus complete source rows (including duplicates).
 #[derive(Default, Debug, Clone)]

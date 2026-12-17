@@ -924,6 +924,99 @@ impl Playback {
 mod tests {
     use super::*;
     #[test]
+    fn mixed_xml_uncoupling_checks_the_joint_but_uses_the_retained_tail() -> Result<()> {
+        use openbve_formats::train::CarIndex;
+        use openbve_sim::{Controls, CouplerEnd, Driver, Train, World};
+        let folder = tempfile::tempdir()?;
+        let file = folder.path().join("train.xml");
+        std::fs::write(
+            &file,
+            "<openBVE><Train><Car/><Coupler><CanUncouple>true</CanUncouple><UncouplingBehaviour>ReleasedUncoupledConsist</UncouplingBehaviour></Coupler><Car/><Coupler><CanUncouple>false</CanUncouple></Coupler><Car/></Train></openBVE>",
+        )?;
+        let route = crate::demo_route()?;
+        for (end, selected, emergency) in
+            [(CouplerEnd::Front, 1, true), (CouplerEnd::Rear, 0, false)]
+        {
+            let mut dat = crate::demo_train()?;
+            dat.car.motors = 1;
+            dat.car.trailers = 2;
+            let mut consist = dat.consist()?;
+            consist.apply_train_xml(&file, dat.cab.car)?;
+            let mut world = World::new(&route);
+            let id = world.add(
+                Train::with_consist(dat, consist, 180., 0.)?,
+                Driver::Manual(Controls::default()),
+            );
+            world.uncouple(id, CarIndex(selected), end)?;
+            let (_, brake) = world.detached(id).next().context("detached cars")?;
+            assert_eq!(brake.emergency, emergency);
+        }
+        Ok(())
+    }
+    #[test]
+    fn uncoupled_stock_keeps_original_models_without_the_player_plugin() -> Result<()> {
+        use openbve_formats::train::{CarIndex, read_extensions_cfg};
+        use openbve_sim::{Controls, CouplerEnd, Driver, Train, World};
+        let folder = tempfile::tempdir()?;
+        let root = folder.path();
+        let ext = root.join("extensions.cfg");
+        std::fs::write(
+            &ext,
+            "[Car0]\nObject=head.animated\n[Car1]\nObject=tail.csv",
+        )?;
+        std::fs::write(
+            root.join("head.animated"),
+            "[Object]\nStates=idle.csv,active.csv\nStateFunction=if[playertrain | pluginstate[1],1,0]",
+        )?;
+        for (name, color) in [("idle", 40), ("active", 100), ("tail", 170)] {
+            std::fs::write(
+                root.join(format!("{name}.csv")),
+                format!("CreateMeshBuilder\nCube,1,2,3\nSetColor,{color},0,0"),
+            )?;
+        }
+        let mut dat = crate::demo_train()?;
+        dat.car.motors = 1;
+        dat.car.trailers = 1;
+        let consist = read_extensions_cfg(&ext, None, &dat)?;
+        let train = Train::with_consist(dat, consist.clone(), 180., 0.)?;
+        let route = crate::demo_route()?;
+        let mut world = World::new(&route);
+        let id = world.add(train, Driver::Manual(Controls::default()));
+        world.uncouple(id, CarIndex(1), CouplerEnd::Front)?;
+        let (static_cars, controls) = world.detached(id).next().context("detached car")?;
+        let player = world.train(id).context("player train")?;
+        let pose = Pose {
+            position: WorldPos64(DVec3::ZERO),
+            orientation: Orientation64::IDENTITY,
+        };
+        let ctx = Inputs {
+            train: Some(player),
+            panel: Some(&[0, 1]),
+            cars: 1,
+            ..Default::default()
+        };
+        let mut cache = PageCache::default();
+        for _ in 0..2 {
+            let mut assets = Assets::default();
+            assets.reuse_sources(cache, 16 << 20);
+            let _atlas = assets.begin_page(Some(&consist));
+            cache = assets.finish_sources();
+            let playback = assets.playback();
+            for (group, host, red) in [
+                (player, ctx, 170),
+                (static_cars, ctx.detached(static_cars, controls), 40),
+            ] {
+                let source = group.cars()[0].source_index().0;
+                let draws = playback
+                    .car(source, pose, pose, &host)?
+                    .context("car model")?;
+                assert_eq!(draws.first().context("body draw")?.color[0], red);
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn returning_to_a_car_refreshes_the_over_door_display_on_its_first_frame() -> Result<()> {
         let folder = tempfile::tempdir()?;
         let path = folder.path();

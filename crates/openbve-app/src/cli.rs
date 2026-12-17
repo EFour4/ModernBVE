@@ -112,6 +112,29 @@ mod tests {
     }
 
     #[test]
+    fn steam_metadata_requires_explicit_train_and_does_not_leak_to_next_session() -> Result<()> {
+        for args in [
+            vec!["--msts-engine", "steam.eng"],
+            vec!["/train=train", "--msts-engine", "steam.con"],
+        ] {
+            assert!(Options::parse(args.into_iter().map(OsString::from)).is_err());
+        }
+        let o = Options::parse(
+            [
+                "--msts-engine",
+                "Steam engines/Driver.ENG",
+                "/train=BVE train",
+            ]
+            .map(OsString::from),
+        )?;
+        assert_eq!(
+            o.msts_engine,
+            Some(PathBuf::from("Steam engines/Driver.ENG"))
+        );
+        assert!(o.session_flags().msts_engine.is_none());
+        Ok(())
+    }
+    #[test]
     fn gpu_flags_and_dump_select_a_single_headless_frame() -> Result<()> {
         let opts = Options::parse(
             [
@@ -225,6 +248,7 @@ pub struct Options {
     pub preview: Option<String>,
     pub explicit_start: bool,
     pub train: Option<PathBuf>,
+    pub msts_engine: Option<PathBuf>,
     pub backend: Option<Backend>,
     pub rt: RtMode,
     pub graphics: Option<Graphics>,
@@ -381,6 +405,15 @@ impl Options {
                     .with_context(|| format!("missing value for {flag}"))
             };
             match flag {
+                "--msts-engine" => {
+                    let path = PathBuf::from(value()?);
+                    ensure!(
+                        path.extension()
+                            .is_some_and(|e| e.eq_ignore_ascii_case("eng")),
+                        "--msts-engine requires a text SIMISA steam .eng file"
+                    );
+                    out.msts_engine = Some(path);
+                }
                 "--upscaler" => out.upscale = Some(value()?),
                 "--ray-reconstruction" => {
                     out.rr = Some(match value()?.as_str() {
@@ -428,6 +461,8 @@ impl Options {
                         matches!(
                             mode.as_str(),
                             "map"
+                                | "switches"
+                                | "hold"
                                 | "controls"
                                 | "about"
                                 | "gradient"
@@ -448,7 +483,7 @@ impl Options {
                                 | "instruments"
                                 | "route-info"
                         ),
-                        "expected map, controls, about, gradient, hud, timetable, jump, hmi, motion, departure, exterior, carriage, saloon, drm, broadside, door-detail, return-cab, ats, instruments or route-info"
+                        "expected map, switches, hold, controls, about, gradient, hud, timetable, jump, hmi, motion, departure, exterior, carriage, saloon, drm, broadside, door-detail, return-cab, ats, instruments or route-info"
                     );
                     out.preview = Some(mode);
                 }
@@ -508,6 +543,10 @@ impl Options {
                 }
             }
         }
+        ensure!(
+            out.msts_engine.is_none() || out.train.is_some(),
+            "--msts-engine requires /train=<BVE train folder> (cylinder-cock metadata only)"
+        );
         ensure!(
             out.hz.is_none() || out.frames.is_some(),
             "--headless-hz requires --headless-frames"

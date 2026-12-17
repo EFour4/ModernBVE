@@ -6,6 +6,9 @@ use sdl2::{
     controller::{Axis, Button, GameController},
 };
 use std::cell::RefCell;
+#[path = "microphone.rs"]
+mod microphone;
+pub use microphone::MonoInput;
 
 pub struct StereoOutput(AudioQueue<f32>);
 

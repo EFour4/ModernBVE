@@ -86,7 +86,7 @@ pub struct DriverMotion {
     pub roll: f64,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct DriverBody {
     initial: Damping,
     pitch: Damping,
@@ -278,6 +278,7 @@ impl ConstantSpeed {
 
 #[derive(Debug)]
 pub struct Car {
+    source_index: openbve_formats::train::CarIndex,
     pub(super) enable_toppling: bool,
     pub(super) enable_derailments: bool,
     pub(super) inverter: Option<Inverter>,
@@ -298,9 +299,14 @@ pub struct Car {
     pub(super) contact: bool,
     pub(super) previous: RenderState,
     pub(super) track: Track,
+    pub(super) followers: [crate::world::Follower; 2],
     limiter: Limiter,
 }
 impl Car {
+    /// Original extensions.cfg slot, stable across consist splits.
+    pub fn source_index(&self) -> openbve_formats::train::CarIndex {
+        self.source_index
+    }
     // ReadhesionDevice.Jump and Host.ProcessJump. Keep the installed
     // equipment, air reservoirs and inverter curve across the jump.
     pub(super) fn jump(&mut self, front: f64, doors: [f64; 2]) {
@@ -312,6 +318,7 @@ impl Car {
         self.limiter.ceiling = f64::INFINITY;
         self.roll = Roll::default();
         self.pitch = Pitch::default();
+        self.brake.reset_hold();
         self.motor_acceleration = 0.;
         self.inverter_output = None;
         self.perceived_speed = 0.;
@@ -336,6 +343,7 @@ impl Car {
         speed: f64,
     ) -> Self {
         Self {
+            source_index: openbve_formats::train::CarIndex(i),
             brake: brakes::Brake::for_car(dat, spec.motor, i == dat.cab.car.0),
             enable_toppling: true,
             enable_derailments: true,
@@ -360,6 +368,7 @@ impl Car {
                 ..Default::default()
             },
             track: Track::default(),
+            followers: Default::default(),
             limiter: Limiter {
                 ceiling: f64::INFINITY,
                 countdown: 0,
@@ -481,12 +490,19 @@ impl Car {
         let speed = self.speed;
         let track = self.track;
         let g = track.gravity;
-        let brake = self.brake.step(
+        let mut brake = self.brake.step(
             STEP,
             speed,
             c.brake,
             c.emergency,
             c.direction != Direction::Neutral,
+        );
+        self.brake.apply_hold(
+            &mut brake,
+            c.hold,
+            command.time,
+            self.acceleration,
+            self.perceived_speed,
         );
         let mut drive = -0.5 * (track.axles[0].direction_y + track.axles[1].direction_y) * g;
         let mut friction = self.resistance(dat, speed, exposed);

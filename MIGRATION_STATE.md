@@ -521,3 +521,12 @@ Workspace fmt check, all-target/all-feature check, strict Clippy and tests exite
 - Matched DriverBody, Damping and Track.GetInaccuracies. Live TGMT acceleration to B7 braking changed head pitch from +3.116 to −3.049 mrad. Heave ranged from −2.67 to +2.93 mm.
 - Localized the four-column live Controls editor, version panel, project links and About. See `target/beta3-test/Stage1.html` for DX12 validation captures, zh-HK UI and motion samples. All four workspace checks passed with 468 tests.
 - Of 108,369 files, only the TGMT plugin debug log differed from the 02:19 baseline. Its last write at 05:12 predates the 06:09 capture series. Preserved that baseline and verified a second snapshot for the next pass.
+
+### Beta 3 · Stage 2 · Default controls and hold brake · 2026-12-18
+
+- After Stage 1 commit `b599233`, matched ProcessControls.Digital, CommandInfo and all 114 keyboard assignments (110 distinct commands) in the installed `Controls/Default.controls`. New handlers cover `CYLINDER_COCKS`, `DRIVER_SUPERVISION`, `PLAY_MIC_SOUNDS`, `SWITCH_MENU`, `UNCOUPLE_FRONT` and `UNCOUPLE_REAR`.
+- SwitchChangeDialog and RouteManager2 switch events now select per-axle paths. CarBase uncoupling preserves car models, brakes, release sounds and occupancy. Collision recoupling and detached rolling sounds remain outside this pass.
+- Supervision uses train.xml and sound.xml. Optional `--msts-engine` reads steam cylinder-cock metadata alongside a BVE train, without importing MSTS consists. Track.MicSound monitoring is off by default. Microphone and controller tests used injected inputs.
+- Replayed 48 steps from compiled CabHandles.cs. N ↔ HLD ↔ B1, axis input, HUD, panel scripting and Plugin.GetHandles use a separate hold state. Both `HOLD_BRAKE` and `BRAKE_HOLD` are accepted. Compiled CarHoldBrake and CarBase matched at 10 checkpoints on a 30‰ descent, settling at 5.317813 m/s with zero cylinder pressure.
+- RTX 5070 Ti DX12 validation captures in `target/beta3-test/` include `s2-hold.png` and `s2-switches.png` on a test junction. Live EAL2024 TGMT-EX HMI and motion PNG hashes matched Stage 1. TGMT/TMS matched 18 km/h, target 0, distance 1,520 m and authority 1,580 m.
+- Optimized Windows build, format, check, strict Clippy and all 504 tests passed. Linux x64 and macOS arm64 RHI cross-checks passed without desktop trials. SHA-256 and UTC write times matched all 108,369 files against `target/beta3/pre-stage2.tsv`. The older snapshot discrepancy above remains recorded.

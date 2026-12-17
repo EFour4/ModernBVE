@@ -45,6 +45,16 @@ The shipped keyboard profile uses **Z** to step a combined handle from emergency
 
 Use **F1** for the cab, **F2** for the exterior, **F3** for the track camera and **F4** for fly-by. Right-click to capture the mouse for looking around, then right-click again to release it. Use **Ctrl+C** for the clock, **Ctrl+T** for the timetable, **Ctrl+X** for FPS and **Ctrl+J** for accelerated time when the driving mode and safety plugin permit it. **F8** cycles the map and profile, **F9** displays loading messages and **Ctrl+F10** displays ATS panel data.
 
+On equipped trains, **HLD** sits between neutral and B1. It uses motor braking to limit downhill acceleration. You can also assign `HOLD_BRAKE` in Controls. **1** selects emergency on a combined handle.
+
+| Default key | Action |
+| --- | --- |
+| Ctrl+F9 | Open the switch map. Click a movable point to change its route. Use the wheel to zoom and Esc to close. |
+| Ctrl+Shift+semicolon / Ctrl+semicolon | Uncouple ahead of or behind the selected car in F2. Fixed couplers stay locked. |
+| Plus (the equals key) | Operate the driver supervision device if fitted. |
+| C | Operate steam cylinder cocks. With a BVE train, `--msts-engine <steam.eng>` reads the equipment setting from a text SIMISA engine. The train still uses BVE models, sounds and physics. |
+| W | Toggle local microphone monitoring on routes with `Track.MicSound` sources. Monitoring starts off. Use headphones to avoid feedback. Audio stays local and is never saved. |
+
 ## Windows system requirements
 
 These are planning targets. Large routes, high resolutions and temporary train copies can need more memory and disk space.

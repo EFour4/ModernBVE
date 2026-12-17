@@ -21,7 +21,10 @@ use openbve_rhi::AccelerationDevice;
 use openbve_sim::{RenderState, Train, TrainId, World};
 
 fn pose(route: &Route, z: f64) -> Result<Pose> {
-    let (position, orientation) = route.track.follow(TrackDistance(z), false)?.banked_pose();
+    track_pose(&route.track, z)
+}
+fn track_pose(track: &openbve_math::Track, z: f64) -> Result<Pose> {
+    let (position, orientation) = track.follow(TrackDistance(z), false)?.banked_pose();
     Ok(Pose {
         position,
         orientation,
@@ -36,23 +39,23 @@ fn offset(mut pose: Pose, local: DVec3) -> Pose {
 // before rolling the entire chord once, about the lower rail. The car and
 // driver's anchor share this frame even when the axle overhangs differ.
 fn car_pose(
-    route: &Route,
+    world: &World<'_>,
     state: RenderState,
     axles: [f64; 2],
     interior: bool,
     inaccuracies: bool,
 ) -> Result<Pose> {
     let z = state.position.0;
-    let rear = route
-        .track
+    let rear = world
+        .track_at(z + axles[0])
         .follow(TrackDistance(z + axles[0]), inaccuracies)?;
-    let front = route
-        .track
+    let front = world
+        .track_at(z + axles[1])
         .follow(TrackDistance(z + axles[1]), inaccuracies)?;
     let Some(frame) =
         Orientation64::from_direction_up(front.position.0 - rear.position.0, DVec3::Y)
     else {
-        return pose(route, z);
+        return track_pose(world.track_at(z), z);
     };
     let (midpoint, mut orientation) = pivot_axles(
         openbve_math::WorldPos64((front.position.0 + rear.position.0) * 0.5),
@@ -77,12 +80,18 @@ fn car_pose(
 
 /// Isolate track irregularity from nominal grade, curvature, cant and
 /// acceleration using the same pair of axle locations for both frames.
-pub fn trace_motion(route: &Route, t: &Train, tick: u64, animated: bool, eye: Pose) -> Result<()> {
+pub fn trace_motion(
+    world: &World<'_>,
+    t: &Train,
+    tick: u64,
+    animated: bool,
+    eye: Pose,
+) -> Result<()> {
     let index = t.specification().cab.car;
     let state = t.render(index, 1.).context("missing driver")?;
     let axles = t.cars()[index.0].axle_offsets();
-    let ideal = car_pose(route, state, axles, true, false)?;
-    let actual = car_pose(route, state, axles, true, true)?;
+    let ideal = car_pose(world, state, axles, true, false)?;
+    let actual = car_pose(world, state, axles, true, true)?;
     let shift = actual.position.0 - ideal.position.0;
     let f = ideal.orientation;
     let d = actual.orientation.direction;
@@ -117,7 +126,7 @@ pub fn trace_motion(route: &Route, t: &Train, tick: u64, animated: bool, eye: Po
 }
 
 pub fn eye(
-    route: &Route,
+    world: &World<'_>,
     t: &Train,
     camera: Camera,
     car: usize,
@@ -126,7 +135,7 @@ pub fn eye(
 ) -> Result<Pose> {
     let cab = t.specification().cab;
     match camera {
-        Camera::Track => pose(route, anchor),
+        Camera::Track => track_pose(world.track_at(anchor), anchor),
         Camera::Cab | Camera::Exterior => {
             // CarBase.GetAnchor uses the axle midpoint plus the driver's local coordinates.
             let car = if camera == Camera::Cab {
@@ -138,7 +147,7 @@ pub fn eye(
                 .render(CarIndex(car), alpha)
                 .context("missing camera car")?;
             let axles = t.cars()[car].axle_offsets();
-            let base = car_pose(route, state, axles, camera == Camera::Cab, true)?;
+            let base = car_pose(world, state, axles, camera == Camera::Cab, true)?;
             Ok(offset(
                 base,
                 cab.position + DVec3::Z * (0.5 * (axles[0] + axles[1])),
@@ -577,46 +586,74 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         // on section changes. After a camera cut or a sparse capture there
         // was no intervening exterior frame to advance the refresh timer.
         let fresh_section = self.previous.is_empty();
-        for i in 0..t.cars().len() {
-            if !exterior && i != t.specification().cab.car.0 {
-                continue;
+        // Detached stock shares the original geometry and must stay in
+        // the world lighting pass even when looking through a cab window.
+        let mut detached_draws = 0;
+        let stock = view
+            .world
+            .detached(view.id)
+            .map(|(other, controls)| (other, inputs.detached(other, controls), false))
+            .chain(std::iter::once((t, inputs, true)));
+        for (t, inputs, player) in stock {
+            let interior = !exterior && player;
+            for i in 0..t.cars().len() {
+                if interior && (i != t.specification().cab.car.0 || !t.has_driver_cab()) {
+                    continue;
+                }
+                let state = t
+                    .render(CarIndex(i), view.alpha)
+                    .context("missing car pose")?;
+                if !player && (state.position.0 - z).abs() > self.sources.viewing.metres() {
+                    continue;
+                }
+                let base = car_pose(
+                    view.world,
+                    state,
+                    t.cars()[i].axle_offsets(),
+                    interior,
+                    true,
+                )?;
+                let source = t.cars()[i].source_index().0;
+                let prev = if fresh_section {
+                    base
+                } else {
+                    self.previous.get(source).copied().unwrap_or(base)
+                };
+                if let Some(old) = self.previous.get_mut(source) {
+                    *old = base;
+                } else {
+                    self.previous.resize(source + 1, base);
+                }
+                if interior {
+                    let ctx = inputs.car(r, state.position.0 + t.cars()[i].axle_offsets()[1], base);
+                    panel_inputs = ctx;
+                    cars.extend(resident.assets.cab(
+                        &ctx,
+                        base,
+                        prev,
+                        matches!(output, Output::Capture).then_some(&mut self.cab_draws),
+                    )?);
+                    continue;
+                }
+                let moving = |y| Placement::Moving {
+                    current: offset(base, DVec3::Y * y),
+                    previous: offset(prev, DVec3::Y * y),
+                };
+                let mut car_inputs =
+                    inputs.car(r, state.position.0 + t.cars()[i].axle_offsets()[1], base);
+                car_inputs.snapshot = fresh_section;
+                if let Some(parts) = resident.assets.car(source, base, prev, &car_inputs)? {
+                    cars.extend(parts);
+                } else if resident.single_view != Some(false) {
+                    add(&m.body, moving(car.height * 0.5), [222, 229, 238, 255]);
+                    add(&m.windows, moving(car.height * 0.66), [28, 74, 104, 255]);
+                }
             }
-            let state = t
-                .render(CarIndex(i), view.alpha)
-                .context("missing car pose")?;
-            let base = car_pose(r, state, t.cars()[i].axle_offsets(), !exterior, true)?;
-            let prev = self.previous.get(i).copied().unwrap_or(base);
-            if let Some(old) = self.previous.get_mut(i) {
-                *old = base;
-            } else {
-                self.previous.resize(i + 1, base);
-            }
-            if view.mode == Camera::Cab {
-                let ctx = inputs.car(r, state.position.0 + t.cars()[i].axle_offsets()[1], base);
-                panel_inputs = ctx;
-                cars.extend(resident.assets.cab(
-                    &ctx,
-                    base,
-                    prev,
-                    matches!(output, Output::Capture).then_some(&mut self.cab_draws),
-                )?);
-                continue;
-            }
-            let moving = |y| Placement::Moving {
-                current: offset(base, DVec3::Y * y),
-                previous: offset(prev, DVec3::Y * y),
-            };
-            let mut car_inputs =
-                inputs.car(r, state.position.0 + t.cars()[i].axle_offsets()[1], base);
-            car_inputs.snapshot = fresh_section;
-            if let Some(parts) = resident.assets.car(i, base, prev, &car_inputs)? {
-                cars.extend(parts);
-            } else if resident.single_view != Some(false) {
-                add(&m.body, moving(car.height * 0.5), [222, 229, 238, 255]);
-                add(&m.windows, moving(car.height * 0.66), [28, 74, 104, 255]);
+            if !player {
+                detached_draws = cars.len();
             }
         }
-        let car_start = draws.len();
+        let car_start = draws.len() + detached_draws;
         draws.extend(cars);
         // LibRender2/BaseRenderer.cs:1602. Override only the current frame
         // so turning culling back on restores per-face Face2 flags.
@@ -625,7 +662,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 material.cull_back_face = false;
             }
         }
-        let leading = pose(r, t.position())?;
+        let leading = track_pose(view.world.track_at(t.position()), t.position())?;
         self.renderer
             .set_environment(openbve_render::lighting::Environment {
                 background: scenery_end..sky_end,
@@ -771,7 +808,7 @@ mod tests {
             position: TrackDistance(z),
             ..Default::default()
         };
-        let car = car_pose(&route, state, axles, false, true)?;
+        let car = car_pose(&World::new(&route), state, axles, false, true)?;
         let rear = route.track.follow(TrackDistance(z + axles[0]), true)?;
         let front = route.track.follow(TrackDistance(z + axles[1]), true)?;
         let middle = offset(car, DVec3::Z * ((axles[0] + axles[1]) * 0.5));
@@ -804,7 +841,8 @@ mod tests {
         let dat = crate::demo_train()?;
         let a = Train::new(dat.clone(), 10., 0.)?;
         let b = Train::new(dat, 80., 0.)?;
-        let at = |t: &Train, c| eye(&r, t, c, 0, 50., 1.);
+        let world = World::new(&r);
+        let at = |t: &Train, c| eye(&world, t, c, 0, 50., 1.);
         assert!((at(&a, Camera::Cab)?.position.0 - DVec3::new(0., 2.2, 9.)).length() < 1e-6);
         assert_eq!(
             at(&a, Camera::Track)?.position,
@@ -830,7 +868,7 @@ mod tests {
         let rough = test_track(4)?;
         let smooth = test_track(0)?;
         let train = Train::new(crate::demo_train()?, 100., 0.)?;
-        let cab = |route: &Route, alpha| eye(route, &train, Camera::Cab, 0, 0., alpha);
+        let cab = |route: &Route, alpha| eye(&World::new(route), &train, Camera::Cab, 0, 0., alpha);
         let a = cab(&rough, 0.)?;
         let b = cab(&smooth, 0.)?;
         assert_eq!(a.position, cab(&rough, 1.)?.position);

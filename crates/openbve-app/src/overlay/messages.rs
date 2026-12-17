@@ -23,6 +23,7 @@ pub(super) enum Kind {
     Access,
     Denied,
     Plugin,
+    Uncouple,
 }
 
 struct Line {

@@ -57,6 +57,18 @@ impl Exterior {
 pub struct Coupler {
     pub object: Option<PathBuf>,
     pub distances: [f64; 2],
+    pub can_uncouple: bool,
+    pub behaviour: UncouplingBehaviour,
+}
+
+/// TrainManager/Brake/UncouplingBehaviour.cs, in XML enum order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UncouplingBehaviour {
+    Emergency,
+    EmergencyPlayer,
+    EmergencyUncoupledConsist,
+    ReleasedUncoupledConsist,
+    Released,
 }
 
 impl CarSpec {
@@ -132,6 +144,9 @@ impl TrainDat {
                 coupler: Coupler {
                     object: None,
                     distances: [0.9 * 0.3, 1.1 * 0.3],
+                    // Coupler.cs defaults, before optional XML overrides.
+                    can_uncouple: true,
+                    behaviour: UncouplingBehaviour::EmergencyUncoupledConsist,
                 },
             })
             .collect();

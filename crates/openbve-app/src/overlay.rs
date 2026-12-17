@@ -4,6 +4,7 @@ mod messages;
 mod options;
 mod readout;
 mod route_info;
+pub(crate) mod switches;
 use crate::{
     desktop::View,
     scene::{Sources, Viewpoint},
@@ -45,6 +46,7 @@ pub struct State {
     pub expert: bool,
     pub no_culling: bool,
     pub route_info: route_info::Mode,
+    pub switch_map: Option<switches::Dialog>,
     notifications: Vec<Notice>,
     pub readout: readout::Readout,
     pub speed: u8,
@@ -73,7 +75,7 @@ impl State {
         }
     }
     pub fn paused(&self) -> bool {
-        self.pause || self.menu != Menu::Hidden
+        self.pause || self.menu != Menu::Hidden || self.switch_map.is_some()
     }
 }
 pub fn stops(route: &Route, t: &Train) -> Vec<usize> {
@@ -205,6 +207,8 @@ fn indicator(
         false,
         if lit {
             0x201800
+        } else if text == "HLD" {
+            0x48ec74
         } else {
             u32::from_be_bytes([0, r, g, b])
         },
@@ -287,8 +291,14 @@ impl Overlay {
             lines
         });
         ui.begin(extent);
+        if let Some(map) = &state.switch_map {
+            ui.scale = sources.ui_scale.resolve(dpi).fit(extent, [400, 225]);
+            map.draw(ui, &skin.lang, view.world, ui.scale.extent(extent));
+            return Ok(ui);
+        }
         let mut embedded = false;
         if view.mode == crate::Camera::Cab
+            && t.has_driver_cab()
             && let Some(folder) = &sources.train
         {
             embedded = self.instruments.draw(ui, folder, inputs, extent)? || inputs.embedded_table;
@@ -304,6 +314,8 @@ impl Overlay {
         let c = view.controls;
         let brake = if c.emergency {
             "EB".to_string()
+        } else if c.hold {
+            "HLD".into()
         } else if c.brake > 0 {
             format!("B{}", c.brake)
         } else {
@@ -381,7 +393,7 @@ impl Overlay {
                 "brake" if !single => brake.clone(),
                 "power" if !single => power.clone(),
                 "single" if single => {
-                    if c.brake > 0 || c.emergency {
+                    if c.brake > 0 || c.emergency || c.hold {
                         brake.clone()
                     } else {
                         power.clone()

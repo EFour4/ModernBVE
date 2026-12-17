@@ -14,6 +14,30 @@ fn close(a: f64, b: f64) {
 }
 
 #[test]
+fn hold_feedback_uses_signed_speed_half_second_sampling_and_regeneration_priority() -> TestResult {
+    let mut brake = Brake::new(&train(1)?, true);
+    let mut step = |time, enabled, acceleration, speed, motor| {
+        let mut output = BrakeOutput {
+            motor,
+            pneumatic: 0.,
+        };
+        brake.apply_hold(&mut output, enabled, time, acceleration, speed);
+        close(output.pneumatic, 0.);
+        output.motor
+    };
+    close(step(10., true, -0.25, -1., 0.), 0.2);
+    close(step(10.49, true, -1., -1., 0.), 0.2);
+    close(step(10.5, true, -1., -1., 0.), 0.5);
+    close(step(11., true, -1., 0., 0.), 0.5);
+    close(step(11.1, true, -1., -1., 0.125), 0.125);
+    close(step(11.49, true, -1., -1., 0.), 0.);
+    close(step(11.5, true, 0.5, 1., 0.), 0.4);
+    close(step(11.6, false, 0.5, 1., 0.), 0.);
+    close(step(12., true, -1., 1., 0.), 0.);
+    Ok(())
+}
+
+#[test]
 fn driver_locomotive_brake_combines_normalized_notches_and_only_changes_driver() -> TestResult {
     // BrakeSystem.cs 100-216. A 4-notch train with a 2-notch locomotive handle.
     for (mode, brake, loco, expected) in [

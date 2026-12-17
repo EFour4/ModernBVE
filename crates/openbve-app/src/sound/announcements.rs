@@ -26,6 +26,7 @@ pub(super) struct Announcements {
 
 impl Soundscape {
     pub fn load_announcements(&mut self, route: &Route, path: &Path) -> Result<()> {
+        self.mic.load(route)?;
         let path = std::path::absolute(path)?;
         let folder = path.parent().context("route folder")?;
         let root = folder

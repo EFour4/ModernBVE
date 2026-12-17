@@ -14,6 +14,7 @@ mod door_tests;
 
 #[derive(Default, Clone, Copy)]
 pub struct Inputs<'a> {
+    pub(super) detached: bool,
     pub(super) signals: &'a [openbve_sim::Signal],
     pub(super) initial_aspect: i32,
     pub(super) aspect: i32,
@@ -86,6 +87,12 @@ impl ScriptHost for Inputs<'_> {
         });
         let pressure = || car.map(|(_, _, c)| c.brake.pressures()).unwrap_or_default();
         match var {
+            DSD => f64::from(self.train.is_some_and(|train| {
+                train.supervision_state() == openbve_sim::SupervisionState::Triggered
+            })),
+            CylinderCocksStateOfCar => f64::from(car.is_some_and(|(train, index, _)| {
+                train.cylinder_cocks_open(openbve_formats::train::CarIndex(index))
+            })),
             SectionAspectNumber => f64::from(self.aspect),
             SectionLimit => self.section_limit,
             BrakeMainReservoir | BrakeMainReservoirOfCar => pressure().main,
@@ -100,6 +107,7 @@ impl ScriptHost for Inputs<'_> {
             },
             EmergencyBrake => f64::from(self.controls.emergency),
             HasHoldBrake => f64::from(self.hold),
+            HoldBrake => f64::from(self.controls.hold),
             SafetyPluginAvailable => f64::from(self.panel.is_some()),
             // FunctionScripts.cs:936-1018
             PowerNotch => f64::from(self.controls.power),
@@ -113,7 +121,8 @@ impl ScriptHost for Inputs<'_> {
             BrakeNotch => f64::from(self.controls.brake),
             BrakeNotches => f64::from(self.brake_limit),
             BrakeNotchLinear if !self.controls.emergency => {
-                f64::from(self.controls.brake) + f64::from(self.hold && self.controls.brake > 0)
+                f64::from(self.controls.brake)
+                    + f64::from(self.hold && (self.controls.brake > 0 || self.controls.hold))
             }
             BrakeNotchLinear | BrakeNotchesLinear => {
                 f64::from(self.brake_limit) + 1. + f64::from(self.hold)
@@ -152,7 +161,7 @@ impl ScriptHost for Inputs<'_> {
             }
             LeftDoorButton => f64::from(self.train.is_some_and(|t| t.doors.buttons[0])),
             RightDoorButton => f64::from(self.train.is_some_and(|t| t.doors.buttons[1])),
-            PlayerTrain => 1.,
+            PlayerTrain => f64::from(!self.detached),
             TimetableVisible => f64::from(self.timetable),
             Panel2Timetable => {
                 if self.table_paths.iter().any(Option::is_some) {
@@ -206,6 +215,7 @@ impl<'a> Inputs<'a> {
             .copied()
             .unwrap_or(f64::INFINITY);
         Self {
+            detached: false,
             signals,
             initial_aspect: view.world.initial_signal_aspect(),
             aspect: signals.get(next_section).map_or(0, |s| s.aspect),
@@ -245,6 +255,27 @@ impl<'a> Inputs<'a> {
             distance: 0.,
         }
     }
+    pub fn detached(&self, train: &'a Train, controls: openbve_sim::Controls) -> Self {
+        Self {
+            detached: true,
+            train: Some(train),
+            panel: None,
+            controls,
+            power_limit: 0,
+            brake_limit: 0,
+            speed: train.speed(),
+            acceleration: train.acceleration(),
+            doors: train.doors.fraction(),
+            cars: train.cars().len(),
+            position: train.position(),
+            length: train.length(),
+            destination: 0,
+            aspect: 0,
+            section_limit: -1.,
+            ..*self
+        }
+    }
+
     pub(super) fn at(&self, z: f64, pose: Pose) -> Self {
         Self {
             distance: z - z.clamp(self.position - self.length, self.position),
@@ -423,6 +454,51 @@ fn animated_door_target_changes_before_the_leaf_reaches_its_stop() -> Result<()>
             expected
         );
     }
+    Ok(())
+}
+
+#[test]
+fn steam_metadata_and_supervision_drive_live_animation_queries() -> Result<()> {
+    use openbve_formats::{
+        script::{FunctionScriptProgram, ScriptState},
+        train::{Intervention, ResetMode, SteamEquipment, SupervisionConfig, SupervisionTrigger},
+    };
+    let folder = tempfile::tempdir()?;
+    let path = folder.path().join("Steam Unit.eng");
+    std::fs::write(
+        &path,
+        "SIMISA@@@@@@@@@@JINX0D0t______\r\nWagon(Unit) Engine(Unit Type(Steam))",
+    )?;
+    let mut t = Train::new(crate::demo_train()?, 0., 0.)?;
+    t.fit_cylinder_cocks(SteamEquipment::read(&path)?.automatic);
+    t.configure_supervision(SupervisionConfig {
+        intervention: Intervention::CutsPower,
+        reset: ResetMode::Independent,
+        trigger: SupervisionTrigger::Always,
+        alert_time: 0.,
+        intervention_time: 0.,
+        required_stop: 0.,
+        loop_alert: false,
+        loop_alarm: false,
+    });
+    let expression = FunctionScriptProgram::infix("CylinderCocksState[0] + 2 * dsd")?;
+    let value = |t: &Train| {
+        let mut host = Inputs {
+            train: Some(t),
+            cars: t.cars().len(),
+            ..Default::default()
+        };
+        expression.evaluate(&mut host, &mut ScriptState::default(), 0.)
+    };
+    assert_eq!(value(&t), 0.);
+    t.toggle_cylinder_cocks();
+    assert_eq!(value(&t), 1.);
+    t.step(Default::default(), Default::default());
+    assert_eq!(value(&t), 3.);
+    t.driver_supervision(true);
+    assert_eq!(value(&t), 1.);
+    t.toggle_cylinder_cocks();
+    assert_eq!(value(&t), 0.);
     Ok(())
 }
 

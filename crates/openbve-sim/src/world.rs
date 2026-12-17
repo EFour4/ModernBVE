@@ -1,8 +1,13 @@
-//! Primary-track timetable simulation. Each driver observes the same occupancy
+//! Timetable simulation. Each driver observes the same occupancy
 //! snapshot per tick. Route section IDs start at one (zero is the initial block).
 use super::*;
+mod switches;
+pub(crate) use switches::Follower;
+pub use switches::TrackSwitch;
+mod uncouple;
 use openbve_formats::route::{Event, RailId, Route, Settings, StationType};
 use std::time::Duration;
+pub use uncouple::{CouplerEnd, UncoupleError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TrainId(pub usize);
@@ -43,6 +48,7 @@ pub struct Beacon {
 }
 
 struct Traffic {
+    detached_from: Option<TrainId>,
     train: Train,
     destination: i32,
     driver: Driver,
@@ -60,6 +66,7 @@ fn receiver_position(train: &Train) -> f64 {
 
 pub struct World<'a> {
     route: &'a Route,
+    switches: Vec<TrackSwitch>,
     signals: Vec<Signal>,
     traffic: Vec<Traffic>,
     controls: Vec<(Controls, Controls)>,
@@ -68,7 +75,7 @@ pub struct World<'a> {
     start_time: f64,
     beacons: Vec<Beacon>,
     destinations: Vec<Destination>,
-    limits: Vec<(f64, f64)>,
+    limits: Vec<(f64, RailId, f64)>,
     /// Equivalent gradient coefficient in metres. Zero preserves BVE resistance.
     pub curve_coefficient: f64,
     /// Half-open distance ranges with a local aerodynamic drag multiplier.
@@ -79,6 +86,7 @@ impl<'a> World<'a> {
     pub fn new(route: &'a Route) -> Self {
         let mut w = Self {
             route,
+            switches: TrackSwitch::collect(route),
             signals: vec![
                 Signal {
                     aspect: 0,
@@ -124,11 +132,7 @@ impl<'a> World<'a> {
                 .events
                 .iter()
                 .filter_map(|e| match e.kind {
-                    Event::Limit {
-                        rail: RailId(0),
-                        speed,
-                        ..
-                    } => Some((e.position.0, speed)),
+                    Event::Limit { rail, speed, .. } => Some((e.position.0, rail, speed)),
                     _ => None,
                 })
                 .collect(),
@@ -138,7 +142,8 @@ impl<'a> World<'a> {
         w.refresh();
         w
     }
-    pub fn add(&mut self, train: Train, driver: Driver) -> TrainId {
+    pub fn add(&mut self, mut train: Train, driver: Driver) -> TrainId {
+        switches::initialize(&mut train, self.route, &self.switches);
         let id = TrainId(self.traffic.len());
         let first = self.route.stations.iter().position(score::player_stop);
         let score = SessionScore::new(&self.route.stations, first);
@@ -152,6 +157,7 @@ impl<'a> World<'a> {
             &mut destination,
         );
         self.traffic.push(Traffic {
+            detached_from: None,
             receiver,
             destination,
             sync_elapsed: 0.,
@@ -215,6 +221,7 @@ impl<'a> World<'a> {
             Driver::Automatic => Controls::default(),
         };
         controls.power = 0;
+        controls.hold = false;
         if !controls.emergency {
             controls.brake =
                 if t.train.dat.brake.system == openbve_formats::train::BrakeSystem::AutomaticAir {
@@ -227,10 +234,12 @@ impl<'a> World<'a> {
             t.driver = Driver::Manual(controls);
         }
         t.train.jump_to(station, target, stop.position);
+        switches::initialize(&mut t.train, self.route, &self.switches);
         t.receiver = receiver_position(&t.train);
         update_axles(
             &mut t.train,
             self.route,
+            &mut self.switches,
             self.curve_coefficient,
             &self.tunnels,
         )?;
@@ -328,12 +337,20 @@ impl<'a> World<'a> {
         self.controls.clear();
         self.controls
             .extend(self.traffic.iter().enumerate().map(|(i, t)| {
+                if t.detached_from.is_some()
+                    && let Driver::Manual(c) = t.driver
+                {
+                    return (c, c);
+                }
                 let driver = match t.driver {
                     Driver::Manual(c) => c,
-                    Driver::Automatic => {
-                        t.train
-                            .drive(TrainId(i), self.route, &self.signals, &self.traffic)
-                    }
+                    Driver::Automatic => t.train.drive(
+                        TrainId(i),
+                        self.route,
+                        &self.signals,
+                        &self.traffic,
+                        &self.switches,
+                    ),
                 };
                 (driver, filter(TrainId(i), &t.train, &self.signals, driver))
             }));
@@ -341,6 +358,7 @@ impl<'a> World<'a> {
             update_axles(
                 &mut t.train,
                 self.route,
+                &mut self.switches,
                 self.curve_coefficient,
                 &self.tunnels,
             )?;
@@ -348,6 +366,13 @@ impl<'a> World<'a> {
         for (i, (t, &(driver, controls))) in self.traffic.iter_mut().zip(&self.controls).enumerate()
         {
             let train = &mut t.train;
+            if t.detached_from.is_some() {
+                // StaticCars move under their own inertia and brakes, with
+                // no active station controller, driver, ATS or scoring.
+                train.move_cars();
+                train.integrate(controls, time);
+                continue;
+            }
             // CarBase.Move advances the independent receiver by the lead
             // car's travel. UpdateTrackFollowers shifts axles only.
             let from = t.receiver;
@@ -374,6 +399,7 @@ impl<'a> World<'a> {
                 time,
                 matches!(t.driver, Driver::Automatic),
             );
+            let controls = train.monitor(driver, controls, matches!(t.driver, Driver::Automatic));
             train.integrate(controls, time);
             // TrainBase.Physics.cs and CarBase.Synchronize periodically
             // realign the receiver with the axle-derived car centre.
@@ -418,14 +444,19 @@ impl<'a> World<'a> {
                 .copied()
                 .unwrap_or(f64::INFINITY);
             // SpeedLimit.cs keeps the minimum until the rear has cleared.
-            let begin = self
+            let rear = train.position() - train.length();
+            let end = self
                 .limits
-                .partition_point(|&(x, _)| x <= train.position() - train.length())
-                .saturating_sub(1);
-            let end = self.limits.partition_point(|&(x, _)| x <= train.position());
-            let limit = self.limits[begin..end]
-                .iter()
-                .fold(section_limit, |v, &(_, s)| v.min(s));
+                .partition_point(|&(x, _, _)| x <= train.position());
+            let mut limit = section_limit;
+            for &(x, rail, speed) in self.limits[..end].iter().rev() {
+                if rail == train.projected_rail(&self.switches, x) {
+                    limit = limit.min(speed);
+                    if x <= rear {
+                        break;
+                    }
+                }
+            }
             t.score.update(
                 train,
                 &self.route.stations,
@@ -539,21 +570,28 @@ impl<'a> World<'a> {
 fn update_axles(
     train: &mut Train,
     route: &Route,
+    switches: &mut [TrackSwitch],
     coefficient: f64,
     tunnels: &[(std::ops::Range<TrackDistance>, f64)],
 ) -> Result<(), SimError> {
     for car in &mut train.cars {
         let center = car.center + car.speed * STEP;
         let [rear, front] = car.spec.body.axles;
+        let mut axles = [Axle::default(); 2];
+        for (i, offset) in [front, rear].into_iter().enumerate() {
+            let z = center + offset;
+            let follower = &mut car.followers[i];
+            if follower.advance(switches, z) && car.enable_derailments {
+                car.roll.derailed = true;
+            }
+            axles[i] = sample(route, follower.rail, z)?;
+        }
         let factor = tunnels
             .iter()
             .find(|(r, _)| r.contains(&TrackDistance(center)))
             .map_or(1., |(_, f)| *f);
         car.track = Track {
-            axles: [
-                sample(route, center + front)?,
-                sample(route, center + rear)?,
-            ],
+            axles,
             gravity: route.settings.gravity.unwrap_or(9.80665),
             gauge: route.track.gauge().0,
             curve_coefficient: coefficient.max(0.),
@@ -563,8 +601,8 @@ fn update_axles(
     Ok(())
 }
 
-fn sample(route: &Route, x: f64) -> Result<Axle, SimError> {
-    let f = route.track.follow(TrackDistance(x), true)?;
+fn sample(route: &Route, rail: RailId, x: f64) -> Result<Axle, SimError> {
+    let f = switches::geometry(route, rail, x).follow(TrackDistance(x), true)?;
     Ok(Axle {
         direction_y: f.orientation.direction.y,
         up_y: f.orientation.up.y,
@@ -737,6 +775,7 @@ impl Train {
         route: &Route,
         signals: &[Signal],
         traffic: &[Traffic],
+        switches: &[TrackSwitch],
     ) -> Controls {
         use openbve_formats::train::BrakeSystem;
         let service = self.dat.performance.deceleration.max(0.);
@@ -763,11 +802,9 @@ impl Train {
         for e in &route.events {
             let distance = e.position.0 - x;
             match e.kind {
-                Event::Limit {
-                    rail: RailId(0),
-                    speed,
-                    ..
-                } => {
+                Event::Limit { rail, speed, .. }
+                    if rail == self.projected_rail(switches, e.position.0) =>
+                {
                     if distance <= 0. {
                         limit = speed.min(route.settings.ai_speed);
                     } else {
@@ -775,9 +812,11 @@ impl Train {
                     }
                 }
                 Event::Buffer {
-                    rail: RailId(0),
+                    rail,
                     affects_ai: true,
-                } if distance > 0. => target = target.min(distance),
+                } if distance > 0. && rail == self.projected_rail(switches, e.position.0) => {
+                    target = target.min(distance)
+                }
                 _ => {}
             }
         }
@@ -810,7 +849,9 @@ impl Train {
             approach = approach.min((sig.limit * sig.limit + 2. * rate * distance).sqrt());
         }
         for t in traffic {
-            if t.train.position() > x {
+            if t.train.position() > x
+                && self.projected_rail(switches, t.train.position()) == t.train.front_rail()
+            {
                 target = target.min(t.train.position() - t.train.length() - x - 1.);
             }
         }

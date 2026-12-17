@@ -49,6 +49,54 @@ fn spec() -> std::result::Result<TrainDat, openbve_formats::FormatError> {
 }
 
 #[test]
+fn combined_handle_hold_is_optional_and_yields_to_service_and_emergency() -> Result {
+    let mut dat = parse_train_dat(
+        "OPENBVE 18230\n#ACCELERATION\n3.6,3.6,36,72,2\n#CAR\n40\n1\n30\n0\n20\n1\n#HANDLE\n1\n1\n8\n#BRAKE\n1\n0\n72\n#DEVICE\n0\n0\n0\n0\n1",
+    )?;
+    assert!(dat.devices.hold_brake);
+    assert_eq!(dat.handles.brake, 7);
+    let mut fitted = Train::new(dat.clone(), 0., 10.)?;
+    dat.devices.hold_brake = false;
+    let mut plain = Train::new(dat, 0., 10.)?;
+    let hold = Controls {
+        power: 1,
+        hold: true,
+        ..Default::default()
+    };
+    let downhill = Track {
+        axles: [Axle {
+            direction_y: -0.03,
+            ..Default::default()
+        }; 2],
+        ..Default::default()
+    };
+    for _ in 0..120 {
+        plain.step(hold, downhill);
+        fitted.step(hold, downhill);
+    }
+    assert!(plain.cars()[0].motor_acceleration > 0.);
+    assert!(fitted.cars()[0].motor_acceleration < 0.);
+    assert_eq!(fitted.cars()[0].brake.pressures().cylinder, 0.);
+    for emergency in [false, true] {
+        let mut braking = Train::new(fitted.specification().clone(), 0., 10.)?;
+        for _ in 0..120 {
+            braking.step(
+                Controls {
+                    hold: true,
+                    brake: u32::from(!emergency),
+                    emergency,
+                    ..Default::default()
+                },
+                downhill,
+            );
+        }
+        assert_eq!(braking.cars()[0].motor_acceleration, 0.);
+        assert!(braking.cars()[0].brake.pressures().cylinder > 0.);
+    }
+    Ok(())
+}
+
+#[test]
 fn cab_pitch_and_driver_body_follow_acceleration_and_signed_curvature() -> Result {
     let mut dat = spec()?;
     dat.motion.power_jerk.up = 1000.;

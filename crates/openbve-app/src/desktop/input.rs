@@ -14,6 +14,7 @@ pub(super) enum Command {
     Ats,
     Backface,
     RouteInfo,
+    SwitchMenu,
     Quit,
     Fullscreen,
     Clock,
@@ -61,6 +62,12 @@ fn digital(name: &str, single: bool, repeat: bool) -> Option<Command> {
         "TIMETABLE_UP" => Drive(Action::Scroll(-46)),
         "TIMETABLE_DOWN" => Drive(Action::Scroll(46)),
         _ if repeat => return None,
+        "HOLD_BRAKE" | "BRAKE_HOLD" => Drive(Action::HoldBrake),
+        "CYLINDER_COCKS" => Drive(Action::CylinderCocks),
+        "PLAY_MIC_SOUNDS" => Drive(Action::PlayMicSounds),
+        "UNCOUPLE_FRONT" => Drive(Action::Uncouple(openbve_sim::CouplerEnd::Front)),
+        "UNCOUPLE_REAR" => Drive(Action::Uncouple(openbve_sim::CouplerEnd::Rear)),
+        "SWITCH_MENU" => Command::SwitchMenu,
         "BRAKE_EMERGENCY" | "SINGLE_EMERGENCY" => Drive(Action::Emergency),
         "REVERSER_FORWARD" => Drive(Action::Forward),
         "REVERSER_BACKWARD" => Drive(Action::Backward),
@@ -113,6 +120,8 @@ fn digital(name: &str, single: bool, repeat: bool) -> Option<Command> {
 const PRIMARY: usize = 39;
 const SECONDARY: usize = 40;
 const MUSIC: usize = 41;
+// This is a local safety-device latch, outside the legacy ATS virtual key range.
+const SUPERVISION: usize = 42;
 fn latch(name: &str) -> Option<usize> {
     if let Some(k) = name.strip_prefix("SECURITY_") {
         return SECURITY.iter().position(|&s| s == k);
@@ -140,6 +149,7 @@ fn latch(name: &str) -> Option<usize> {
         "HORN_PRIMARY",
         "HORN_SECONDARY",
         "HORN_MUSIC",
+        "DRIVER_SUPERVISION",
     ]
     .iter()
     .position(|&s| s == name)
@@ -153,11 +163,14 @@ pub(super) enum Mode {
     #[default]
     Driving,
     Paused,
+    SwitchMap,
     Menu,
 }
 impl Mode {
     pub fn from_ui(ui: &crate::overlay::State) -> Self {
-        if ui.menu != crate::overlay::Menu::Hidden {
+        if ui.switch_map.is_some() {
+            Self::SwitchMap
+        } else if ui.menu != crate::overlay::Menu::Hidden {
             Self::Menu
         } else if ui.pause {
             Self::Paused
@@ -173,11 +186,13 @@ impl Mode {
                 command,
                 Command::Menu(Pause | Escape | F9)
                     | Command::RouteInfo
+                    | Command::SwitchMenu
                     | Command::Fullscreen
                     | Quit
                     | Drive(Action::ToggleMute)
             ),
             Self::Menu => matches!(command, Command::Menu(key) if key != Pause),
+            Self::SwitchMap => matches!(command, Command::SwitchMenu | Command::Menu(Escape)),
         }
     }
 }
@@ -188,6 +203,7 @@ pub(super) struct Bindings {
     pub single: bool,
     pub config: Option<openbve_formats::interface::Controls>,
     held: std::collections::HashMap<KeyCode, usize>,
+    handle_keys: std::collections::HashMap<KeyCode, bool>,
     camera_keys: std::collections::HashMap<KeyCode, Action>,
     camera_pad: Motion,
     keys: u64,
@@ -212,6 +228,7 @@ fn virtual_down(index: usize) -> Command {
         PRIMARY => Drive(Action::Horn),
         SECONDARY => Drive(Action::OtherHorn(Horn::Secondary)),
         MUSIC => Drive(Action::OtherHorn(Horn::Music)),
+        SUPERVISION => Drive(Action::DriverSupervision(true)),
         _ => Drive(Action::Key(index as i32, true)),
     }
 }
@@ -220,6 +237,7 @@ fn release(index: usize) -> Command {
         PRIMARY => Action::ReleaseHorn(Horn::Primary),
         SECONDARY => Action::ReleaseHorn(Horn::Secondary),
         MUSIC => Action::ReleaseHorn(Horn::Music),
+        SUPERVISION => Action::DriverSupervision(false),
         _ => Action::Key(index as i32, false),
     })
 }
@@ -339,6 +357,12 @@ impl Bindings {
                 _ => false,
             };
             if !down {
+                if self.mode == Mode::Driving
+                    && self.active.contains(&row)
+                    && let Some(power) = supervision_handle(&binding.command)
+                {
+                    events.push(Drive(Action::HandleReleased { power }));
+                }
                 continue;
             }
             active.push(row);
@@ -374,7 +398,7 @@ impl Bindings {
         }
         self.update_latches(keys, self.mode == Mode::Driving && menu.is_none());
         let current = self.security();
-        for k in 0..=MUSIC {
+        for k in 0..=SUPERVISION {
             if (previous ^ current) & (1 << k) != 0 {
                 events.push(if current & (1 << k) != 0 {
                     virtual_down(k)
@@ -393,6 +417,9 @@ impl Bindings {
         use openbve_formats::interface::ControlInput;
         if !down {
             self.camera_keys.remove(&code);
+            if let Some(power) = self.handle_keys.remove(&code) {
+                return Some(Drive(Action::HandleReleased { power }));
+            }
             let index = self.held.remove(&code)?;
             let prev = self.security();
             if !self.held.values().any(|&i| i == index) {
@@ -455,6 +482,9 @@ impl Bindings {
             if let Some(cmd) = digital(&b.command, self.single, repeat)
                 && self.mode.allows(cmd)
             {
+                if let Some(power) = supervision_handle(&b.command) {
+                    self.handle_keys.insert(code, power);
+                }
                 if let Drive(
                     action
                     @ (Action::Move(_) | Action::Roll(_) | Action::Pan(..) | Action::Zoom(_)),
@@ -530,7 +560,7 @@ impl Bindings {
             _ => None,
         };
         let current = self.security();
-        let transitions = (0..=MUSIC).filter_map(move |k| {
+        let transitions = (0..=SUPERVISION).filter_map(move |k| {
             if (previous ^ current) & (1 << k) == 0 {
                 return None;
             }
@@ -560,8 +590,17 @@ impl Bindings {
         self.active.clear();
         self.modifiers = ModifiersState::empty();
         self.held.clear();
-        (0..=MUSIC)
+        self.handle_keys.clear();
+        (0..=SUPERVISION)
             .filter_map(move |index| (previous & (1 << index) != 0).then_some(release(index)))
+    }
+}
+
+fn supervision_handle(name: &str) -> Option<bool> {
+    match name {
+        "POWER_INCREASE" | "POWER_DECREASE" => Some(true),
+        "BRAKE_INCREASE" | "BRAKE_DECREASE" | "BRAKE_EMERGENCY" => Some(false),
+        _ => None,
     }
 }
 
@@ -615,7 +654,7 @@ mod tests {
                 let Some(Drive(action)) = input.keyboard(key, true, step > 0) else {
                     unreachable!()
                 };
-                crate::engine::step_single(&mut c, action, 4, 8);
+                crate::engine::step_single(&mut c, action, 4, 8, false);
             }
             assert!(!c.emergency);
             assert_eq!((c.power, c.brake), expected);
@@ -624,31 +663,236 @@ mod tests {
     }
 
     #[test]
-    fn default_dispatch_gaps() -> anyhow::Result<()> {
+    fn combined_single_handle_steps_through_hold_both_ways() {
+        use Action::*;
+        let mut c = openbve_sim::Controls::default();
+        // CabHandles.cs SinglePower/Neutral/Brake, SingleEmergency and HoldBrake.
+        for (key, power, brake, hold, emergency) in [
+            (PowerUp, 1, 0, false, false),
+            (BrakeUp, 0, 0, false, false),
+            (BrakeUp, 0, 0, true, false),
+            (BrakeUp, 0, 1, false, false),
+            (BrakeUp, 0, 2, false, false),
+            (Emergency, 0, 2, false, true),
+            (PowerUp, 0, 2, false, false),
+            (Neutral, 0, 1, false, false),
+            (Neutral, 0, 0, true, false),
+            (Neutral, 0, 0, false, false),
+            (HoldBrake, 0, 0, true, false),
+            (PowerUp, 0, 0, false, false),
+            (PowerUp, 1, 0, false, false),
+            (HoldBrake, 0, 0, true, false),
+            (BrakeUp, 0, 1, false, false),
+            (PowerUp, 0, 0, true, false),
+            (Emergency, 0, 2, false, true),
+        ] {
+            crate::engine::step_single(&mut c, key, 4, 2, true);
+            assert_eq!(
+                (c.power, c.brake, c.hold, c.emergency),
+                (power, brake, hold, emergency)
+            );
+        }
+    }
+    #[test]
+    fn single_handle_replays_compiled_train_manager_control_down() -> anyhow::Result<()> {
+        use anyhow::Context;
+        let trace = include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../openbve-parity/tests/fixtures/physics/handles.txt"
+        ));
+        let mut c = openbve_sim::Controls::default();
+        for (step, line) in trace.lines().enumerate() {
+            let fields = line.split_ascii_whitespace().collect::<Vec<_>>();
+            let [key, power, brake, hold, emergency] = fields.as_slice() else {
+                anyhow::bail!("invalid handle trace")
+            };
+            let name = match *key {
+                "SinglePower" => "SINGLE_POWER",
+                "SingleBrake" => "SINGLE_BRAKE",
+                "SingleNeutral" => "SINGLE_NEUTRAL",
+                "SingleEmergency" => "SINGLE_EMERGENCY",
+                "HoldBrake" => "HOLD_BRAKE",
+                _ => anyhow::bail!("unknown C# control {key}"),
+            };
+            let Drive(action) = digital(name, true, false).context("missing handle mapping")?
+            else {
+                anyhow::bail!("unexpected command")
+            };
+            crate::engine::step_single(&mut c, action, 4, 7, true);
+            assert_eq!(
+                (c.power, c.brake, c.hold, c.emergency),
+                (
+                    power.parse()?,
+                    brake.parse()?,
+                    *hold == "1",
+                    *emergency == "1"
+                ),
+                "C# gesture {step} {key}"
+            );
+        }
+        assert!(trace.lines().count() > 40);
+        Ok(())
+    }
+
+    #[test]
+    fn every_default_binding_dispatches_in_its_runtime_context() -> anyhow::Result<()> {
+        use anyhow::Context;
         let config = openbve_formats::interface::Controls::read(
             &crate::ui::asset().join("Controls/Default.controls"),
         )?;
-        let mut missing = std::collections::BTreeSet::new();
+        assert!(config.bindings.len() >= 114);
         for b in &config.bindings {
-            if digital(&b.command, false, false).is_none()
-                && digital(&b.command, true, false).is_none()
-                && latch(&b.command).is_none()
-            {
-                missing.insert(b.command.as_str());
-            }
+            use openbve_formats::interface::ControlInput;
+            let ControlInput::Keyboard { key, modifiers } = &b.input else {
+                anyhow::bail!("unexpected device")
+            };
+            let code = default_key(key).with_context(|| format!("missing key {key}"))?;
+            let mut input = Bindings {
+                single: b.command.starts_with("SINGLE_"),
+                mode: if matches!(
+                    b.command.as_str(),
+                    "MENU_UP" | "MENU_DOWN" | "MENU_ENTER" | "MENU_BACK"
+                ) {
+                    Mode::Menu
+                } else {
+                    Mode::Driving
+                },
+                config: Some(config.clone()),
+                ..Default::default()
+            };
+            input
+                .modifiers
+                .set(ModifiersState::SHIFT, modifiers & 1 != 0);
+            input
+                .modifiers
+                .set(ModifiersState::CONTROL, modifiers & 2 != 0);
+            input.modifiers.set(ModifiersState::ALT, modifiers & 4 != 0);
+            let expected = latch(&b.command)
+                .map(virtual_down)
+                .or_else(|| digital(&b.command, input.single, false))
+                .with_context(|| format!("missing handler for {}", b.command))?;
+            let dispatched = input
+                .keyboard(code, true, false)
+                .or_else(|| input.camera_keys.get(&code).copied().map(Drive));
+            let expected = if code == F9 && *modifiers == 0 {
+                Command::Menu(F9)
+            } else {
+                expected
+            };
+            assert_eq!(dispatched, Some(expected), "{}", b.command);
         }
-        assert_eq!(
-            missing.into_iter().collect::<Vec<_>>(),
-            [
-                "CYLINDER_COCKS",
-                "DRIVER_SUPERVISION",
-                "PLAY_MIC_SOUNDS",
-                "SWITCH_MENU",
-                "UNCOUPLE_FRONT",
-                "UNCOUPLE_REAR"
-            ]
-        );
         Ok(())
+    }
+
+    fn default_key(key: &str) -> Option<KeyCode> {
+        [
+            KeyA,
+            KeyB,
+            KeyC,
+            KeyD,
+            KeyE,
+            KeyF,
+            KeyG,
+            KeyH,
+            KeyI,
+            KeyJ,
+            KeyK,
+            KeyL,
+            KeyM,
+            KeyN,
+            KeyO,
+            KeyP,
+            KeyQ,
+            KeyR,
+            KeyS,
+            KeyT,
+            KeyU,
+            KeyV,
+            KeyW,
+            KeyX,
+            KeyY,
+            KeyZ,
+            Digit0,
+            Digit1,
+            Digit2,
+            Digit3,
+            Digit4,
+            Digit5,
+            Digit6,
+            Digit7,
+            Digit8,
+            Digit9,
+            Equal,
+            Escape,
+            Space,
+            Insert,
+            Delete,
+            Home,
+            End,
+            PageUp,
+            PageDown,
+            Enter,
+            Backspace,
+            Pause,
+            ArrowLeft,
+            ArrowRight,
+            ArrowUp,
+            ArrowDown,
+            F1,
+            F2,
+            F3,
+            F4,
+            F5,
+            F6,
+            F7,
+            F8,
+            F9,
+            F10,
+            F11,
+            F12,
+            Slash,
+            Period,
+            Comma,
+            Semicolon,
+            BracketLeft,
+            BracketRight,
+            Numpad0,
+            Numpad1,
+            Numpad2,
+            Numpad3,
+            Numpad4,
+            Numpad5,
+            Numpad6,
+            Numpad7,
+            Numpad8,
+            Numpad9,
+            NumpadEnter,
+            NumpadAdd,
+            NumpadSubtract,
+            NumpadDecimal,
+            NumpadMultiply,
+            NumpadDivide,
+        ]
+        .into_iter()
+        .find(|&k| super::super::key_name(k).eq_ignore_ascii_case(key))
+    }
+
+    #[test]
+    fn supervision_balances_focus_loss_and_hold_aliases_share_a_handler() {
+        let mut input = Bindings::default();
+        assert_eq!(
+            input.keyboard(Equal, true, false),
+            Some(Drive(Action::DriverSupervision(true)))
+        );
+        assert_eq!(input.keyboard(Equal, true, true), None);
+        assert_eq!(
+            input.release_all().collect::<Vec<_>>(),
+            vec![Drive(Action::DriverSupervision(false))]
+        );
+        assert_eq!(input.keyboard(Equal, false, false), None);
+        for name in ["BRAKE_HOLD", "HOLD_BRAKE"] {
+            assert_eq!(digital(name, true, false), Some(Drive(Action::HoldBrake)));
+        }
     }
 
     #[test]
@@ -676,6 +920,8 @@ mod tests {
                 F5 => Some(Drive(Action::Key(35, false))),
                 F6 => Some(Drive(Action::Key(36, false))),
                 NumpadEnter => Some(Drive(Action::ReleaseHorn(Horn::Primary))),
+                KeyZ | KeyA => Some(Drive(Action::HandleReleased { power: true })),
+                Period | Comma | Slash => Some(Drive(Action::HandleReleased { power: false })),
                 _ => None,
             };
             assert_eq!(input.keyboard(key, false, false), release);
@@ -921,6 +1167,12 @@ mod tests {
             [Drive(Action::BrakeUp)]
         );
         assert_eq!(b.keyboard(Delete, true, false), None);
+        // Return through the brake deadzone releases the supervision
+        // input once while the shared ATS key remains latched.
+        assert_eq!(
+            b.sample(0, [0.; 6], Camera::Cab),
+            [Drive(Action::HandleReleased { power: false })]
+        );
         assert!(b.sample(0, [0.; 6], Camera::Cab).is_empty());
         assert_eq!(
             b.keyboard(Delete, false, false),
@@ -930,6 +1182,35 @@ mod tests {
         assert!(b.sample(0xffff, axes, Camera::Cab).is_empty());
         Ok(())
     }
+    #[test]
+    fn supplemental_shortcuts_do_not_collide_with_clock_or_f9_log() {
+        use openbve_sim::CouplerEnd;
+        let mut input = Bindings::default();
+        for (key, mods, expected) in [
+            (KeyC, 0, Drive(Action::CylinderCocks)),
+            (KeyC, 2, Command::Clock),
+            (KeyW, 0, Drive(Action::PlayMicSounds)),
+            (Semicolon, 2, Drive(Action::Uncouple(CouplerEnd::Rear))),
+            (Semicolon, 3, Drive(Action::Uncouple(CouplerEnd::Front))),
+            (F9, 0, Command::Menu(F9)),
+            (F9, 2, Command::SwitchMenu),
+        ] {
+            input.modifiers.set(ModifiersState::SHIFT, mods & 1 != 0);
+            input.modifiers.set(ModifiersState::CONTROL, mods & 2 != 0);
+            assert_eq!(input.keyboard(key, true, false), Some(expected));
+            assert_eq!(input.keyboard(key, true, true), None);
+            assert_eq!(input.keyboard(key, false, false), None);
+        }
+        for mode in [Mode::Paused, Mode::SwitchMap] {
+            input.mode = mode;
+            assert_eq!(input.keyboard(F9, true, false), Some(Command::SwitchMenu));
+            input.modifiers = ModifiersState::empty();
+            assert_eq!(input.keyboard(KeyW, true, false), None);
+            assert_eq!(input.keyboard(KeyZ, true, false), None);
+            input.modifiers = ModifiersState::CONTROL;
+        }
+    }
+
     #[test]
     fn display_commands_have_distinct_bindings_and_do_not_repeat() {
         let mut b = Bindings::default();

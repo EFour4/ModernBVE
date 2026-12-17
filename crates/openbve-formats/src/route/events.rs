@@ -622,13 +622,39 @@ impl Runtime {
             "switch" | "switcht" | "playerpath" => {
                 p = base;
                 let fixed = k == "playerpath";
+                // Track.cs rejects malformed switch indices rather than
+                // silently attaching these points to the primary rail.
+                if (0..2).any(|i| !c.arg(i).is_empty() && c.int(i, -1) < 0) {
+                    self.warnings.push(c.warning("invalid switch rail index"));
+                    return Ok(());
+                }
+                let mut initial = if fixed { d } else { c.int(2, a) };
+                if !fixed && !c.arg(2).is_empty() && number(c.arg(2)).is_none() {
+                    self.warnings
+                        .push(c.warning("invalid initial switch setting"));
+                    return Ok(());
+                }
+                if initial < 0 {
+                    self.warnings
+                        .push(c.warning("negative initial switch setting"));
+                    initial = a;
+                }
+                let spring = if fixed || c.arg(3).is_empty() {
+                    None
+                } else {
+                    Some(c.arg(3).to_ascii_lowercase().parse().unwrap_or_else(|_| {
+                        self.warnings
+                            .push(c.warning("invalid switch spring return"));
+                        false
+                    }))
+                };
                 Event::Switch {
                     rail: RailId(a),
                     other: RailId(d),
-                    initial: RailId(if fixed { d } else { c.int(2, a) }),
+                    initial: RailId(initial),
                     fixed,
                     trailing: k == "switcht",
-                    spring: c.arg(3).to_ascii_lowercase().parse().ok(),
+                    spring,
                     name: c.arg(if fixed { 2 } else { 4 }).into(),
                     tracks: [c.arg(5).into(), c.arg(6).into()],
                 }

@@ -27,6 +27,40 @@ impl Notice {
 }
 
 impl State {
+    pub fn uncouple_notice(
+        &mut self,
+        car: usize,
+        end: openbve_sim::CouplerEnd,
+        result: Option<Result<(), openbve_sim::UncoupleError>>,
+    ) {
+        use openbve_sim::{CouplerEnd, UncoupleError};
+        let text = match result {
+            None => (
+                "notification.switchexterior_uncouple",
+                "Switch to exterior view to uncouple.",
+            ),
+            Some(Err(UncoupleError::EndOfTrain)) => {
+                ("notification.unable_uncouple", "Unable to uncouple here.")
+            }
+            Some(Err(UncoupleError::Fixed)) => {
+                ("notification.fixed_uncouple", "This coupler is fixed.")
+            }
+            Some(Ok(())) => match end {
+                CouplerEnd::Front => (
+                    "notification.exterior_uncouplefront",
+                    "Uncoupled in front of car",
+                ),
+                CouplerEnd::Rear => ("notification.exterior_uncouplerear", "Uncoupled behind car"),
+            },
+        };
+        let suffix = if matches!(result, Some(Ok(()))) {
+            format!(" {}", car + 1)
+        } else {
+            String::new()
+        };
+        self.post(Kind::Uncouple, 5., text, suffix);
+    }
+
     fn post(
         &mut self,
         kind: Kind,

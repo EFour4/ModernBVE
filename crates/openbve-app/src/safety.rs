@@ -53,10 +53,12 @@ fn handles(c: Controls, s: VehicleSpecs) -> Handles {
             Direction::Reverse => -1,
         },
         power: c.power as i32,
+        hold_brake: s.hold_brake && c.hold && !c.emergency && c.brake == 0,
         brake: if c.emergency {
             s.brake_notches + 1
         } else {
-            (c.brake as i32 + i32::from(c.brake > 0 && s.hold_brake)).min(s.brake_notches)
+            (c.brake as i32 + i32::from((c.brake > 0 || c.hold) && s.hold_brake))
+                .min(s.brake_notches)
         },
         ..Default::default()
     }
@@ -116,6 +118,7 @@ fn apply(h: Handles, s: VehicleSpecs, d: &TrainDat) -> Controls {
             h.power.clamp(0, s.power_notches) as u32
         },
         brake,
+        hold: s.hold_brake && !emergency && brake == 0 && (h.brake == 1 || h.hold_brake),
         emergency,
     }
 }
@@ -317,6 +320,44 @@ impl Safety {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn combined_hold_notches_match_plugin_get_handles() -> Result<()> {
+        let mut dat = openbve_formats::train::parse_train_dat(include_str!("../demo/train.dat"))?;
+        dat.handles.kind = HandleType::Single;
+        dat.handles.brake = 2;
+        dat.brake.system = BrakeSystem::ElectricCommand;
+        dat.devices.hold_brake = true;
+        let s = specs(&dat)?;
+        for (brake, hold, emergency, wire) in [
+            (0, false, false, 0),
+            (0, true, false, 1),
+            (1, false, false, 2),
+            (2, false, false, 3),
+            (2, false, true, 4),
+        ] {
+            let c = Controls {
+                brake,
+                hold,
+                emergency,
+                ..Default::default()
+            };
+            let h = handles(c, s);
+            assert_eq!((h.brake, h.hold_brake), (wire, hold));
+            assert_eq!(apply(h, s, &dat), c);
+            assert_eq!(
+                apply(
+                    Handles {
+                        hold_brake: false,
+                        ..h
+                    },
+                    s,
+                    &dat
+                ),
+                c
+            );
+        }
+        Ok(())
+    }
     #[test]
     fn air_hold_and_emergency_match_plugin_get_handles() -> Result<()> {
         let mut dat = openbve_formats::train::parse_train_dat(include_str!("../demo/train.dat"))?;

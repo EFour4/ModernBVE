@@ -4,8 +4,13 @@
 //! (LICENSE-Studio-MIT). Optional BveTsHacks are off.
 mod dat;
 mod extensions;
+mod steam;
+pub use steam::SteamEquipment;
+mod supervision;
+mod train_xml;
 pub use dat::{parse_train_dat, read_train_dat};
 pub use extensions::*;
+pub use supervision::*;
 
 use crate::DiagnosticWarning;
 use glam::DVec3;

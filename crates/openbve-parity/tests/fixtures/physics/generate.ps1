@@ -27,6 +27,7 @@ $members = @{
     Speed = 'Car/CarBase.cs', 'public void UpdateSpeed('
     Consist = 'Train/TrainBase.cs', 'private void UpdateSpeeds('
     ConstantSpeed = 'Car/Systems/ConstantSpeedDevice.cs', 'public void Update(ref double Acceleration)'
+    HoldBrake = 'Car/Systems/HoldBrake.cs', 'public void Update(ref double Deceleration, bool Enabled)'
     Target = 'Motor/BVE4/BVEMotorCar.cs', 'public override double TargetAcceleration'
     Rate = 'Brake/CarBrake.cs', 'internal double GetRate('
     Deceleration = 'Brake/CarBrake.cs', 'public double DecelerationAtServiceMaximumPressure('
@@ -45,3 +46,8 @@ dotnet $csc -nologo -noconfig -nostdlib "-r:$framework/mscorlib.dll" "-r:$framew
 if ($LASTEXITCODE) { throw "Reference compile failed" }
 & $exe "$PSScriptRoot/traces.txt" "$PSScriptRoot/consist.txt"
 if ($LASTEXITCODE) { throw "Reference run failed" }
+$handles = Join-Path $temp "Handles.exe"
+dotnet $csc -nologo -noconfig -nostdlib "-r:$framework/mscorlib.dll" "-out:$handles" "$PSScriptRoot/Handles.cs" "$tm/Handles/CabHandles.cs" "$tm/Handles/Brake/Handles.AirBrake.States.cs"
+if ($LASTEXITCODE) { throw "CabHandles reference compile failed" }
+& $handles "$PSScriptRoot/handles.txt"
+if ($LASTEXITCODE) { throw "CabHandles reference run failed" }

@@ -1,5 +1,7 @@
 //! One stereo block per simulation tick. Headless and desktop share this mixer.
 mod announcements;
+mod microphone;
+mod supervision;
 use anyhow::{Context, Result};
 use glam::DVec3;
 use openbve_audio::{
@@ -185,6 +187,10 @@ pub struct Soundscape {
     cars: Vec<CarAudio>,
     rail: Option<RailSounds>,
     pa: announcements::Announcements,
+    mic: microphone::Monitor,
+    supervision: supervision::Alerts,
+    uncouple_clips: [Option<(Clip, openbve_formats::cab::SupervisionSound)>; 2],
+    pending_cut: Option<openbve_sim::CouplerEnd>,
     horns: Vec<HornSound>,
     doors: [[Option<Clip>; 2]; 2],
     door_targets: [bool; 2],
@@ -207,6 +213,10 @@ impl Soundscape {
             cars: Vec::new(),
             rail: None,
             pa: Default::default(),
+            mic: Default::default(),
+            supervision: Default::default(),
+            uncouple_clips: Default::default(),
+            pending_cut: None,
             horns: Vec::new(),
             doors: Default::default(),
             door_targets: [false; 2],
@@ -323,6 +333,29 @@ impl Soundscape {
                 });
             }
         }
+        match openbve_formats::cab::read_coupler_sounds(&vfs) {
+            Ok(cues) => {
+                for (slot, cue) in scene.uncouple_clips.iter_mut().zip(cues) {
+                    if let Some(cue) = cue {
+                        match decode(&cue.name, true) {
+                            Ok(Some(clip)) => *slot = Some((clip, cue)),
+                            Ok(None) => {}
+                            Err(error) => scene
+                                .report
+                                .warnings
+                                .push(format!("Coupler {}: {error}", cue.name)),
+                        }
+                    }
+                }
+            }
+            Err(error) => scene
+                .report
+                .warnings
+                .push(format!("Coupler sound.xml: {error}")),
+        }
+        scene
+            .supervision
+            .load(&vfs, &mut scene.report.warnings, decode);
         Ok(scene)
     }
 
@@ -361,11 +394,29 @@ impl Soundscape {
         self.commands = Some(*sound);
     }
 
+    pub fn uncouple(&mut self, end: openbve_sim::CouplerEnd) {
+        self.pending_cut = Some(end);
+    }
     pub fn tick(&mut self, t: &Train, route: &Route, listener: DVec3) -> Result<()> {
         let spec = t.specification();
         let rail = self
             .rail
             .get_or_insert_with(|| RailSounds::from_route(route));
+        let cut = self.pending_cut.take();
+        if self.cars.len() > t.cars().len() {
+            let count = self.cars.len() - t.cars().len();
+            let removed = if cut == Some(openbve_sim::CouplerEnd::Front) {
+                0..count
+            } else {
+                t.cars().len()..self.cars.len()
+            };
+            for mut audio in self.cars.drain(removed.clone()) {
+                audio.stop(&mut self.mixer);
+            }
+            for voice in self.door_voices.drain(removed).flatten().flatten() {
+                self.mixer.stop(voice);
+            }
+        }
         self.cars.resize_with(t.cars().len(), CarAudio::default);
         self.door_voices.resize(t.cars().len(), [None; 2]);
         let targets = t.doors.target();
@@ -381,6 +432,32 @@ impl Soundscape {
             let pose = t.render(CarIndex(i), 1.).context("missing audio car")?;
             let center = route.track.follow(pose.position, false)?;
             let velocity = center.orientation.direction * pose.speed;
+            if cut.is_some() {
+                // CarBase.cs plays the last retained coupler for either end.
+                let joint = t.cars().len() - 1;
+                for (owner, cue) in [joint, spec.cab.car.0]
+                    .into_iter()
+                    .zip(&self.uncouple_clips)
+                {
+                    if i == owner
+                        && let Some((clip, cue)) = cue
+                    {
+                        let offset = if cue.has_position {
+                            cue.position
+                        } else {
+                            -0.5 * spec.car.length * DVec3::Z
+                        };
+                        let emitter = Emitter {
+                            position: center.position.0
+                                + center.orientation.transform_vector(offset),
+                            velocity,
+                            radius: cue.radius,
+                        };
+                        self.mixer
+                            .play(clip.clone(), emitter, Playback::default(), false);
+                    }
+                }
+            }
             for (side, &opening) in targets.iter().enumerate() {
                 let voice = &mut self.door_voices[i][side];
                 let emitter = Emitter {
@@ -453,6 +530,7 @@ impl Soundscape {
                 audio.update(&mut self.mixer, &self.clips, &spec.motor, state, STEP);
             }
             if spec.cab.car.0 == i {
+                self.supervision.tick(&mut self.mixer, t, &center, velocity);
                 let o = center.orientation;
                 ear.right = o.side;
                 let position = center.position.0 + o.direction * (0.5 * spec.car.length);
@@ -482,12 +560,14 @@ impl Soundscape {
         self.door_targets = targets;
         let mut block = [[0.; 2]; BLOCK];
         self.mixer.render(ear, &mut block);
+        self.mic.mix(ear, &mut block, self.muted);
         if !self.muted
             && let Some(output) = &mut self.output
             && let Err(error) = output.submit(&block)
         {
             eprintln!("Audio output disconnected: {error}");
             self.output = None;
+            self.mic.stop();
         }
         self.peak = block
             .iter()
@@ -501,6 +581,45 @@ impl Soundscape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn uncoupling_stops_removed_voices_and_fires_coupler_sounds_once() -> Result<()> {
+        use openbve_sim::{Controls, CouplerEnd, Driver, World};
+        let folder = tempfile::tempdir()?;
+        let wav = include_bytes!("../../openbve-audio/tests/fixtures/tone.wav");
+        fs::write(folder.path().join("break.wav"), wav)?;
+        fs::write(
+            folder.path().join("sound.xml"),
+            "<openBVE><CarSounds><Coupler><Uncouple><FileName>break.wav</FileName></Uncouple><UncoupleCab><FileName>break.wav</FileName><Position>0,1,2</Position></UncoupleCab></Coupler></CarSounds></openBVE>",
+        )?;
+        let mut scene = Soundscape::new(Some(folder.path()))?;
+        let mut dat = crate::demo_train()?;
+        dat.car.motors = 1;
+        dat.car.trailers = 1;
+        let route = crate::demo_route()?;
+        let mut world = World::new(&route);
+        let train = Train::new(dat, 100., 0.)?;
+        scene.tick(&train, &route, DVec3::ZERO)?;
+        let stale = scene.mixer.play(
+            Clip::decode(wav.to_vec())?,
+            Emitter::default(),
+            Playback::default(),
+            true,
+        );
+        scene.door_voices[0][0] = Some(stale);
+        let id = world.add(train, Driver::Manual(Controls::default()));
+        world.uncouple(id, CarIndex(1), CouplerEnd::Front)?;
+        scene.uncouple(CouplerEnd::Front);
+        let player = world.train(id).context("player train")?;
+        scene.tick(player, &route, DVec3::ZERO)?;
+        assert!(!scene.mixer.is_playing(stale));
+        assert_eq!(scene.mixer.voices(), 2);
+        for _ in 0..HZ {
+            scene.tick(player, &route, DVec3::ZERO)?;
+        }
+        assert_eq!(scene.mixer.voices(), 0);
+        Ok(())
+    }
 
     #[test]
     fn door_sound_durations_drive_open_and_close_independently() -> Result<()> {

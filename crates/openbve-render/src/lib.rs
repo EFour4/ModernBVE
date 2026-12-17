@@ -11,6 +11,7 @@ pub use material::{
 };
 pub mod geometry;
 pub mod lighting;
+pub mod switch_map;
 pub mod texture;
 pub mod ui;
 pub mod visibility;

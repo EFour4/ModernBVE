@@ -166,6 +166,33 @@ fn motor_sound_table_units_and_rounding() -> Result<(), FormatError> {
     Ok(())
 }
 #[test]
+fn train_xml_couplers_attach_to_preceding_cars_and_preserve_unlisted_defaults()
+-> Result<(), FormatError> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/train/uncouple.xml");
+    let mut consist = sample()?.consist()?;
+    let device = consist.apply_train_xml(&path, CarIndex(1))?;
+    assert_eq!(device.map(|s| s.intervention_time), Some(21.));
+    let first = &consist.cars[0].coupler;
+    assert!(!first.can_uncouple);
+    assert_eq!(first.distances, [0.2, 0.35]);
+    assert_eq!(first.behaviour, UncouplingBehaviour::Emergency);
+    let next = &consist.cars[1].coupler;
+    assert!(next.can_uncouple);
+    assert_eq!(
+        next.behaviour,
+        UncouplingBehaviour::ReleasedUncoupledConsist
+    );
+    assert_eq!(next.distances, [0.25; 2]);
+    let default = &consist.cars[2].coupler;
+    assert!(default.can_uncouple);
+    assert_eq!(
+        default.behaviour,
+        UncouplingBehaviour::EmergencyUncoupledConsist
+    );
+    Ok(())
+}
+
+#[test]
 fn extensions_consist_and_reversals() -> Result<(), FormatError> {
     let train = sample()?;
     let consist = read_extensions_cfg(

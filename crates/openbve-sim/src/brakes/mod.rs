@@ -77,6 +77,12 @@ pub struct BrakeOutput {
 }
 
 #[derive(Clone, Debug, Default)]
+struct HoldBrake {
+    output: f64,
+    next: f64,
+}
+
+#[derive(Clone, Debug, Default)]
 struct Regeneration {
     delay: UpDown<f64>,
     maximum: f64,
@@ -138,6 +144,7 @@ pub struct Brake {
     motor_car: bool,
     main_equipment: bool,
     regen: Regeneration,
+    hold: HoldBrake,
     service_deceleration: f64,
     limits: Pressure,
     cylinder_rate: UpDown<f64>,
@@ -193,6 +200,7 @@ impl Brake {
                 maximum: dat.motor_deceleration(),
                 ..Regeneration::default()
             },
+            hold: HoldBrake::default(),
             service_deceleration: dat.performance.deceleration,
             limits: dat.pressure,
             cylinder_rate: dat.motion.cylinder_rate,
@@ -219,6 +227,35 @@ impl Brake {
 
     pub fn actual_notch(&self) -> u32 {
         self.handle.actual
+    }
+
+    pub(super) fn reset_hold(&mut self) {
+        self.hold = HoldBrake::default();
+    }
+
+    /// Train/BrakeSystem.cs:223 and Car/Systems/HoldBrake.cs. This feedback
+    /// replaces zero motor demand even below the normal regeneration cut-off.
+    /// Disabling it clears output but preserves the half-second sample clock.
+    pub(super) fn apply_hold(
+        &mut self,
+        output: &mut BrakeOutput,
+        enabled: bool,
+        time: f64,
+        acceleration: f64,
+        perceived_speed: f64,
+    ) {
+        if !enabled || output.motor != 0. {
+            self.hold.output = 0.;
+            return;
+        }
+        if time >= self.hold.next {
+            self.hold.next = time + 0.5;
+            if perceived_speed != 0. {
+                self.hold.output += 0.8 * acceleration * perceived_speed.signum();
+            }
+            self.hold.output = self.hold.output.max(0.).min(self.regen.maximum);
+        }
+        output.motor = self.hold.output;
     }
 
     pub(super) fn set_loco_brake(&mut self, value: u32) {
