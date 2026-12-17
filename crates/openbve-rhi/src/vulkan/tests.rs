@@ -9,6 +9,45 @@ use naga::{
 };
 
 #[test]
+fn masked_indirect_draws_respect_gpu_count_and_preserve_the_batch() -> Result<()> {
+    use crate::{CountedEncoder, Shader, TextureFormat};
+    let mut device = match VulkanDevice::new(AdapterPreference::Auto) {
+        Err(RhiError::Unavailable(_)) => return Ok(()),
+        result => result?,
+    };
+    std::rc::Rc::get_mut(&mut device.0)
+        .ok_or(RhiError::Driver("unexpected shared test device"))?
+        .counted_draws = false;
+    let source = "
+        @vertex fn vertex(@builtin(vertex_index) id:u32) -> @builtin(position) vec4f {
+            return vec4f(select(-1.0, 3.0, id%3u == 1u), select(-1.0, 3.0, id%3u == 2u),
+                         select(0.25, 0.75, id >= 3u), 1.0);
+        }
+        @fragment fn fragment() -> @location(0) vec4f { return vec4f(1.0); }";
+    let raster = device.create_render_pipeline(
+        Shader::new(source, "vertex"),
+        Shader::new(source, "fragment"),
+    )?;
+    let color = device.create_texture(1, 1, TextureFormat::Rgba8Unorm)?;
+    let depth = device.create_texture(1, 1, TextureFormat::Depth32Float)?;
+    let indices = device.create_buffer(BufferKind::Index, &[0, 1, 2])?;
+    let words = [3, 1, 0, 0, 0, 3, 1, 0, 3, 0];
+    let args = device.create_buffer(BufferKind::Indirect, &words)?;
+    let count = device.create_buffer(BufferKind::Storage, &[99])?;
+    let queue = device.queue();
+    for (n, z) in [(0, 0.0_f32), (1, 0.25), (9, 0.75)] {
+        let mut cmd = device.create_encoder();
+        let change = device.create_buffer(BufferKind::Storage, &[n])?;
+        cmd.copy_words(&change, 0, &count, 0, 1)?;
+        cmd.draw_indexed_indirect_count(&raster, &color, &depth, &indices, &args, &count)?;
+        queue.submit(cmd)?;
+        assert_eq!(queue.read_texture(&depth)?, z.to_le_bytes());
+        assert_eq!(queue.read_buffer(&args)?, words);
+    }
+    Ok(())
+}
+
+#[test]
 fn compute_workgroup_respects_native_limits() -> Result<()> {
     let device = match VulkanDevice::new(AdapterPreference::Auto) {
         Err(RhiError::Unavailable(_)) => return Ok(()),
@@ -112,7 +151,6 @@ fn indexed_storage_reads_and_reclaims_slots() -> Result<()> {
     Ok(())
 }
 
-#[cfg(windows)]
 #[test]
 fn presentation_reads_only_visible_rgba_words_top_down() -> Result<()> {
     use ash::vk;

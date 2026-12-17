@@ -173,7 +173,6 @@ impl Native {
         let fs = self.module(fragment, Stage::Fragment)?;
         self.graphics(vs, fs, vk::Format::R8G8B8A8_UNORM, true)
     }
-    #[cfg(windows)]
     pub(super) fn presentation_pipeline(
         self: &Rc<Self>,
         format: vk::Format,

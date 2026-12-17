@@ -5,6 +5,9 @@
 mod api;
 #[cfg(windows)]
 pub mod desktop;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[path = "desktop_sdl.rs"]
+pub mod desktop;
 #[cfg(windows)]
 pub mod dx11;
 #[cfg(windows)]

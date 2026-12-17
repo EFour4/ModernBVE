@@ -112,7 +112,6 @@ impl RailSounds {
 pub struct Soundscape {
     pub report: crate::assets::LoadReport,
     pub muted: bool,
-    #[cfg(windows)]
     output: Option<openbve_rhi::desktop::StereoOutput>,
     pub peak: f32,
     pub samples: u64,
@@ -131,7 +130,6 @@ impl Soundscape {
     pub fn new(folder: Option<&Path>) -> Result<Self> {
         let mut scene = Self {
             report: Default::default(),
-            #[cfg(windows)]
             output: None,
             muted: false,
             peak: 0.,
@@ -218,7 +216,6 @@ impl Soundscape {
         Ok(scene)
     }
 
-    #[cfg(windows)]
     pub fn connect(&mut self) {
         match openbve_rhi::desktop::StereoOutput::open() {
             Ok(output) => self.output = Some(output),
@@ -321,7 +318,6 @@ impl Soundscape {
         }
         let mut block = [[0.; 2]; BLOCK];
         self.mixer.render(ear, &mut block);
-        #[cfg(windows)]
         if !self.muted
             && let Some(output) = &mut self.output
             && let Err(error) = output.submit(&block)

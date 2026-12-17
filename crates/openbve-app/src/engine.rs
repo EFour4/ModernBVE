@@ -785,7 +785,6 @@ impl Engine<'_> {
         }
         Ok(())
     }
-    #[cfg(windows)]
     pub fn preload(&mut self, window: std::sync::Arc<winit::window::Window>) -> Result<bool> {
         let t = self.world.train(self.id).context("missing train")?;
         self.display.loading(t, window)

@@ -127,7 +127,6 @@ pub trait Display {
     fn reposition(&mut self);
     fn cab_draws(&self) -> &[crate::assets::CabGlyph];
     fn pump(&mut self, t: &Train) -> Result<f64>;
-    #[cfg(windows)]
     fn loading(&mut self, t: &Train, window: std::sync::Arc<winit::window::Window>)
     -> Result<bool>;
     fn draw(&mut self, view: Viewpoint<'_>, hud: &View, output: Output) -> Result<Vec<u32>>;
@@ -152,9 +151,7 @@ pub struct Resident<D: AccelerationDevice> {
     page: RoutePage<'static, D>,
 }
 pub struct Graphics<'a, D: AccelerationDevice + DesktopDevice> {
-    #[cfg(windows)]
     pub presenter: Option<D::Swapchain>,
-    #[cfg(windows)]
     pub progress: Option<crate::launcher::Screen<D>>,
     pub renderer: LitRenderer<D>,
     pub sources: Sources,
@@ -182,7 +179,6 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         self.stream_frame(t, false)?;
         Ok(self.resident.as_ref().context("no scene page")?.center)
     }
-    #[cfg(windows)]
     fn loading(
         &mut self,
         t: &Train,
@@ -268,7 +264,6 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         Ok(false)
     }
     fn draw(&mut self, view: Viewpoint<'_>, hud: &View, output: Output) -> Result<Vec<u32>> {
-        #[cfg(windows)]
         if let Output::Window { extent, .. } = &output
             && self.extent != *extent
         {
@@ -427,7 +422,6 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             probes: &[],
         };
         let composite = match &output {
-            #[cfg(windows)]
             Output::Window {
                 extent, fps, dpi, ..
             } => Some((*extent, *fps, *dpi)),
@@ -461,7 +455,6 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         let frame = self
             .renderer
             .render(self.device, camera, &mut resident.page, scene)?;
-        #[cfg(windows)]
         if let Output::Window { handle, extent, .. } = output {
             if self.presenter.is_none() {
                 self.presenter = Some(
@@ -476,8 +469,6 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             )?;
             return Ok(Vec::new());
         }
-        #[cfg(not(windows))]
-        let _ = (hud, output);
         if matches!(output, Output::Capture) {
             return Ok(
                 crate::ui::capture(self.device, &frame.buffer, self.extent, frame.color)?

@@ -1,4 +1,4 @@
-//! Windows surface, one acquire semaphore per synchronous queue submission,
+//! Native surface, one acquire semaphore per synchronous queue submission,
 //! and one render-complete semaphore per image (the timeline does not retire
 //! presentation engine waits).
 use super::{Native, VulkanBuffer, VulkanDevice, VulkanPipeline};
@@ -13,6 +13,8 @@ pub struct VulkanSwapchain {
     surface: vk::SurfaceKHR,
     images: Option<Images>,
     fragment: crate::Shader<'static>,
+    #[cfg(target_os = "macos")]
+    _metal_layer: raw_window_metal::Layer,
     _window: WindowHandle,
 }
 
@@ -68,23 +70,13 @@ impl PresentDevice for VulkanDevice {
         let (physical, family) = self
             .0
             .presentation
-            .ok_or_else(|| RhiError::Unavailable("Vulkan Win32 presentation unsupported".into()))?;
+            .ok_or_else(|| RhiError::Unavailable("Vulkan presentation unsupported".into()))?;
         let loader = &self.0._loader;
-        let win32 = loader
-            .win32
-            .as_ref()
-            .ok_or(RhiError::Driver("no Vulkan Win32 surface extension"))?;
-        let info = vk::Win32SurfaceCreateInfoKHR::default()
-            .hwnd(window.hwnd.get())
-            .hinstance(
-                window
-                    .hinstance
-                    .ok_or(RhiError::Invalid("missing Win32 module handle"))?
-                    .get(),
-            );
         let api = khr::surface::Instance::new(&loader._entry, &loader.instance);
-        // SAFETY: WindowHandle retains a live Win32 window on its GUI thread.
-        let surface = unsafe { win32.create_win32_surface(&info, None) }?;
+        #[cfg(not(target_os = "macos"))]
+        let surface = super::wsi::surface(loader, &window)?;
+        #[cfg(target_os = "macos")]
+        let (surface, layer) = super::macos::surface(loader, &window)?;
         let chain = VulkanSwapchain {
             native: self.0.clone(),
             physical,
@@ -92,6 +84,8 @@ impl PresentDevice for VulkanDevice {
             surface,
             images: None,
             fragment,
+            #[cfg(target_os = "macos")]
+            _metal_layer: layer,
             _window: window,
         };
         // SAFETY: the queried family and surface belong to this Vulkan instance.

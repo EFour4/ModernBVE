@@ -52,7 +52,6 @@ pub(crate) fn shader(input: Shader<'_>, stage: Stage) -> Result<Translation> {
     layout(translated, stage)
 }
 
-#[cfg(windows)]
 pub(crate) fn presentation(fragment: Shader<'_>) -> Result<Translation> {
     let translated = shader::translate(fragment.wgsl, Stage::Fragment, fragment.entry)?;
     if !matches!(translated.bindings.as_slice(),

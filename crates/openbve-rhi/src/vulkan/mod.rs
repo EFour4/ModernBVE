@@ -1,8 +1,9 @@
 //! Vulkan 1.3 backend. Rc confines the queue, command pool and descriptor
 //! updates to one thread. A timeline protects asynchronous BLAS copies.
 mod commands;
+#[cfg(target_os = "macos")]
+mod macos;
 mod pipeline;
-#[cfg(windows)]
 mod present;
 mod resources;
 mod rt;
@@ -10,6 +11,7 @@ mod sampled;
 #[cfg(test)]
 mod tests;
 mod validation;
+mod wsi;
 
 use crate::{
     Adapter, AdapterInfo, AdapterPreference, BackendCapabilities, BufferKind, Device, FeatureLevel,
@@ -24,7 +26,6 @@ use std::{
 
 pub use commands::{VulkanEncoder, VulkanQueue};
 pub use pipeline::VulkanPipeline;
-#[cfg(windows)]
 pub use present::VulkanSwapchain;
 pub use resources::{VulkanBuffer, VulkanTexture};
 pub use rt::{VulkanBlas, VulkanTlas};
@@ -43,6 +44,7 @@ struct Loader {
     _entry: ash::Entry,
     validation: bool,
     debug: Option<validation::Debug>,
+    surfaces: Vec<&'static std::ffi::CStr>,
     #[cfg(windows)]
     win32: Option<khr::win32_surface::Instance>,
 }
@@ -58,8 +60,8 @@ struct Native {
     _loader: Rc<Loader>,
     device: ash::Device,
     caps: BackendCapabilities,
+    counted_draws: bool,
     adapter: AdapterInfo,
-    #[cfg(windows)]
     presentation: Option<(vk::PhysicalDevice, u32)>,
     limits: vk::PhysicalDeviceLimits,
     allocator: Option<RefCell<Allocator>>,
@@ -115,6 +117,9 @@ impl VulkanDevice {
         Self::open(preference, true)
     }
     fn open(preference: AdapterPreference, request_validation: bool) -> Result<Self> {
+        #[cfg(target_os = "macos")]
+        let entry = macos::entry()?;
+        #[cfg(not(target_os = "macos"))]
         // SAFETY: the system Vulkan loader remains live in Loader until after
         // instance teardown. No user-controlled function pointers are supplied.
         let entry =
@@ -128,14 +133,10 @@ impl VulkanDevice {
                 .iter()
                 .any(|e| e.extension_name_as_c_str() == Ok(name))
         };
-        #[cfg(windows)]
-        let wsi = supports(khr::surface::NAME) && supports(khr::win32_surface::NAME);
-        #[cfg(windows)]
-        if wsi {
-            extensions.extend([
-                khr::surface::NAME.as_ptr(),
-                khr::win32_surface::NAME.as_ptr(),
-            ]);
+        let surfaces = wsi::supported(&available);
+        if !surfaces.is_empty() {
+            extensions.push(khr::surface::NAME.as_ptr());
+            extensions.extend(surfaces.iter().map(|name| name.as_ptr()));
         }
         let validation = request_validation && validation::available(&entry)?;
         let debug = validation && supports(ash::ext::debug_utils::NAME);
@@ -144,6 +145,11 @@ impl VulkanDevice {
         }
         let layers = [validation::LAYER.as_ptr()];
         let mut info = vk::InstanceCreateInfo::default().application_info(&app);
+        #[cfg(target_os = "macos")]
+        if supports(khr::portability_enumeration::NAME) {
+            extensions.push(khr::portability_enumeration::NAME.as_ptr());
+            info = info.flags(vk::InstanceCreateFlags::ENUMERATE_PORTABILITY_KHR);
+        }
         let features = [vk::ValidationFeatureEnableEXT::SYNCHRONIZATION_VALIDATION];
         let mut sync = vk::ValidationFeaturesEXT::default().enabled_validation_features(&features);
         if validation {
@@ -167,7 +173,9 @@ impl VulkanDevice {
         })?;
         let mut loader = Loader {
             #[cfg(windows)]
-            win32: wsi.then(|| khr::win32_surface::Instance::new(&entry, &instance)),
+            win32: (!surfaces.is_empty())
+                .then(|| khr::win32_surface::Instance::new(&entry, &instance)),
+            surfaces,
             validation,
             debug: None,
             instance,
@@ -258,23 +266,29 @@ impl Native {
             return Ok(None);
         };
         let family = family as u32;
-        #[cfg(windows)]
-        let present_family = loader.win32.as_ref().and_then(|win32| {
-            if !extensions
+        let swapchain_available = !loader.surfaces.is_empty()
+            && extensions
                 .iter()
-                .any(|e| e.extension_name_as_c_str() == Ok(khr::swapchain::NAME))
-            {
-                return None;
-            }
-            families.iter().enumerate().find_map(|(i, f)| {
-                // SAFETY: this instance enabled Win32 and the family is enumerated above.
-                (suitable(f)
-                    && unsafe {
-                        win32.get_physical_device_win32_presentation_support(physical, i as u32)
-                    })
-                .then_some(i as u32)
-            })
-        });
+                .any(|e| e.extension_name_as_c_str() == Ok(khr::swapchain::NAME));
+        #[cfg(windows)]
+        let present_family = loader
+            .win32
+            .as_ref()
+            .filter(|_| swapchain_available)
+            .and_then(|win32| {
+                families.iter().enumerate().find_map(|(i, f)| {
+                    // SAFETY: this instance enabled Win32 and the family is enumerated above.
+                    (suitable(f)
+                        && unsafe {
+                            win32.get_physical_device_win32_presentation_support(physical, i as u32)
+                        })
+                    .then_some(i as u32)
+                })
+            });
+        // The Unix device is created before winit supplies the display.
+        // Validate actual surface support when attaching the window.
+        #[cfg(not(windows))]
+        let present_family = swapchain_available.then_some(family);
         #[cfg(windows)]
         let family = present_family.unwrap_or(family);
         let rt_names = [
@@ -306,12 +320,12 @@ impl Native {
             core.sampler_anisotropy,
             core.multi_draw_indirect,
             core.draw_indirect_first_instance,
-            f12.draw_indirect_count,
             f12.timeline_semaphore,
             f13.dynamic_rendering,
             f13.synchronization2,
         ]
         .contains(&vk::FALSE)
+            || (!cfg!(target_os = "macos") && f12.draw_indirect_count == vk::FALSE)
         {
             return Ok(None);
         }
@@ -350,8 +364,9 @@ impl Native {
             .sampler_anisotropy(true)
             .multi_draw_indirect(true)
             .draw_indirect_first_instance(true);
+        let counted_draws = f12.draw_indirect_count == vk::TRUE;
         let mut f12 = vk::PhysicalDeviceVulkan12Features::default()
-            .draw_indirect_count(true)
+            .draw_indirect_count(counted_draws)
             .timeline_semaphore(true)
             .buffer_device_address(rt_enabled)
             .descriptor_indexing(bindless)
@@ -362,9 +377,15 @@ impl Native {
             .dynamic_rendering(true)
             .synchronization2(true);
         let mut names = Vec::new();
-        #[cfg(windows)]
         if present_family.is_some() {
             names.push(khr::swapchain::NAME.as_ptr());
+        }
+        #[cfg(target_os = "macos")]
+        if extensions
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(khr::portability_subset::NAME))
+        {
+            names.push(khr::portability_subset::NAME.as_ptr());
         }
         let mut desc = vk::DeviceCreateInfo::default()
             .queue_create_infos(&queues)
@@ -381,15 +402,11 @@ impl Native {
         let desc = desc.enabled_extension_names(&names);
         // SAFETY: supported features and queue were queried above. pNext lives through creation.
         let device = unsafe { instance.create_device(physical, &desc, None) }?;
-        let native = Self::init(
+        let mut native = Self::init(
             loader, physical, props, family, device, bindless, rt_enabled,
         )?;
-        #[cfg(windows)]
-        let native = {
-            let mut native = native;
-            native.presentation = present_family.map(|f| (physical, f));
-            native
-        };
+        native.presentation = present_family.map(|f| (physical, f));
+        native.counted_draws = counted_draws;
         Ok(Some(native))
     }
 
@@ -444,6 +461,7 @@ impl Native {
             .sum();
         let mut native = Self {
             _loader: loader.clone(),
+            counted_draws: false,
             adapter: AdapterInfo {
                 vram_bytes,
                 name: props
@@ -460,7 +478,6 @@ impl Native {
                     ),
                 validation: loader.validation,
             },
-            #[cfg(windows)]
             presentation: None,
             device,
             caps,

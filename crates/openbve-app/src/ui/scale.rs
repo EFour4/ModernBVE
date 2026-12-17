@@ -30,7 +30,8 @@ impl ScaleChoice {
     }
     pub fn label(self) -> String {
         match self {
-            Self::Windows => "Windows DPI (Auto)".to_owned(),
+            Self::Windows if cfg!(windows) => "Windows DPI (Auto)".to_owned(),
+            Self::Windows => "System DPI (Auto)".to_owned(),
             Self::Percent(p) => format!("{p}%"),
         }
     }

@@ -186,10 +186,17 @@ fn modes_encodings_and_adapter_map_to_classic_sections() -> Result<()> {
         .widgets
         .hits
         .iter()
-        .find_map(|(r, h)| (*h == Hit::Choice(2)).then_some(*r))
-        .context("missing DX11 choice")?;
+        .find_map(|(r, h)| (*h == Hit::Choice(if cfg!(windows) { 2 } else { 0 })).then_some(*r))
+        .context("missing graphics backend choice")?;
     f.click(choice[0] + 1, choice[1] + 1, false);
-    assert_eq!(f.options.graphics().backend, "DirectX 11");
+    assert_eq!(
+        f.options.graphics().backend,
+        if cfg!(windows) {
+            "DirectX 11"
+        } else {
+            "Vulkan 1.3"
+        }
+    );
     Ok(())
 }
 

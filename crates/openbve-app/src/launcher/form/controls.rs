@@ -216,7 +216,7 @@ impl Form {
             Import => ed.locate_files()?,
             Export => {
                 let dest = export(&self.controls)?;
-                self.status = format!("Saved to Settings\\{}", browser::name(&dest));
+                self.status = format!("Saved to {}", dest.display());
             }
             File(i) => {
                 let file = ed.files.get(i).context("Invalid file")?;
@@ -477,7 +477,13 @@ impl Form {
         label(
             ui,
             [x + 45, top + 46, 78, 24],
-            if pad.is_some() { "XInput" } else { "Offline" },
+            if pad.is_none() {
+                "Offline"
+            } else if cfg!(windows) {
+                "XInput"
+            } else {
+                "SDL2"
+            },
             true,
             INK,
         );

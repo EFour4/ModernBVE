@@ -12,10 +12,11 @@ Describe the expected and actual behavior. Include reproducible steps, the launc
 ## Environment
 
 - ModernBVE version (`ModernBVE.exe --version`)
-- Windows version and build
+- Windows version and build, or macOS/Linux version and CPU architecture
+- For experimental ports, include MoltenVK version or Wayland/X11 session
 - CPU, memory, GPU, VRAM and driver version
 - Backend (Vulkan, DX12 or DX11) and `--rt` (auto, on or off)
-- Resolution, Windows DPI and UI scale
+- Resolution, system DPI and UI scale
 
 ## Content and comparison
 

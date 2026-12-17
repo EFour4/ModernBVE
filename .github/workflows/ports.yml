@@ -1,0 +1,38 @@
+name: Experimental desktop builds
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Link on ${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Linux SDL2
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsdl2-dev
+      - name: macOS SDL2
+        if: runner.os == 'macOS'
+        run: |
+          brew install sdl2
+          echo "LIBRARY_PATH=$(brew --prefix sdl2)/lib" >> "$GITHUB_ENV"
+      - name: Check packaging script syntax
+        run: |
+          bash -n scripts/package-linux.sh
+          bash -n scripts/package-macos.sh
+          python3 -m py_compile scripts/stage-unix-assets.py
+      - name: Compile and link the desktop application
+        run: |
+          rustup toolchain install stable --profile minimal
+          cargo +stable build --locked -p openbve-app

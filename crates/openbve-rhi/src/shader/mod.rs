@@ -3,13 +3,12 @@
 //! number used unchanged for the SPIR-V binding and HLSL register index.
 
 mod dxc;
-#[cfg(windows)]
 pub(crate) const FULLSCREEN: &str = "
 @vertex fn fullscreen(@builtin(vertex_index) v:u32) -> @builtin(position) vec4f {
     return vec4f(select(-1.,3.,v==1u),select(-1.,3.,v==2u),0.,1.);
 }";
 
-#[cfg(all(test, windows))]
+#[cfg(test)]
 pub(crate) const TEST_BLIT: &str = "
 @group(0) @binding(0) var<storage,read> frame:array<u32>;
 @fragment fn blit(@builtin(position) p:vec4f) -> @location(0) vec4f {

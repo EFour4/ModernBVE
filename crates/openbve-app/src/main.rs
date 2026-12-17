@@ -9,7 +9,6 @@ compile_error!("The ModernBVE desktop application requires a 64-bit target.");
 static GPU_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
 const MODERNBVE_VERSION_DISPLAY: &str = "ModernBVE v1.14.1.4rs beta 1";
 mod assets;
-#[cfg(windows)]
 mod launcher;
 mod overlay;
 mod ui;
@@ -19,7 +18,6 @@ enum Next {
     Start(std::path::PathBuf, std::path::PathBuf),
 }
 type Events = Option<winit::event_loop::EventLoop<()>>;
-#[cfg(windows)]
 fn events(slot: &mut Events) -> Result<&mut winit::event_loop::EventLoop<()>> {
     if slot.is_none() {
         *slot = Some(winit::event_loop::EventLoop::new()?);
@@ -81,26 +79,23 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
     if opts.gpu_validation && !info.validation {
         eprintln!("Requested {backend:?} validation layer is unavailable");
     }
-    #[cfg(windows)]
-    {
-        if matches!(opts.preview.as_deref(), Some("map" | "gradient")) {
-            launcher::preview(
-                &device,
-                opts.route.as_deref().context("preview requires /route")?,
-                opts.train.as_deref().context("preview requires /train")?,
-                opts.preview.as_deref() == Some("gradient"),
-                opts.dump_frame.as_deref().context("preview output")?,
-            )?;
-            return Ok(Next::Exit);
-        }
-        if !opts.probe && opts.route.is_none() && opts.train.is_none() && opts.frames.is_none() {
-            return Ok(
-                match launcher::run(&device, events(events_slot)?, customize)? {
-                    launcher::Action::Close => Next::Exit,
-                    launcher::Action::Start(r, t) => Next::Start(r, t),
-                },
-            );
-        }
+    if matches!(opts.preview.as_deref(), Some("map" | "gradient")) {
+        launcher::preview(
+            &device,
+            opts.route.as_deref().context("preview requires /route")?,
+            opts.train.as_deref().context("preview requires /train")?,
+            opts.preview.as_deref() == Some("gradient"),
+            opts.dump_frame.as_deref().context("preview output")?,
+        )?;
+        return Ok(Next::Exit);
+    }
+    if !opts.probe && opts.route.is_none() && opts.train.is_none() && opts.frames.is_none() {
+        return Ok(
+            match launcher::run(&device, events(events_slot)?, customize)? {
+                launcher::Action::Close => Next::Exit,
+                launcher::Action::Start(r, t) => Next::Start(r, t),
+            },
+        );
     }
     let budget = opts.budget.filter(|n| *n != 0).map_or_else(
         || openbve_render::default_texture_budget(info.vram_bytes),
@@ -145,6 +140,7 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         None => demo_route()?,
     };
     let route = std::sync::Arc::new(route);
+    let mut plugin_warning = None;
     let (train, plugin, consist) = if let Some(folder) = &opts.train {
         let vfs = AssetVfs::new(folder)?;
         let file = |name| vfs.file(Path::new("."), name).map(|file| file.0);
@@ -158,7 +154,14 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         };
         let train = Train::with_consist(dat, consist.clone(), opts.start_position, 0.)?;
         let plugin = if !opts.no_plugins && file("ats.cfg")?.is_file() {
-            Some(safety::Safety::load(folder, train.specification())?)
+            if cfg!(windows) {
+                Some(safety::Safety::load(folder, train.specification())?)
+            } else {
+                let message = "Windows ATS plugin unavailable on this platform. Train protection and automatic driving provided by the plugin are disabled.";
+                eprintln!("{message}");
+                plugin_warning = Some(message.to_owned());
+                None
+            }
         } else {
             None
         };
@@ -170,16 +173,12 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
             None,
         )
     };
-    let sound = sound::Soundscape::new(opts.train.as_deref())?;
+    let mut sound = sound::Soundscape::new(opts.train.as_deref())?;
+    sound.report.warnings.extend(plugin_warning);
     let sound_report = std::sync::Arc::new(sound.report.clone());
-    #[cfg(windows)]
-    let sound = {
-        let mut sound = sound;
-        if opts.frames.is_none() {
-            sound.connect();
-        }
-        sound
-    };
+    if opts.frames.is_none() {
+        sound.connect();
+    }
     let headless = opts.frames.is_some();
     let extent = if headless && opts.dump_frame.is_none() {
         [96, 54]
@@ -214,9 +213,7 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
             .into_owned()
     });
     let display = Graphics {
-        #[cfg(windows)]
         presenter: None,
-        #[cfg(windows)]
         progress: None,
         renderer,
         device: &device,
@@ -261,15 +258,7 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         )?;
         Ok(Next::Exit)
     } else {
-        #[cfg(windows)]
-        {
-            desktop::run(engine, events(events_slot)?, names)
-        }
-        #[cfg(not(windows))]
-        {
-            let _ = (events_slot, customize, names);
-            anyhow::bail!("interactive driving requires Windows")
-        }
+        desktop::run(engine, events(events_slot)?, names)
     }
 }
 
@@ -300,8 +289,8 @@ fn main() -> Result<()> {
         if next.backend.is_none() && ui::settings().join("options.cfg").exists() {
             next.backend = match graphics.backend.as_str() {
                 "Vulkan 1.3" => Some(Backend::Vulkan),
-                "DirectX 12" => Some(Backend::Dx12),
-                "DirectX 11" => Some(Backend::Dx11),
+                "DirectX 12" if cfg!(windows) => Some(Backend::Dx12),
+                "DirectX 11" if cfg!(windows) => Some(Backend::Dx11),
                 _ => None,
             };
         }

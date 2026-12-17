@@ -474,3 +474,8 @@ Workspace fmt check, all-target/all-feature check, strict Clippy and tests exite
 - Executable-relative UI assets, Settings, x86 worker/API and DXC validator/compiler pair. Use `MODERNBVE_CONTENT` for nonstandard read-only content roots. Run `scripts/package-release.ps1 -Api <OpenBveApi.dll>` to stage the x64 ZIP and checksum.
 - The orange launcher icon and empty-install browser regression are covered by the Windows build. Format, check, Clippy and tests passed with **370 passed, 0 failed, 0 ignored**.
 - DX12 smoke passed with SDK fallback disabled. Extracted ZIP on RTX 5070 Ti rendered the DX11 launcher, DX12 RT EAL HUD with TGMT, and Vulkan RT TML HUD with SelTrac at 0x6C900000 on private copies. The Vulkan validation layer was unavailable.
+
+## Experimental desktop ports after beta 1
+
+- Linux Wayland/X11 Vulkan and macOS MoltenVK share the launcher, driving window, SDL2 audio and controller input. The Windows ATS worker is unavailable on these platforms.
+- Windows format, check, Clippy and workspace tests passed with **374 passed, 0 failed, 0 ignored**. Linux x64 and Apple Silicon cross-target Clippy passed. Native macOS and Linux gameplay, drivers and packaging remain untested.

@@ -1,3 +1,4 @@
+mod fonts;
 mod scale;
 use ab_glyph::{Font, FontArc, ScaleFont, point};
 use anyhow::{Context, Result};
@@ -14,7 +15,6 @@ fn brand_image() -> image::ImageResult<image::RgbaImage> {
         .map(image::DynamicImage::into_rgba8)
 }
 
-#[cfg(windows)]
 pub fn window_icon() -> Result<winit::window::Icon> {
     let img = brand_image()?;
     let (width, height) = img.dimensions();
@@ -36,6 +36,11 @@ fn assets_in(dir: &Path) -> PathBuf {
     let bundled = dir.join("assets");
     if bundled.is_dir() {
         return bundled;
+    }
+    if dir.ends_with("Contents/MacOS")
+        && let Some(contents) = dir.parent()
+    {
+        return contents.join("Resources/assets");
     }
     // Cargo puts test binaries one level deeper in target/<profile>/deps.
     let profile = if dir.ends_with("deps") {
@@ -62,7 +67,37 @@ pub fn asset() -> PathBuf {
 }
 
 pub fn settings() -> PathBuf {
+    #[cfg(not(windows))]
+    if let Some(base) = user_config() {
+        return base.join("ModernBVE/Settings");
+    }
     install_dir().join("Settings")
+}
+
+pub fn user_config() -> Option<PathBuf> {
+    let absolute = |key| {
+        std::env::var_os(key)
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+    };
+    if cfg!(windows) {
+        absolute("APPDATA")
+    } else if cfg!(target_os = "macos") {
+        Some(absolute("HOME")?.join("Library/Application Support"))
+    } else {
+        absolute("XDG_CONFIG_HOME").or_else(|| Some(absolute("HOME")?.join(".config")))
+    }
+}
+
+#[test]
+fn bundle_assets_are_resolved_relative_to_the_macos_executable() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let root = temp.path().join("ModernBVE.app/Contents");
+    let dir = root.join("MacOS");
+    let resources = root.join("Resources/assets");
+    std::fs::create_dir_all(&resources)?;
+    assert_eq!(assets_in(&dir), resources);
+    Ok(())
 }
 
 #[test]
@@ -94,11 +129,18 @@ fn portable_layout_uses_the_executable_directory() -> Result<()> {
 pub use openbve_rhi::desktop::controller_state as gamepad;
 pub fn options() -> Result<openbve_formats::interface::Options> {
     let p = settings().join("options.cfg");
-    if p.is_file() {
-        Ok(openbve_formats::interface::Options::read(&p)?)
+    let options = if p.is_file() {
+        openbve_formats::interface::Options::read(&p)?
     } else {
-        Ok(Default::default())
-    }
+        Default::default()
+    };
+    #[cfg(not(windows))]
+    let options = {
+        let mut portable = options;
+        portable.set("display", "Graphics Backend", "Vulkan 1.3")?;
+        portable
+    };
+    Ok(options)
 }
 pub fn controls() -> Result<openbve_formats::interface::Controls> {
     let mut p = settings().join("Default.controls");
@@ -127,22 +169,11 @@ fn tint(c: u32, alpha: u8) -> u32 {
 }
 impl Ui {
     pub fn new() -> Result<Self> {
-        let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into()))
-            .join("Fonts");
-        let fonts: Vec<_> = [
-            "segoeui.ttf",
-            "segoeuib.ttf",
-            "msjh.ttc",
-            "YuGothM.ttc",
-            "meiryo.ttc",
-            "msgothic.ttc",
-            "msyh.ttc",
-            "seguisym.ttf",
-        ]
-        .into_iter()
-        .filter_map(|f| FontArc::try_from_vec(std::fs::read(dir.join(f)).ok()?).ok())
-        .collect();
-        anyhow::ensure!(!fonts.is_empty(), "No usable UI fonts at {}", dir.display());
+        let fonts = fonts::load();
+        anyhow::ensure!(
+            !fonts.is_empty(),
+            "No usable UI fonts. Install a system sans-serif font or set MODERNBVE_FONT to a TrueType file."
+        );
         Ok(Self {
             scale: Scale::ONE,
             batch: Default::default(),

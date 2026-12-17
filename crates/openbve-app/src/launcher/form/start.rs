@@ -229,7 +229,11 @@ impl Form {
         let w = w - 16;
         let h = h - 6;
         let top = if p.tab == 0 {
-            let text = p.dir.display().to_string().replace('/', "\\");
+            let text = p
+                .dir
+                .display()
+                .to_string()
+                .replace('/', std::path::MAIN_SEPARATOR_STR);
             sunken(ui, [x + 4, y + 27, w - 35, 23]);
             let shift = (ui.width(&text, 12, false) - w + 44).max(0);
             ui.push([x + 6, y + 27, w - 40, 23]);

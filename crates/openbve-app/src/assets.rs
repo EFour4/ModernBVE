@@ -227,6 +227,17 @@ impl Textures {
     }
 }
 
+pub(crate) fn route_objects(path: &Path) -> Option<PathBuf> {
+    let railway = path.ancestors().find(|p| {
+        p.file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case("Railway"))
+    })?;
+    let folder = openbve_formats::vfs::combine_directory(railway, "Object")
+        .ok()?
+        .0;
+    folder.is_dir().then_some(folder)
+}
+
 impl Assets {
     fn cache(&mut self, atlas: &mut MeshAtlas, path: &Path) -> bool {
         !self
@@ -268,14 +279,7 @@ impl Assets {
     ) -> Result<()> {
         let route = std::path::absolute(path)?;
         let folder = route.parent().context("route folder")?;
-        let objects = folder
-            .ancestors()
-            .find(|p| {
-                p.file_name()
-                    .is_some_and(|s| s.eq_ignore_ascii_case("Railway"))
-            })
-            .map(|p| p.join("Object"))
-            .filter(|p| p.is_dir());
+        let objects = route_objects(folder);
         let vfs = AssetVfs::new(objects.as_deref().unwrap_or(folder))?;
         placements::populate(self, atlas, r, &vfs, center)?;
         self.background = background::load(&mut self.textures, atlas, r, &vfs, center)?;

@@ -42,8 +42,8 @@ fn legacy() -> PathBuf {
         .filter(|root| !root.is_empty())
         .map(PathBuf::from)
         .or_else(|| {
-            std::env::var_os("APPDATA")
-                .map(|p| PathBuf::from(p).join("openBVE/LegacyContent"))
+            crate::ui::user_config()
+                .map(|p| p.join("openBVE/LegacyContent"))
                 .filter(|p| p.is_dir())
         })
         .unwrap_or_else(|| crate::ui::install_dir().join("LegacyContent"))

@@ -27,6 +27,25 @@ enum Command {
 }
 
 impl VulkanEncoder {
+    /// MoltenVK can support multiDrawIndirect without drawIndirectCount.
+    /// Mask a private copy on GPU so subsequent commands can reuse the original
+    /// arguments. The final count word falls outside the packed draw records.
+    fn masked_batch(&mut self, args: &VulkanBuffer, count: &VulkanBuffer) -> Result<VulkanBuffer> {
+        let bytes = args.size_bytes();
+        let size = bytes
+            .checked_add(4)
+            .ok_or(RhiError::Invalid("indirect mask overflow"))?;
+        let scratch = self.native.reserve(BufferKind::Storage, size, &[])?;
+        let mask = self
+            .native
+            .compute(crate::Shader::new(include_str!("mask.wgsl"), "mask"))?;
+        let records = bytes / (IndexedIndirect::WORDS as u32 * 4);
+        self.copy_words(args, 0, &scratch, 0, bytes / 4)?;
+        self.copy_words(count, 0, &scratch, bytes / 4, 1)?;
+        self.dispatch(&mask, &scratch, [records.div_ceil(64).min(65535), 1, 1])?;
+        Ok(scratch)
+    }
+
     pub(super) fn new(native: Rc<Native>) -> Self {
         Self {
             native,
@@ -58,12 +77,16 @@ impl VulkanEncoder {
                 return Err(RhiError::Invalid("expected a storage count buffer"));
             }
         }
+        let batch = match count {
+            Some(counter) if !self.native.counted_draws => self.masked_batch(arguments, counter)?,
+            _ => arguments.clone(),
+        };
         self.commands.push(Command::Draw {
             pipeline: pipeline.clone(),
             color: color.clone(),
             depth: depth.clone(),
             indices: indices.clone(),
-            arguments: arguments.clone(),
+            arguments: batch,
             count: count.cloned(),
         });
         Ok(())
@@ -350,6 +373,11 @@ impl Native {
                     let stride = IndexedIndirect::WORDS as u32 * 4;
                     let bytes = arguments.size_bytes();
                     let args = arguments.0.raw.handle;
+                    if !self.counted_draws {
+                        d.cmd_draw_indexed_indirect(cmd, args, 0, bytes / stride, stride);
+                        d.cmd_end_rendering(cmd);
+                        return;
+                    }
                     let (counter, offset) = count
                         .as_ref()
                         .map_or((args, u64::from(bytes)), |b| (b.0.raw.handle, 0));

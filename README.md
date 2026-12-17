@@ -2,7 +2,10 @@
 
 # ModernBVE · v1.14.1.4rs beta 1
 
-ModernBVE is an independent, native 64-bit Rust re-implementation of OpenBVE for Windows. It is not affiliated with or endorsed by the OpenBVE project. Drive existing routes with the classic launcher, a 120 Hz simulation and a choice of Vulkan 1.3, DirectX 12 or DirectX 11.
+ModernBVE is an independent, native 64-bit Rust re-implementation of OpenBVE. It is not affiliated with or endorsed by the OpenBVE project. Drive existing routes with the classic launcher, a 120 Hz simulation and a choice of Vulkan 1.3, DirectX 12 or DirectX 11 on Windows.
+
+> [!IMPORTANT]
+> **macOS and Linux are experimental and untested on real systems.** The beta download is for Windows x64. The [macOS and Linux ports](#experimental-macos-and-linux-ports) are available from the main branch as source only. Build checks do not verify graphics, sound, controllers or driving on these platforms. Windows ATS plugins are unavailable on both ports.
 
 > [!WARNING]
 > **Public beta.** Expect bugs, parser edge cases and hardware or driver quirks. Please [report bugs and add-on compatibility problems here](https://github.com/EFour4/ModernBVE/issues/new/choose). Send ModernBVE reports to this project and keep them out of the upstream C# OpenBVE issue tracker.
@@ -61,7 +64,39 @@ Quote the complete route and train arguments, including paths with spaces. Suppl
 - Sixteen-phase jittered temporal anti-aliasing and weighted blended order-independent transparency for glass. This beta has no DLSS 4, NVIDIA Ray Reconstruction, FSR 3 or DLSS/FSR frame generation.
 - Classic formMain layout, XLIFF language packs including en-US, zh-HK, zh-TW and ja-JP, interface.cfg HUD skins, F3 timetable views, embedded timetables and [Windscreen] weather and wipers. Localization and add-on compatibility are still evolving.
 
-## Build from source
+## Experimental macOS and Linux ports
+
+Use a recent stable Rust toolchain, Python 3 and Git. Start in a directory with room for both repositories. These scripts read UI assets from the reference tree and stage a local build in `dist/`. Set `OPENBVE_REFERENCE` if the OpenBVE checkout is elsewhere.
+
+```sh
+git clone --depth 1 --branch 1.14.1.4 https://github.com/leezer3/OpenBVE.git reference/OpenBVE-master
+git clone https://github.com/EFour4/ModernBVE.git
+cd ModernBVE
+export MODERNBVE_CONTENT="$HOME/LegacyContent"
+```
+
+**macOS** uses MoltenVK over Metal. Install Xcode Command Line Tools and Homebrew first. The package script builds for the current Mac, signs the bundle locally and attempts a headless Vulkan frame before archiving. The app still requires the Homebrew libraries. Run the binary from Terminal to inherit the content path.
+
+```sh
+brew install sdl2 molten-vk
+bash scripts/package-macos.sh
+./dist/ModernBVE.app/Contents/MacOS/ModernBVE --backend vulkan --rt off
+```
+
+**Linux** uses Vulkan 1.3 with Wayland or X11. Install your GPU's Vulkan driver. On Debian or Ubuntu, install the SDL2 development files, loader and fonts as follows.
+
+```sh
+sudo apt install libsdl2-dev libvulkan1 fontconfig fonts-dejavu-core fonts-noto-cjk
+bash scripts/package-linux.sh
+tar -xzf "dist/ModernBVE-v1.14.1.4rs-beta1-linux-$(uname -m).tar.gz" -C dist
+"./dist/ModernBVE-v1.14.1.4rs-beta1-linux-$(uname -m)/ModernBVE" --backend vulkan --rt off
+```
+
+Both ports use SDL2 audio and gamepads. Start with a train that works without plugins. The Windows x86 worker, managed ATS plugins and DirectX backends are unavailable. A train that depends on a Windows plugin can lose its cab displays, train protection or automatic driving. Check F9 for warnings.
+
+Settings live in `~/Library/Application Support/ModernBVE/Settings` on macOS and `$XDG_CONFIG_HOME/ModernBVE/Settings` on Linux (default `~/.config/ModernBVE/Settings`). To select a font, set `MODERNBVE_FONT` to an absolute TrueType file path. For bug reports include the OS, CPU architecture, GPU, driver or MoltenVK version, and whether you used Wayland or X11.
+
+## Windows build from source
 
 Use Windows x64, stable Rust (2024 edition, MSVC), Visual Studio Build Tools with C++, x86 tools, MSBuild/Roslyn, .NET Framework 4.8 and a recent Windows SDK with DXC. From a common parent directory, prepare the read-only reference used by development builds and parity tests.
 

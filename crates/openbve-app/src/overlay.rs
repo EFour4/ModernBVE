@@ -607,11 +607,7 @@ fn timetable(ui: &mut Ui, r: &Route, s: &Sources, t: &Train, [w, h]: [i32; 2], s
             .get(&current)
             .or_else(|| r.settings.timetable_night.get(&current))
     {
-        let objects = s
-            .route
-            .as_ref()
-            .and_then(|r| r.ancestors().find(|p| p.ends_with("Railway")))
-            .map(|d| d.join("Object"));
+        let objects = s.route.as_deref().and_then(crate::assets::route_objects);
         for root in [s.train.as_deref(), objects.as_deref()]
             .into_iter()
             .flatten()

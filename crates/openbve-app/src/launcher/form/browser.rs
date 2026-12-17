@@ -54,7 +54,7 @@ fn scan(root: &Path, dir: &Path, train: bool) -> Result<Vec<Item>> {
         {
             continue;
         }
-        let folder = directory && !(train && path.join("train.dat").is_file());
+        let folder = directory && !(train && existing(&path, "train.dat").is_some());
         items.push(Item {
             name: name(&path),
             path,
@@ -75,6 +75,27 @@ fn scan(root: &Path, dir: &Path, train: bool) -> Result<Vec<Item>> {
         );
     }
     Ok(items)
+}
+
+#[test]
+fn mixed_case_legacy_layout_locates_train_and_route_assets() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let routes = temp.path().join("railway/Route");
+    let objects = temp.path().join("railway/OBJECT");
+    let train = temp.path().join("train/Mixed Case");
+    for path in [&routes, &objects, &train] {
+        fs::create_dir_all(path)?;
+    }
+    fs::write(train.join("TRAIN.DAT"), "")?;
+    let root = train.parent().context("train root")?;
+    let items = scan(root, root, true)?;
+    assert_eq!(items.len(), 1);
+    assert!(!items[0].folder);
+    let resolved = default_train(&routes, "mixed case").context("missing suggested train")?;
+    assert_eq!(resolved.canonicalize()?, train.canonicalize()?);
+    let found = crate::assets::route_objects(&routes).context("missing object root")?;
+    assert_eq!(found.canonicalize()?, objects.canonicalize()?);
+    Ok(())
 }
 
 #[derive(Default)]
@@ -116,7 +137,7 @@ fn default_train(dir: &Path, suggestion: &str) -> Option<PathBuf> {
         return Some(path);
     }
     dir.ancestors()
-        .find_map(|folder| find(&folder.join("Train")))
+        .find_map(|folder| find(&combine_directory(folder, "Train").ok()?.0))
 }
 
 fn inspect(path: &Path, train: bool, encoding: Option<TextEncoding>) -> Result<Preview> {
@@ -260,7 +281,9 @@ pub(super) struct Browser {
 impl Browser {
     pub fn new(options: &Options, index: usize) -> Result<Self> {
         let train = index == 1;
-        let root = legacy().join(if train { "Train" } else { "Railway/Route" });
+        let base = legacy();
+        let subdir = if train { "Train" } else { "Railway/Route" };
+        let root = combine_directory(&base, subdir).map_or_else(|_| base.join(subdir), |p| p.0);
         let section = if train { "train" } else { "route" };
         let dir = options
             .get("folders", section)

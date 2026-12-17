@@ -5,6 +5,9 @@ pub type Result<T> = std::result::Result<T, RhiError>;
 
 #[derive(Debug, Error)]
 pub enum RhiError {
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[error("audio output unavailable: {0}")]
+    Audio(String),
     #[error("graphics adapter unavailable: {0}")]
     Unavailable(String),
     #[error("inline ray queries are unsupported on this adapter")]
@@ -658,7 +661,37 @@ impl WindowHandle {
     }
 }
 
-#[cfg(windows)]
+/// Both handles refer to the same live window and stay confined to its GUI thread.
+#[cfg(not(windows))]
+#[derive(Clone)]
+pub struct WindowHandle {
+    pub(crate) raw: raw_window_handle::RawWindowHandle,
+    #[cfg(target_os = "linux")]
+    pub(crate) display: raw_window_handle::RawDisplayHandle,
+    _owner: std::sync::Arc<dyn raw_window_handle::HasWindowHandle>,
+}
+
+#[cfg(not(windows))]
+impl WindowHandle {
+    pub fn new<W>(window: std::sync::Arc<W>) -> Result<Self>
+    where
+        W: raw_window_handle::HasWindowHandle + raw_window_handle::HasDisplayHandle + 'static,
+    {
+        Ok(Self {
+            raw: window
+                .window_handle()
+                .map_err(|_| RhiError::Invalid("window unavailable"))?
+                .as_raw(),
+            #[cfg(target_os = "linux")]
+            display: window
+                .display_handle()
+                .map_err(|_| RhiError::Invalid("display unavailable"))?
+                .as_raw(),
+            _owner: window,
+        })
+    }
+}
+
 pub trait PresentDevice: Device {
     type Swapchain;
     /// The fragment shader receives pixel coordinates via builtin(position)

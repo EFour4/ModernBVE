@@ -6,14 +6,20 @@ publish.workspace = true
 
 [dependencies]
 ash = "0.38"
+raw-window-handle = "0.6"
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
 thiserror.workspace = true
 tempfile = "3.27"
 naga = { version = "29.0.4", features = ["wgsl-in", "spv-out", "hlsl-out"] }
 
+[target.'cfg(target_os = "macos")'.dependencies]
+raw-window-metal = "1"
+
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
+sdl2 = "0.38"
+
 [target.'cfg(windows)'.dependencies]
 gpu-allocator = { version = "0.28", default-features = false, features = ["d3d12"] }
-raw-window-handle = "0.6"
 libloading = "0.8.9"
 windows = { version = "0.62.2", features = [
     "Win32_Graphics_Direct3D_Dxc",

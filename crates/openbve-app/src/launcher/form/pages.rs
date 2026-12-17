@@ -101,7 +101,11 @@ pub(super) fn fields() -> Vec<Setting> {
             "Graphics Backend",
             "",
             "Graphics Backend",
-            "Vulkan 1.3|DirectX 12|DirectX 11",
+            if cfg!(windows) {
+                "Vulkan 1.3|DirectX 12|DirectX 11"
+            } else {
+                "Vulkan 1.3"
+            },
         ),
         (
             "display",
