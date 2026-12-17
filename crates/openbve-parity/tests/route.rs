@@ -12,6 +12,124 @@ fn csv(src: &str) -> Result<Route, FormatError> {
 }
 
 #[test]
+fn sigf_uses_a_builtin_only_when_available() -> Result<(), FormatError> {
+    let route = csv("With Track\n0,.Pitch 0\n25,.SigF 2;1,.SigF 9;1,.Section 0;2;4\n75,.Pitch 0")?;
+    let heads = route
+        .blocks
+        .iter()
+        .flat_map(|b| &b.objects)
+        .filter_map(|obj| {
+            if let Object::Signal {
+                model,
+                compatibility: true,
+                ..
+            } = obj
+            {
+                Some(*model)
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(heads, [2]);
+    assert!(
+        route
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("compatibility signal 2"))
+    );
+    assert!(
+        route
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("signal object 9 not loaded"))
+    );
+    Ok(())
+}
+
+#[test]
+fn signal_heads_follow_relative_sections_and_preserve_hidden_blocks() -> Result<(), FormatError> {
+    let route = csv(
+        "Signal(23).Load bank\\starter.animated\nSignal(3) four;glow\nWith Track\n0,.Pitch 0\n28,.SigF 23;1,.Section 0;1;3;4\n50,.Sig 3;;-2;-1;90\n60,.Signal 2;;0;-1\n80,.SigF 3;-1;1;2\n100,.Relay 2;-1\n130,.Section 0;4",
+    )?;
+    assert_eq!(route.settings.signals[&23].file, r"bank\starter.animated");
+    assert_eq!(route.settings.signals[&3].glow.as_deref(), Some("glow"));
+    let heads = route
+        .blocks
+        .iter()
+        .flat_map(|b| &b.objects)
+        .filter_map(|object| {
+            if let Object::Signal {
+                model,
+                section,
+                show,
+                post,
+                compatibility,
+                pose,
+                ..
+            } = object
+            {
+                Some((
+                    *model,
+                    *section,
+                    *show,
+                    *post,
+                    *compatibility,
+                    pose.offset.y,
+                ))
+            } else {
+                None
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        heads,
+        [
+            (23, 1, true, false, false, 0.),
+            (2, 2, true, true, true, 4.8),
+            (0, 3, false, false, true, 4.8),
+            (3, 2, true, false, false, 2.),
+            (8, 4, true, true, true, 4.8),
+        ]
+    );
+    assert_eq!(route.sections.len(), 4);
+    assert!(route.sections[2].invisible);
+    Ok(())
+}
+
+#[test]
+fn csv_b3d_compatibility_preserves_baked_interior_light() -> Result<(), FormatError> {
+    // Object.CsvB3d/Plugin.NewParser.cs and MeshBuilder.cs. A second
+    // texture declaration matters even if both names resolve to one image.
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+    let fallback = csv("With Track\n0\n25")?;
+    assert!(fallback.legacy_object_lighting(true));
+    assert!(!fallback.legacy_object_lighting(false));
+    let on = csv("Options.EnableBveTsHacks 1\nWith Track\n0\n25")?;
+    let off = csv("Options.EnableHacks 0\nWith Track\n0\n25")?;
+    assert!(on.legacy_object_lighting(false));
+    assert!(!off.legacy_object_lighting(true));
+    for (night, enabled, ext, unlit) in [
+        ("door.bmp", true, "CSV", true),
+        ("lit.bmp", true, "b3d", true),
+        ("door.bmp", false, "csv", false),
+        ("", true, "csv", false),
+        ("door.bmp", true, "x", false),
+    ] {
+        let path = root.join("door").with_extension(ext);
+        let mut mesh = openbve_formats::mesh::parse_csv(
+            &format!(
+                "CreateMeshBuilder\nAddVertex,0,0,0\nAddVertex,1,0,0\nAddVertex,0,1,0\nAddFace,0,1,2\nLoadTexture,door.bmp,{night}"
+            ),
+            &path,
+        )?;
+        mesh.apply_legacy_lighting(&path, enabled);
+        assert_eq!(mesh.batches[0].material.disable_lighting, unlit);
+    }
+    Ok(())
+}
+
+#[test]
 fn csv_skips_only_argumentless_periods_before_qualifying_track_commands() -> Result<(), FormatError>
 {
     let route = csv("With Track\n0,.Pitch 5,.\n.\n25,.Pitch 12\n50")?;

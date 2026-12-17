@@ -14,6 +14,66 @@ fn close(a: f64, b: f64) {
 }
 
 #[test]
+fn driver_locomotive_brake_combines_normalized_notches_and_only_changes_driver() -> TestResult {
+    // BrakeSystem.cs 100-216. A 4-notch train with a 2-notch locomotive handle.
+    for (mode, brake, loco, expected) in [
+        (LocoMode::Combined, 1, 1, 2),
+        (LocoMode::Combined, 3, 1, 3),
+        (LocoMode::Independent, 3, 1, 2),
+        (LocoMode::Independent, 4, 0, 0),
+        (LocoMode::Blocking, 4, 1, 2),
+        (LocoMode::Blocking, 3, 0, 3),
+    ] {
+        let mut dat = train(1)?;
+        dat.brake.locomotive = Some(BrakeSystem::StraightAir);
+        dat.handles.loco_mode = mode;
+        dat.handles.loco_brake = 2;
+        let mut driver = Brake::for_car(&dat, true, true);
+        let mut trailer = Brake::for_car(&dat, false, false);
+        let mut reference = Brake::new(&train(0)?, true);
+        driver.set_loco_brake(loco);
+        for _ in 0..60 {
+            let output = driver.step_actual(0.01, 15., brake, false, true);
+            reference.step_actual(0.01, 15., expected, false, true);
+            trailer.step_actual(0.01, 15., brake, false, false);
+            close(driver.pressures().cylinder, reference.pressures().cylinder);
+            close(driver.pressures().straight, reference.pressures().straight);
+            close(trailer.pressures().straight, f64::from(brake) * 100_000.);
+            let motor = if loco > 0 { loco * 2 } else { brake };
+            close(output.motor, f64::from(motor) * 0.125);
+        }
+        let eb = driver.step_actual(0.01, 15., 4, true, true);
+        close(eb.motor, 0.);
+        assert!(eb.pneumatic > 0.);
+    }
+    Ok(())
+}
+
+#[test]
+fn locomotive_air_driver_selects_release_lap_service_and_absent_is_inert() -> TestResult {
+    let mut dat = train(2)?;
+    let mut plain = crate::Train::new(dat.clone(), 0., 0.)?;
+    plain.set_loco_brake(9);
+    assert_eq!((plain.loco_brake(), plain.loco_brake_limit()), (0, 0));
+    dat.brake.locomotive = Some(BrakeSystem::AutomaticAir);
+    dat.handles.loco_brake = 3;
+    let mut engine = crate::Train::new(dat, 0., 0.)?;
+    engine.set_loco_brake(9);
+    assert_eq!((engine.loco_brake(), engine.loco_brake_limit()), (2, 2));
+    let tick = |train: &mut crate::Train| {
+        train.step(crate::Controls::default(), crate::Track::default());
+        train.cars()[0].brake.pressures().equalizing
+    };
+    let service = tick(&mut engine);
+    assert!(service < 502_500.);
+    engine.set_loco_brake(1);
+    close(tick(&mut engine), service);
+    engine.set_loco_brake(0);
+    assert!(tick(&mut engine) > service);
+    Ok(())
+}
+
+#[test]
 fn electric_command_half_notch_draws_from_main_and_exhausts_to_zero() -> TestResult {
     let mut brake = Brake::new(&train(1)?, true);
     let output = brake.step_actual(0.01, 20., 2, false, false);

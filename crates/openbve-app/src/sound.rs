@@ -186,6 +186,9 @@ pub struct Soundscape {
     rail: Option<RailSounds>,
     pa: announcements::Announcements,
     horns: Vec<HornSound>,
+    doors: [[Option<Clip>; 2]; 2],
+    door_targets: [bool; 2],
+    door_voices: Vec<[Option<VoiceId>; 2]>,
     ats: BTreeMap<usize, AtsSound>,
     commands: Option<[i32; 256]>,
     listener: Option<DVec3>,
@@ -205,6 +208,9 @@ impl Soundscape {
             rail: None,
             pa: Default::default(),
             horns: Vec::new(),
+            doors: Default::default(),
+            door_targets: [false; 2],
+            door_voices: Vec::new(),
             ats: BTreeMap::new(),
             commands: None,
             listener: None,
@@ -275,6 +281,20 @@ impl Soundscape {
                 scene.clips.insert(sound, clip);
             }
         }
+        for (clips, keys) in scene
+            .doors
+            .iter_mut()
+            .zip([["openleft", "openright"], ["closeleft", "closeright"]])
+        {
+            for (clip, key) in clips.iter_mut().zip(keys) {
+                if let Some(name) = cfg.file(SoundGroup::Door, key) {
+                    match decode(name, !cfg.bve2) {
+                        Ok(sound) => *clip = sound,
+                        Err(error) => scene.report.warnings.push(format!("Door {key}: {error:#}")),
+                    }
+                }
+            }
+        }
         // SoundCfg.Bve4.cs:185-245 and SoundCfg.Bve2.cs:35-51.
         let mut part = |key: &str| {
             let name = cfg.file(SoundGroup::Horn, key)?;
@@ -306,6 +326,25 @@ impl Soundscape {
         Ok(scene)
     }
 
+    /// CarBase.DetermineDoorClosingSpeed averages both sides independently
+    /// for each direction. Keep the deterministic nominal pitch of one.
+    pub fn configure_doors(&self, train: &mut Train) {
+        for (clips, seconds) in self.doors.iter().zip([
+            &mut train.doors.open_seconds,
+            &mut train.doors.close_seconds,
+        ]) {
+            let mut lengths = clips
+                .iter()
+                .flatten()
+                .map(|clip| clip.samples().len() as f64 / f64::from(clip.rate()));
+            if let Some(first) = lengths.next() {
+                *seconds = lengths
+                    .next()
+                    .map_or(first, |second| (first + second) * 0.5);
+            }
+        }
+    }
+
     pub fn connect(&mut self) {
         match openbve_rhi::desktop::StereoOutput::open() {
             Ok(output) => self.output = Some(output),
@@ -328,6 +367,8 @@ impl Soundscape {
             .rail
             .get_or_insert_with(|| RailSounds::from_route(route));
         self.cars.resize_with(t.cars().len(), CarAudio::default);
+        self.door_voices.resize(t.cars().len(), [None; 2]);
+        let targets = t.doors.target();
         let mut ear = Listener {
             position: listener,
             velocity: self
@@ -340,6 +381,34 @@ impl Soundscape {
             let pose = t.render(CarIndex(i), 1.).context("missing audio car")?;
             let center = route.track.follow(pose.position, false)?;
             let velocity = center.orientation.direction * pose.speed;
+            for (side, &opening) in targets.iter().enumerate() {
+                let voice = &mut self.door_voices[i][side];
+                let emitter = Emitter {
+                    position: center.position.0
+                        + center.orientation.side * if side == 0 { -1.3 } else { 1.3 },
+                    velocity,
+                    radius: 5.,
+                };
+                if self.door_targets[side] != opening {
+                    if let Some(old) = voice.take() {
+                        self.mixer.stop(old);
+                    }
+                    if let Some(clip) = &self.doors[usize::from(!opening)][side] {
+                        *voice = Some(self.mixer.play(
+                            clip.clone(),
+                            emitter,
+                            Playback::default(),
+                            false,
+                        ));
+                    }
+                } else if let Some(id) = *voice {
+                    if self.mixer.is_playing(id) {
+                        self.mixer.update(id, emitter, Playback::default());
+                    } else {
+                        *voice = None;
+                    }
+                }
+            }
             if !self.pa.is_empty() {
                 self.pa.tick(
                     &mut self.mixer,
@@ -410,6 +479,7 @@ impl Soundscape {
                 }
             }
         }
+        self.door_targets = targets;
         let mut block = [[0.; 2]; BLOCK];
         self.mixer.render(ear, &mut block);
         if !self.muted
@@ -431,6 +501,33 @@ impl Soundscape {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn door_sound_durations_drive_open_and_close_independently() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let wav = include_bytes!("../../openbve-audio/tests/fixtures/tone.wav");
+        fs::write(folder.path().join("left.wav"), wav)?;
+        fs::write(
+            folder.path().join("sound.cfg"),
+            "Version 1.0\n[Door]\nOpen Left = left.wav\nClose Right = left.wav\n",
+        )?;
+        let mut scene = Soundscape::new(Some(folder.path()))?;
+        let mut train = Train::new(crate::demo_train()?, 0., 0.)?;
+        scene.configure_doors(&mut train);
+        let clip = Clip::decode(wav.to_vec())?;
+        let length = clip.samples().len() as f64 / f64::from(clip.rate());
+        assert_eq!(train.doors.open_seconds, length);
+        assert_eq!(train.doors.close_seconds, length);
+        scene.doors[0][1] = Some(Clip::mono(2, vec![0.; 8])?);
+        scene.configure_doors(&mut train);
+        assert_eq!(train.doors.open_seconds, 0.5 * (length + 4.));
+        assert_eq!(train.doors.close_seconds, length);
+        train.open_doors(openbve_formats::route::Side::Left);
+        let route = crate::demo_route()?;
+        scene.tick(&train, &route, DVec3::ZERO)?;
+        assert!(scene.peak > 0.);
+        Ok(())
+    }
 
     #[test]
     fn bve2_default_horn_registration_counts_missing_files() -> Result<()> {

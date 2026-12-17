@@ -5,7 +5,7 @@ mod pneumatic;
 #[cfg(test)]
 mod tests;
 
-use openbve_formats::train::{BrakeControl, BrakeSystem, Pressure, TrainDat, UpDown};
+use openbve_formats::train::{BrakeControl, BrakeSystem, LocoMode, Pressure, TrainDat, UpDown};
 use std::collections::VecDeque;
 
 /// PowerHandle and BrakeHandle share a FIFO. Only the first change walks a
@@ -110,8 +110,25 @@ impl Regeneration {
 }
 
 #[derive(Clone, Debug)]
+struct Locomotive {
+    driver: u32,
+    limit: u32,
+    mode: LocoMode,
+    actual: NotchedHandle,
+    delays: UpDown<Vec<f64>>,
+}
+
+#[derive(Clone, Copy)]
+struct Demand {
+    notch: u32,
+    fraction: f64,
+}
+
+#[derive(Clone, Debug)]
 pub struct Brake {
     system: BrakeSystem,
+    train_air: bool,
+    locomotive: Option<Locomotive>,
     control: BrakeControl,
     control_speed: f64,
     max_notch: u32,
@@ -140,10 +157,25 @@ impl Brake {
     /// reservoir at its upper working pressure for deterministic replay.
     pub fn for_car(dat: &TrainDat, motor: bool, driver: bool) -> Self {
         let system = dat.brake.system;
+        // TrainDatParser.cs 1258-1298 replaces only the driver's equipment,
+        // retaining the train-wide pipe and ordinary handle parameters.
+        let local = dat.brake.locomotive.filter(|_| driver);
         let cars = dat.car.motors.saturating_add(dat.car.trailers).max(1);
         let pipe = dat.pressure.operating();
         Self {
-            system,
+            system: local.unwrap_or(system),
+            train_air: system == BrakeSystem::AutomaticAir,
+            locomotive: local.map(|equipment| Locomotive {
+                driver: 0,
+                limit: if equipment == BrakeSystem::AutomaticAir {
+                    2
+                } else {
+                    dat.handles.loco_brake
+                },
+                mode: dat.handles.loco_mode,
+                actual: NotchedHandle::default(),
+                delays: dat.delays.loco_brake.clone(),
+            }),
             control: dat.brake.control,
             control_speed: dat.brake.control_speed,
             max_notch: if system == BrakeSystem::AutomaticAir {
@@ -189,6 +221,57 @@ impl Brake {
         self.handle.actual
     }
 
+    pub(super) fn set_loco_brake(&mut self, value: u32) {
+        if let Some(loco) = &mut self.locomotive {
+            // Both Handles.LocoBrake.ApplyState overloads set Actual when
+            // the driver moves the handle, ahead of the next safety update.
+            loco.driver = value.min(loco.limit);
+            loco.actual.actual = loco.driver;
+        }
+    }
+
+    pub(super) fn loco_brake(&self) -> u32 {
+        self.locomotive.as_ref().map_or(0, |l| l.driver)
+    }
+
+    pub(super) fn loco_brake_limit(&self) -> u32 {
+        self.locomotive.as_ref().map_or(0, |l| l.limit)
+    }
+
+    fn demands(&mut self, dt: f64, train: Demand, emergency: bool) -> (Demand, Demand) {
+        let Some(loco) = &mut self.locomotive else {
+            return (train, train);
+        };
+        let air = self.system == BrakeSystem::AutomaticAir;
+        let notch = if air {
+            loco.driver
+        } else {
+            let requested = if emergency { loco.limit } else { loco.driver };
+            loco.actual.step(dt, requested, &loco.delays, 1)
+        };
+        let local = Demand {
+            notch,
+            fraction: f64::from(notch) / f64::from(loco.limit.max(1)),
+        };
+        // Train/BrakeSystem.cs 100-216. Mixed handles compare the
+        // normalized cylinder pressure to the notched target in Pa, as
+        // upstream does. Motor demand uses a separate selector.
+        let use_local = match loco.mode {
+            LocoMode::Independent => true,
+            LocoMode::Blocking => notch != 0,
+            LocoMode::Combined if air == self.train_air => local.fraction >= train.fraction,
+            LocoMode::Combined => {
+                let target = if air { train.fraction } else { local.fraction };
+                self.p.cylinder / self.limits.service >= self.limits.service * target
+            }
+            LocoMode::Unknown(_) => false,
+        };
+        (
+            if use_local { local } else { train },
+            if notch != 0 { local } else { train },
+        )
+    }
+
     /// Advance handle then equipment. Automatic air uses release=0, lap=1,
     /// service=2. Emergency venting is independent of handle delays.
     pub fn step(
@@ -204,7 +287,7 @@ impl Brake {
         } else {
             notch.min(self.max_notch)
         };
-        let actual = if self.system == BrakeSystem::AutomaticAir {
+        let actual = if self.train_air {
             // Handles.AirBrake.cs queues release/service for the next
             // update and applies lap immediately.
             if let Some(next) = self.air_pending.take() {
@@ -232,21 +315,22 @@ impl Brake {
     ) -> BrakeOutput {
         let notch = notch.min(self.max_notch);
         let fraction = f64::from(notch) / f64::from(self.max_notch);
+        let (air, motor) = self.demands(dt, Demand { notch, fraction }, emergency);
         let enabled = self.motor_car
             && reverser_engaged
             && !emergency
             && self.system != BrakeSystem::AutomaticAir;
         self.pneumatics(
             dt,
-            notch,
-            fraction,
+            air.notch,
+            air.fraction,
             emergency,
             enabled && speed.abs() > self.control_speed,
         );
         BrakeOutput {
             pneumatic: self.p.cylinder / self.limits.service * self.service_deceleration,
             motor: if enabled && speed.abs() >= self.control_speed {
-                self.regen.update(dt, notch, fraction)
+                self.regen.update(dt, motor.notch, motor.fraction)
             } else {
                 0.
             },

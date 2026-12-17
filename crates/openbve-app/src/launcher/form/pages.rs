@@ -116,6 +116,13 @@ pub(super) fn fields() -> Vec<Setting> {
         ),
         (
             "quality",
+            "Graphics Mode",
+            "",
+            "Graphics mode",
+            "Auto|Classic|Enhanced|Ray Traced",
+        ),
+        (
+            "quality",
             "Ray Tracing",
             "",
             "Ray Tracing",
@@ -630,8 +637,25 @@ impl Form {
                             .set("display", "uiscalefactor", &legacy.to_string())?;
                     } else {
                         self.options.set(field.section, field.key, val)?;
+                        if field.key == "Graphics Mode" {
+                            let rt = match val.as_str() {
+                                "Classic" | "Enhanced" => "Off",
+                                "Ray Traced" => "On",
+                                _ => "Auto",
+                            };
+                            self.options.set("quality", "Ray Tracing", rt)?;
+                        } else if field.key == "Ray Tracing" {
+                            let mode = match val.as_str() {
+                                "On" | "Path" => "Ray Traced",
+                                "Off" => "Enhanced",
+                                _ => "Auto",
+                            };
+                            self.options.set("quality", "Graphics Mode", mode)?;
+                        }
                         match field.key {
-                            "Ray Tracing" if val == "Off" => {
+                            "Ray Tracing" | "Graphics Mode"
+                                if matches!(val.as_str(), "Off" | "Enhanced" | "Classic") =>
+                            {
                                 match self.options.get("quality", "upscaler") {
                                     Some("dlss-rr") => {
                                         self.options.set("quality", "upscaler", "dlss4")?
@@ -642,8 +666,8 @@ impl Form {
                                     _ => {}
                                 }
                             }
-                            "Ray Tracing"
-                                if val == "Path"
+                            "Ray Tracing" | "Graphics Mode"
+                                if matches!(val.as_str(), "On" | "Path" | "Ray Traced")
                                     && self.options.get("display", "Graphics Backend")
                                         == Some("DirectX 11") =>
                             {
@@ -652,9 +676,13 @@ impl Form {
                             }
                             "Graphics Backend" if val != "DirectX 12" => {
                                 if val == "DirectX 11"
-                                    && self.options.get("quality", "Ray Tracing") == Some("Path")
+                                    && matches!(
+                                        self.options.get("quality", "Ray Tracing"),
+                                        Some("On" | "Path")
+                                    )
                                 {
                                     self.options.set("quality", "Ray Tracing", "Auto")?;
+                                    self.options.set("quality", "Graphics Mode", "Auto")?;
                                 }
                                 self.options.set("quality", "upscaler", "native")?;
                                 self.options.set("quality", "frameGeneration", "off")?;
@@ -668,6 +696,7 @@ impl Form {
                                     && self.options.get("quality", "Ray Tracing") == Some("Off")
                                 {
                                     self.options.set("quality", "Ray Tracing", "On")?;
+                                    self.options.set("quality", "Graphics Mode", "Ray Traced")?;
                                 }
                                 let up =
                                     self.options.get("quality", "upscaler").unwrap_or("native");

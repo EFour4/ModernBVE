@@ -11,7 +11,10 @@ pub use present::FRAGMENT;
 
 pub enum Output {
     Readback,
+    /// A snapshot separated by an arbitrary number of unrendered ticks.
     Capture,
+    /// The last frame of a contiguous sequence, keeping temporal history.
+    Composited,
     Window {
         handle: openbve_rhi::WindowHandle,
         dpi: f64,

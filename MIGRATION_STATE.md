@@ -488,3 +488,36 @@ Workspace fmt check, all-target/all-feature check, strict Clippy and tests exite
 - RTX 5070 Ti DX12 validation exercised DLSS Quality Ray Reconstruction and resizing. TMLDN SP1900 ver2022 test reached 5,348 m with SelTrac at 0x6C900000, the 2,200 m PA cue and no reported scenery waits. See docs/beta2 and RELEASE_NOTES.md for captures and limits.
 - Windows portable package passed version and DX12 offscreen smoke tests.
 - DLSS-G uses the same SDR colour conversion as the displayed scene after Ray Reconstruction. The focused DX12 validation test and maximised TML run both recorded 240 presentations per 120 rendered frames.
+
+## ModernBVE v1.14.1.4rs beta 3 development
+
+- Classic follows LibRender2/Lighting/Lighting.cs and assets/Shaders/default.vert ambient and diffuse lighting. Enhanced and Ray Traced add runtime material hints, rain response, local lighting, train low beam and Track.Brightness exposure with SDR output.
+- Fixed protected translucent cab panes overriding scenery normals and depth. Verified the windscreen regression on DX11, DX12 and Vulkan. No changes to route/train parsers, physics or ATS protocol.
+- RTX 5070 Ti DX12 validation, 1440 × 810, 600 m, 24-frame captures in all three modes with ATS enabled. Ray Traced used path tracing. TMLDN SP1900 ver2022 at 1,080 and 1,450 m and EAL2024 TGMT-EX at 4,543 m. Lower cab crops matched pixel for pixel. Additional Vulkan inline RT captures on both routes without validation.
+- Separate extended ATO fixture runs completed 27/27 TML stops (303 beacons, SelTrac at 0x6C900000) and 15/15 EAL stops (334 beacons). SHA-256 and UTC timestamps unchanged on 108,369 original content files.
+- Format, check, strict Clippy and workspace tests passed (421 tests). Local comparison in target/beta3/ModernBVE-Beta3.html. Unusual material names and baked lighting still need content-specific checks. No universal or pixel-exact C# parity claim.
+
+### Beta 3 train views and driving follow-up
+
+- Matched Train.OpenBve/Plugin.cs car sections and CarBase axle placement. Cab and exterior share a page when they fit. Under memory pressure the previous camera stays active until its replacement is ready.
+- Matched LibRender2/NewRenderer.cs full-alpha depth handling and default.vert authored normals. Fixed SP1900 transparent bodywork and the R-Train eye-level lighting seam. Retained mixed-axis texture detail and corrected TAA reprojection of stationary lettering.
+- SP1900 yellow door warnings are baked into the 2884 × 207 blue panel tinted 152/255. Verified native DX12 RT first-switch frames and 20-frame lettering captures under target/beta3-test. No replacement art. The source still references a missing DRM/DIH/null.b3d.
+- TrainManager/Handles/CabHandles.cs and ProcessControls.Digital.cs informed Z/A/Q, locomotive brakes, camera controls and timed notices. Ctrl+C toggles the clock. Ctrl+J honors Expert and managed ATS inhibition. The hold notch on other combined controllers and six unmapped default commands remain outside verified parity.
+- Door clips set nominal timings. SP1900 3.82/6.19 s, R-Train 4.14/4.65 s. Verified 6,528 SP1900 door transforms with SelTrac at 0x6C900000. No randomized per-car timing. Route destinations feed animated over-door displays.
+- Extended ATO tests recorded TML 27/27 (303 beacons) and EAL 15/15 (334). Matched 108,369 LegacyContent SHA-256 hashes and UTC timestamps. Workspace format, check, strict Clippy and tests passed (449), plus optimized x64 build and x86 worker.
+
+### Beta 3 · R-Train lighting, doors and dynamic route map · 2026-12-18
+
+- EAL2024 TGMT-EX, RTX 5070 Ti, DX12 validation, 2560 × 1440, 600 m. Local comparison and native captures are in `target/beta3-test/R-Train.html`.
+- BVE compatibility preserves baked lighting on paired day/night CSV and B3D textures, including identical images. Route overrides take precedence. Matched `Object.CsvB3d/Plugin.NewParser.cs` and `OpenBveApi/Objects/Helpers/MeshBuilder.cs`. In Classic and inline RT, Sheung Shui wall luma rose from 135 to 211 and door luma from 131 to 203 on a 0–255 scale. Platform luma was unchanged.
+- F2 refreshes the overhead display on the first exterior frame, following `CarBase.UpdateCarSectionElement`. In `--preview drm`, live TGMT changed `panel[90]` from 1 to 3 after two beacons. The Lo Wu sign switched to the line map with Sheung Shui next at 4,743.1 m and 37.2 km/h. See `proof-drm-rt.png`.
+- At Sheung Shui (7,915.2 m), the left door state reached 48.1% at 2 s and 100% at 5 s. Right doors stayed closed. The 20-frame lettering check reported one missing audio file, `sound/Flange1.wav`. Texture detail remains limited by source images.
+- Optimized x64 build and all four workspace checks passed with 451 tests. SHA-256 hashes and UTC write times matched for all 108,369 original LegacyContent files. These targeted captures supplement the earlier full-line ATO runs.
+
+### Beta 3 · Stage 1 · Cab, signals, motion and classic launcher · 2026-12-18
+
+- Matched LibRender2 cab compositing with ordered alpha, declaration ties, RGBA8 level-zero filtering and no temporal blur. DX12 RT on RTX 5070 Ti at Lo Wu 4,543 m shows both 10:32:28 clocks, zero speed, authority and all nine unit codes. The original Sta2 image reads `LOW | 3-4`.
+- CsvRwRouteParser signal placement uses each section's aspect. The southbound parent route places `.SigF 23;1` at 4,628 m. Its blue head is visible from the cab and changes to red on occupation. Packaged compatibility assets and tested thin-mast visibility.
+- Matched DriverBody, Damping and Track.GetInaccuracies. Live TGMT acceleration to B7 braking changed head pitch from +3.116 to −3.049 mrad. Heave ranged from −2.67 to +2.93 mm.
+- Localized the four-column live Controls editor, version panel, project links and About. See `target/beta3-test/Stage1.html` for DX12 validation captures, zh-HK UI and motion samples. All four workspace checks passed with 468 tests.
+- Of 108,369 files, only the TGMT plugin debug log differed from the 02:19 baseline. Its last write at 05:12 predates the 06:09 capture series. Preserved that baseline and verified a second snapshot for the next pass.

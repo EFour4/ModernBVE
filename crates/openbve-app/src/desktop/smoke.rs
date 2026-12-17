@@ -100,6 +100,7 @@ fn exercise_mode<D: AccelerationDevice + PresentDevice>(
         progress: None,
         renderer,
         sources: Sources {
+            legacy_lighting: true,
             temporal,
             viewing: Default::default(),
             sounds: Default::default(),
@@ -117,6 +118,7 @@ fn exercise_mode<D: AccelerationDevice + PresentDevice>(
         streaming: Default::default(),
         overlay: Default::default(),
         extent,
+        last_camera: None,
         previous: Vec::new(),
         cab_draws: Vec::new(),
     };

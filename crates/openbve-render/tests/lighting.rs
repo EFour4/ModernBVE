@@ -35,6 +35,13 @@ fn history(words: &[u32], i: usize) -> &[u32] {
 fn validate<D: AccelerationDevice>(device: &D) -> Result<()> {
     let mut atlas = MeshAtlas::default();
     let wall = atlas.insert(&quad(2.))?;
+    // Legacy carriage doors and display overlays can deliberately use
+    // vertical normals on a vertical wall (default.vert:245,278).
+    let mut interior = quad(2.);
+    for v in &mut interior.vertices {
+        v.normal = DVec3::Y;
+    }
+    let interior = atlas.insert(&interior)?;
     let panel = atlas.insert(&quad(0.35))?;
     let wire = atlas.insert(&quad(0.005))?;
     let mut tilted = quad(2.);
@@ -424,6 +431,149 @@ fn validate<D: AccelerationDevice>(device: &D) -> Result<()> {
         let (colored, _) = render(&mut renderer, &mut page, &[surface, door], &[], &[])?;
         assert_eq!(colored.current[center], [40, 64, 72, 255]);
         assert_eq!(colored.current[center + 24], [80, 96, 96, 255]);
+
+        // OpenBVE/Graphics/NewRenderer.cs:320-336 sets both terms to
+        // LightGrey (178/255) for the cab, even under coloured route light.
+        let environment = |cab_start| Environment {
+            background: 0..0,
+            cab_start,
+            headlamp: pose(0., -1.),
+            wetness: 1.,
+            darkness: 1.,
+            seconds: 1.,
+        };
+        renderer.reset();
+        renderer.set_environment(environment(0));
+        let (protected, _) = render(&mut renderer, &mut page, &[surface, door], &[], &[])?;
+        assert_eq!(protected.current[center], surface.color);
+        let dim = renderer
+            .render(
+                device,
+                camera,
+                &mut page,
+                Scene {
+                    draws: &[surface],
+                    runs: &[],
+                    mips: &[],
+                    roughness: &[],
+                    sun: Vec3::Y,
+                    probes: &[],
+                },
+            )?
+            .read(device)?;
+        assert_eq!(dim.current[center], [140, 112, 84, 255]);
+        for cab_start in [0, 1] {
+            renderer.reset();
+            renderer.set_environment(environment(cab_start));
+            let wall = Draw {
+                meshlet: mesh(&interior),
+                ..surface
+            };
+            let frame = renderer.render(
+                device,
+                camera,
+                &mut page,
+                Scene {
+                    draws: &[wall],
+                    runs: &[],
+                    mips: &[],
+                    roughness: &[],
+                    sun: Vec3::Y,
+                    probes: &[],
+                },
+            )?;
+            let words = device.queue().read_buffer(&frame.buffer)?;
+            let header = words[words[0] as usize + 16] as usize;
+            let g = words[header + 1] as usize;
+            for row in [12, 31, 32, 52] {
+                let normal_y = f32::from_bits(words[g + (row * 64 + 32) * 8 + 5]);
+                assert!(
+                    (normal_y - 1.).abs() < 1e-5,
+                    "camera-height seam at row {row}, normal Y was {normal_y}"
+                );
+            }
+            if cab_start == 0 {
+                let pixels = frame.read(device)?;
+                assert!(pixels.current.iter().all(|&c| c == surface.color));
+            }
+        }
+        renderer.set_environment(environment(0));
+        // A one-pixel status indicator must stay sharp and stationary
+        // through all TAA phases. Switching it off leaves no history.
+        renderer.set_coverage_samples(1)?;
+        let indicator = Draw {
+            meshlet: wire,
+            placement: Placement::Fixed(pose(1. / 64., 1.)),
+            color: [255, 255, 255, 255],
+            ..surface
+        };
+        for _ in 0..16 {
+            let (lit, _) = render(&mut renderer, &mut page, &[surface, indicator], &[], &[])?;
+            assert_eq!(lit.rgba[center], indicator.color);
+            assert_eq!(lit.rgba[center - 1], surface.color);
+            assert_eq!(lit.rgba[center + 1], surface.color);
+            assert!(lit.motion[center].length() < 1e-4);
+        }
+        let (off, _) = render(&mut renderer, &mut page, &[surface], &[], &[])?;
+        assert_eq!(off.rgba[center], surface.color);
+        // NewRenderer.cs:337–363 and ObjectLibrary.GetSortedPolygons.
+        // Two half-transparent glyphs in one plane must resolve in stable
+        // declaration order, regardless of the atomic bin insertion order.
+        let red = Draw {
+            surface: Surface::Glass,
+            color: [255, 0, 0, 128],
+            ..indicator
+        };
+        let blue = Draw {
+            color: [0, 0, 255, 128],
+            ..red
+        };
+        let black = Draw {
+            color: [0, 0, 0, 255],
+            ..surface
+        };
+        for (back, front, expected) in [
+            (red, blue, [64, 0, 128, 255]),
+            (blue, red, [128, 0, 64, 255]),
+            (
+                red,
+                Draw {
+                    placement: Placement::Fixed(pose(1. / 64., 1.25)),
+                    ..blue
+                },
+                [128, 0, 64, 255],
+            ),
+        ] {
+            let (stacked, _) = render(&mut renderer, &mut page, &[black, back, front], &[], &[])?;
+            assert_eq!(stacked.rgba[center], expected);
+        }
+        if !inline {
+            renderer.set_classic(true)?;
+            renderer.set_environment(environment(0));
+            let (classic, _) = render(&mut renderer, &mut page, &[surface, door], &[], &[])?;
+            assert_eq!(classic.current[center], protected.current[center]);
+            renderer.set_classic(false)?;
+        }
+        renderer.reset();
+        renderer.set_environment(environment(2));
+        let (enhanced, _) = render(&mut renderer, &mut page, &[surface, door], &[], &[])?;
+        assert_ne!(enhanced.current[center], protected.current[center]);
+        // Simulate a tinted windscreen at the front of a protected 3D cab.
+        // Same tint as the opaque receiver isolates geometry from WBOIT colour.
+        let pane = Draw {
+            surface: Surface::Glass,
+            placement: Placement::Fixed(pose(0., 0.75)),
+            color: [200, 160, 120, 32],
+            ..surface
+        };
+        renderer.reset();
+        renderer.set_environment(environment(1));
+        let (behind, _) = render(&mut renderer, &mut page, &[surface, pane], &[], &[])?;
+        assert_ne!(behind.current[center], protected.current[center]);
+        renderer.reset();
+        renderer.set_environment(environment(1));
+        let (clear, _) = render(&mut renderer, &mut page, &[surface], &[], &[])?;
+        assert_eq!(behind.current[center], clear.current[center]);
     }
     Ok(())
 }

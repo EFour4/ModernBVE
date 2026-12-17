@@ -125,7 +125,7 @@ impl<D: PresentDevice> Launcher<'_, D> {
         let window = Arc::new(
             events.create_window(
                 Window::default_attributes()
-                    .with_title(crate::MODERNBVE_VERSION_DISPLAY)
+                    .with_title("ModernBVE")
                     .with_window_icon(Some(crate::ui::window_icon()?))
                     .with_visible(false),
             )?,
@@ -338,11 +338,13 @@ impl<D: PresentDevice> ApplicationHandler for Launcher<'_, D> {
 }
 pub fn run<D: PresentDevice>(
     device: &D,
+    backend: crate::Backend,
     events: &mut EventLoop<()>,
     customize: bool,
 ) -> Result<Action> {
     std::fs::create_dir_all(ui::settings())?;
     let mut form = Form::new(ui::options()?, ui::controls()?)?;
+    form.graphics = format!("{backend:?} · {}", device.adapter_info().name);
     if customize {
         form.customize();
     }
@@ -375,15 +377,27 @@ pub fn run<D: PresentDevice>(
 }
 pub fn preview<D: Device>(
     device: &D,
-    route: &Path,
-    train: &Path,
-    gradient: bool,
+    backend: crate::Backend,
+    route: Option<&Path>,
+    train: Option<&Path>,
+    kind: &str,
     path: &Path,
 ) -> Result<()> {
     let mut options = ui::options()?;
     options.set("language", "code", "zh-HK")?;
     let mut form = Form::new(options, ui::controls()?)?;
-    form.preview(route, train, gradient)?;
+    form.graphics = format!("{backend:?} · {}", device.adapter_info().name);
+    if matches!(kind, "controls" | "about") {
+        form.customize();
+        form.key(winit::keyboard::KeyCode::Home, "", 0);
+        form.about = kind == "about";
+    } else {
+        form.preview(
+            route.context("preview requires /route")?,
+            train.context("preview requires /train")?,
+            kind == "gradient",
+        )?;
+    }
     let mut screen = Screen::new()?;
     let size = [1200, 800];
     screen.ui.begin(size);

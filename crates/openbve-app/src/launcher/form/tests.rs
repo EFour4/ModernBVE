@@ -186,6 +186,12 @@ fn temporal_choices_select_dx12_and_clear_incompatible_modes() -> Result<()> {
         form.popup = Some(Hit::Setting(index));
         form.choose(choice)
     };
+    choose(&mut form, "Graphics Mode", 1)?;
+    assert_eq!(form.options.get("quality", "Ray Tracing"), Some("Off"));
+    choose(&mut form, "Graphics Mode", 3)?;
+    assert_eq!(form.options.get("quality", "Ray Tracing"), Some("On"));
+    choose(&mut form, "Graphics Mode", 2)?;
+    assert_eq!(form.options.get("quality", "Ray Tracing"), Some("Off"));
     choose(&mut form, "upscaler", 1)?;
     choose(&mut form, "frameGeneration", 1)?;
     assert_eq!(

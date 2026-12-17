@@ -50,7 +50,7 @@ fn bins(id:u32,phase:u32,lane:u32) {
     let indices=read_word(base+1)+read_word(draw+2);
     let size=vec2u(read_word(1),read_word(2));
     let model=matrix(read_word(records+5*id));
-    let mvp=matrix(16)*model;
+    let mvp=matrix(select(16u,base+29,id>=read_word(base+28)))*model;
     let count=read_word(draw)/3;
     let columns=(size.x+7)/8;
     let tile_step=vec2f(16.,-16.)/vec2f(size);

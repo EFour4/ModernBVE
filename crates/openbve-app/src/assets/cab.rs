@@ -93,6 +93,9 @@ pub(super) fn load(
                 states.push(Vec::new());
                 continue;
             };
+            if let Some(Some(source)) = object.sources.get(index) {
+                mesh.apply_legacy_lighting(source, textures.legacy_lighting);
+            }
             // Interior geometry is local to the cab camera. Keep it out of
             // world shadow passes and reuse the page's decoded texture cache.
             for batch in &mut mesh.batches {

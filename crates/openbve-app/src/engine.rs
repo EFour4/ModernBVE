@@ -1,15 +1,30 @@
+pub(crate) mod camera;
 mod hmi;
 mod trial;
 use crate::{
     desktop::{Output, View},
     safety::{Safety, brake_limit},
-    scene::{self, Display, Viewpoint},
+    scene::{Display, Viewpoint},
     sound::Soundscape,
 };
 use anyhow::{Context, Result};
 use openbve_formats::route::{Route, Side};
 use openbve_plugin_host::Event;
 use openbve_sim::{Controls, Direction, Driver, HZ, StationState, Train, TrainId, World};
+
+// TrainManager/Handles/CabHandles.cs. Cross neutral one notch at a time.
+// The driver handle is independent of any restriction applied by ATS.
+pub(crate) fn step_single(c: &mut Controls, action: Action, power: u32, brake: u32) {
+    use Action::*;
+    match action {
+        BrakeUp | Neutral if c.power > 0 => c.power -= 1,
+        PowerUp | Neutral if c.emergency => c.emergency = false,
+        PowerUp | Neutral if c.brake > 0 => c.brake -= 1,
+        PowerUp => c.power = c.power.saturating_add(1).min(power),
+        BrakeUp => c.brake = c.brake.saturating_add(1).min(brake),
+        _ => {}
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Camera {
@@ -28,6 +43,7 @@ pub enum Action {
     PowerDown,
     BrakeUp,
     BrakeDown,
+    LocoBrake(i32),
     Emergency,
     Forward,
     Backward,
@@ -46,6 +62,7 @@ pub enum Action {
     CameraRestriction,
     ReadSpeed,
     ReadSignal,
+    ContactSignaller,
     ReadStation,
     ReadLimit,
     ShowEvents,
@@ -74,15 +91,18 @@ pub struct Engine<'a> {
     time_factor: f64,
     axis_emergency: bool,
     timetable_mode: String,
-    offset: glam::DVec3,
+    rig: camera::Rig,
+    trace_cab_motion: bool,
     restricted: bool,
-    roll: f64,
+    ease_interior: bool,
+    ease_exterior: bool,
+    transition_seconds: f64,
     pub ui: crate::overlay::State,
     camera: Camera,
     car: usize,
-    pan: [f64; 2],
-    zoom: f64,
     fly_by: bool,
+    fly_zoom: bool,
+    lookahead: bool,
     anchor: f64,
     remainder: f64,
     plugin: Option<Safety>,
@@ -128,13 +148,21 @@ impl<'a> Engine<'a> {
                 .is_some_and(|s| s.eq_ignore_ascii_case("false"))
         };
         train.configure_roll(enabled("toppling"), enabled("derailments"));
+        train.configure_loading_sway(
+            settings
+                .get("simulation", "loadingsway")
+                .is_some_and(|s| s.eq_ignore_ascii_case("true")),
+        );
+        audio.configure_doors(&mut train);
+        let anchor = camera::track_anchor(&train);
         let id = world.add(train, Driver::Manual(controls));
         Self {
             time_factor: settings
                 .get("simulation", "acceleratedtimefactor")
                 .and_then(|v| v.parse::<u32>().ok())
+                .filter(|v| *v > 0)
                 .unwrap_or(5)
-                .clamp(1, 100) as f64,
+                .min(100) as f64,
             axis_emergency: !settings
                 .get("controls", "joystickAxisEB")
                 .is_some_and(|s| s.eq_ignore_ascii_case("false")),
@@ -150,16 +178,23 @@ impl<'a> Engine<'a> {
             automatic: false,
             timetable: false,
             wiper_speed: 0,
-            offset: glam::DVec3::ZERO,
+            rig: Default::default(),
+            trace_cab_motion: std::env::var("OPENBVE_CAB_MOTION").is_ok_and(|s| s == "1"),
             restricted: true,
-            roll: 0.,
-            ui: Default::default(),
+            ease_interior: settings.get("display", "cameraInteriorTransition") != Some("false"),
+            ease_exterior: settings.get("display", "cameraExteriorTransition") != Some("false"),
+            transition_seconds: settings
+                .get("display", "cameraTransitionSpeed")
+                .and_then(|s| s.parse::<f64>().ok())
+                .filter(|v| v.is_finite() && *v > 0.)
+                .unwrap_or(0.4),
+            ui: crate::overlay::State::from_settings(&settings),
             car: 0,
-            pan: [0.; 2],
-            zoom: 1.,
             fly_by: false,
+            fly_zoom: false,
+            lookahead: false,
             camera: Camera::Cab,
-            anchor: 0.,
+            anchor,
             remainder: 0.,
             plugin,
             fault: None,
@@ -184,16 +219,18 @@ impl<'a> Engine<'a> {
             self.display.vendor_presents(),
         ))
     }
-    pub fn set_cab_view(&mut self, [yaw, pitch, zoom]: [f64; 3]) {
-        self.pan = [yaw.to_radians(), pitch.to_radians()];
-        self.zoom = zoom;
+    pub fn toggle_fast(&mut self) {
+        let inhibited = self
+            .plugin
+            .as_ref()
+            .is_some_and(|p| p.disable_time_acceleration);
+        self.ui.toggle_fast(self.time_factor, inhibited);
     }
     pub fn input(&mut self, action: Action) -> Result<()> {
         use Action::*;
         let dat = self.train()?.specification();
-        let car_width = dat.car.width;
+        let single = self.is_single();
         let hold = u32::from(dat.devices.hold_brake);
-        let cab_x = dat.cab.position.x;
         let (power, brake) = (
             dat.handles.driver_power.min(dat.handles.power),
             brake_limit(dat).min(dat.handles.driver_brake),
@@ -228,77 +265,25 @@ impl<'a> Engine<'a> {
                     }
                 }
             }
-            ReadSpeed | ReadSignal | ReadStation | ReadLimit => {
+            ReadSpeed | ReadSignal | ReadStation | ReadLimit | ContactSignaller => {
                 let train = self.train()?;
                 let front = train.position();
-                let message = match action {
-                    ReadSpeed => Some(format!("{:.1} km/h", train.speed() * 3.6)),
-                    ReadSignal => self
-                        .route
-                        .sections
-                        .iter()
-                        .zip(self.world.signals())
-                        .find(|(s, _)| s.position.0 > front)
-                        .map(|(s, aspect)| {
-                            format!(
-                                "Signal {}   {:.0} m",
-                                aspect.aspect_for(self.id),
-                                s.position.0 - front
-                            )
-                        }),
-                    ReadStation => crate::overlay::stops(self.route, train)
-                        .into_iter()
-                        .find_map(|index| {
-                            let station = &self.route.stations[index];
-                            let distance = train.station_stop(station)?.position.0 - front;
-                            (distance > 0.).then(|| format!("{}   {distance:.0} m", station.name))
-                        }),
-                    _ => self.route.events.iter().find_map(|e| {
-                        if let openbve_formats::route::Event::Limit { speed, rail, .. } = e.kind
-                            && rail.0 == 0
-                            && e.position.0 > front
-                        {
-                            Some(format!(
-                                "{:.0} km/h   {:.0} m",
-                                speed * 3.6,
-                                e.position.0 - front
-                            ))
-                        } else {
-                            None
-                        }
-                    }),
-                };
-                self.ui.notice =
-                    Some((self.ui.elapsed + 10., message.unwrap_or_else(|| "—".into())));
+                let rear = front - train.length();
+                let speed = train.speed();
+                let now = self.ui.elapsed;
+                let readout = &mut self.ui.readout;
+                match action {
+                    ReadSpeed => readout.speed(speed, now),
+                    ReadSignal => readout.signal(self.route, &self.world, front, now, true),
+                    ReadStation => readout.station(self.route, front, now, true),
+                    ReadLimit => readout.limits(self.route, front, rear, now),
+                    _ => readout.signaller(self.route, &mut self.world, front, now),
+                }
             }
             ShowEvents => self.ui.show_events ^= true,
             CameraRestriction => self.restricted ^= true,
-            HeadOut(side) => {
-                self.camera = crate::Camera::Cab;
-                self.offset =
-                    glam::DVec3::new(f64::from(side) * (car_width * 0.5 + 0.2) - cab_x, 0., 0.);
-                self.pan = [std::f64::consts::PI, 0.];
-                self.roll = 0.;
-            }
-            Camera(_) | ResetCamera => {
-                self.fly_by = false;
-                self.zoom = 1.;
-                self.pan = [0.; 2];
-                self.offset = glam::DVec3::ZERO;
-                self.roll = 0.;
-                if let Camera(mode) = action {
-                    self.camera = mode;
-                }
-                self.anchor = self.train()?.position() + 25.;
-            }
-            Move(by) => {
-                self.offset += glam::DVec3::from_array(by.map(f64::from)) * 0.1;
-                if self.camera == crate::Camera::Cab && self.restricted {
-                    let half = car_width.abs() * 0.5;
-                    self.offset.x = (cab_x + self.offset.x).clamp(-half, half) - cab_x;
-                }
-            }
-            Roll(delta) => self.roll += f64::from(delta) * 0.04,
+            HeadOut(_) | Camera(_) | ResetCamera | Zoom(_) | Car(_) | FlyBy | PointOfInterest
+            | PreviousPoint => self.camera_action(action)?,
             Wiper(delta) => {
                 self.wiper_speed = self.wiper_speed.saturating_add_signed(delta).min(2);
                 if let Some(plugin) = &mut self.plugin {
@@ -331,57 +316,16 @@ impl<'a> Engine<'a> {
                     .context("missing player train")?;
                 train.set_constant_speed(!train.constant_speed());
             }
-            Pan(dx, dy) => {
-                self.pan[0] += f64::from(dx) * 0.04;
-                self.pan[1] = (self.pan[1] + f64::from(dy) * 0.04).clamp(-1.4, 1.4);
-            }
-            Zoom(delta) => self.zoom = (self.zoom * 1.1f64.powi(delta)).clamp(0.65, 5.),
-            Car(delta) => {
-                self.car = self
-                    .car
-                    .saturating_add_signed(delta as isize)
-                    .min(self.train()?.cars().len().saturating_sub(1));
-                self.camera = crate::Camera::Exterior;
-            }
-            FlyBy => {
-                self.fly_by = self.camera == crate::Camera::Track && !self.fly_by;
-                self.camera = crate::Camera::Track;
-                self.anchor = self.train()?.position() + 45.;
-            }
-            PointOfInterest | PreviousPoint => {
-                let pos = if self.camera == crate::Camera::Track {
-                    self.anchor
-                } else {
-                    self.train()?.position()
-                };
-                self.camera = crate::Camera::Track;
-                self.fly_by = false;
-                self.anchor = if action == PreviousPoint {
-                    self.route
-                        .stations
-                        .iter()
-                        .rev()
-                        .find(|s| s.position.0 < pos)
-                        .map_or(pos - 10., |s| s.position.0)
-                } else {
-                    self.route
-                        .stations
-                        .iter()
-                        .find(|s| s.position.0 > pos)
-                        .map_or(pos + 10., |s| s.position.0)
-                };
-            }
-            Neutral => {
-                self.automatic = false;
-                if c.emergency {
-                    c.emergency = false
-                } else if c.brake > 0 {
-                    c.brake -= 1;
-                } else {
-                    c.power = c.power.saturating_sub(1);
-                }
+            LocoBrake(delta) => {
+                let train = self.world.train_mut(self.id).context("missing train")?;
+                let next = train
+                    .loco_brake()
+                    .saturating_add_signed(delta)
+                    .min(train.loco_brake_limit());
+                train.set_loco_brake(next);
             }
 
+            ToggleAi if self.ui.restricted_in_expert() => {}
             ToggleAi => {
                 self.automatic = !self.automatic;
                 if !self.automatic {
@@ -400,13 +344,26 @@ impl<'a> Engine<'a> {
                 } else {
                     (Side::Right, 1)
                 };
-                if t.doors.fraction()[index] > 0. {
-                    t.doors.close(side);
-                } else {
-                    t.open_doors(side);
+                // ProcessControls.Digital.cs:594-640. A partly open leaf is
+                // Mixed and remains eligible for a reopen command.
+                use openbve_formats::train::DoorMode;
+                let devices = t.specification().devices;
+                if !t.doors.buttons[index] {
+                    if t.doors.fraction()[index] == 1. {
+                        if devices.close != DoorMode::Automatic {
+                            t.doors.close(side);
+                        }
+                    } else if devices.open != DoorMode::Automatic {
+                        t.open_doors(side);
+                    }
+                    t.doors.buttons[index] = true;
                 }
             }
             Key(code, pressed) => {
+                if (35..=36).contains(&code) {
+                    let train = self.world.train_mut(self.id).context("missing train")?;
+                    train.doors.buttons[(code - 35) as usize] = pressed;
+                }
                 if let Some(plugin) = &mut self.plugin {
                     plugin.events.push(if pressed {
                         Event::KeyDown(code)
@@ -433,6 +390,7 @@ impl<'a> Engine<'a> {
                     self.automatic = false;
                 }
                 match action {
+                    PowerUp | BrakeUp | Neutral if single => step_single(c, action, power, brake),
                     PowerUp if !c.emergency && c.brake == 0 => {
                         c.power = c.power.saturating_add(1).min(power)
                     }
@@ -465,6 +423,19 @@ impl<'a> Engine<'a> {
                     _ => {}
                 }
             }
+        }
+        match action {
+            Camera(_) | Car(_) | FlyBy | PointOfInterest | PreviousPoint | HeadOut(_) => {
+                self.ui.camera_notice(
+                    self.camera,
+                    self.car,
+                    self.lookahead,
+                    self.fly_by,
+                    self.fly_zoom,
+                );
+            }
+            CameraRestriction => self.ui.restriction(self.restricted),
+            _ => {}
         }
         Ok(())
     }
@@ -536,10 +507,29 @@ impl<'a> Engine<'a> {
             self.ui.boarding_complete = Some((station, self.world.time()));
         }
         self.max_speed = self.max_speed.max(t.speed().abs());
-        let listener = scene::eye(self.route, t, self.camera, self.anchor, 1.)?
-            .position
-            .0;
-        self.audio.tick(t, self.route, listener)?;
+        if self.ui.readout.automatic && !self.ui.expert {
+            let now = self.ui.elapsed;
+            self.ui
+                .readout
+                .signal(self.route, &self.world, t.position(), now, false);
+            self.ui
+                .readout
+                .station(self.route, t.position(), now, false);
+        }
+        let eye = self.camera_pose(t, 1.)?.0;
+        if self.trace_cab_motion
+            && self.camera == Camera::Cab
+            && self.world.ticks().is_multiple_of(12)
+        {
+            crate::scene::trace_motion(
+                self.route,
+                t,
+                self.world.ticks(),
+                self.display.has_animated_cab(),
+                eye,
+            )?;
+        }
+        self.audio.tick(t, self.route, eye.position.0)?;
         Ok(())
     }
     pub fn advance(&mut self, dt: f64) -> Result<()> {
@@ -555,7 +545,12 @@ impl<'a> Engine<'a> {
         } else {
             1.
         };
-        let coverage = self.display.coverage();
+        // Track and fly-by views stream around a stationary camera. That
+        // page's distance from the moving train must not pause simulation.
+        let coverage = self
+            .display
+            .coverage()
+            .filter(|_| self.camera != Camera::Track);
         let factor = if let Some(page) = &coverage {
             let train = self.train()?;
             page.time_factor(train.position(), train.speed(), requested)
@@ -588,35 +583,12 @@ impl<'a> Engine<'a> {
         Ok(())
     }
     pub fn view(&mut self, output: Output) -> Result<View> {
+        let train = self.world.train(self.id).context("missing player train")?;
+        let mode = self
+            .display
+            .prepare_view(train, self.camera, self.anchor, &output)?;
         let t = self.train()?;
-        let anchor = if self.fly_by {
-            t.position() + 25.
-        } else {
-            self.anchor
-        };
-        let mut eye = scene::eye(self.route, t, self.camera, anchor, self.remainder)?;
-        if self.camera == Camera::Exterior
-            && let Some(car) = t.render(openbve_formats::train::CarIndex(self.car), self.remainder)
-        {
-            let (center, axes) = self.route.track.follow(car.position, false)?.banked_pose();
-            eye.position.0 = center.0 + axes.transform_vector(glam::DVec3::new(-7., 5., -18.));
-            eye.orientation = openbve_math::Orientation64::from_direction_up(
-                center.0 + axes.up * 1.5 - eye.position.0,
-                axes.up,
-            )
-            .context("car camera")?;
-        }
-        eye.position.0 += eye.orientation.transform_vector(self.offset);
-        if self.pan != [0.; 2] || self.roll != 0. {
-            let local =
-                glam::DQuat::from_euler(glam::EulerRot::YXZ, self.pan[0], self.pan[1], self.roll);
-            let rot = |a| eye.orientation.transform_vector(local * a);
-            eye.orientation = openbve_math::Orientation64::from_direction_up(
-                rot(glam::DVec3::Z),
-                rot(glam::DVec3::Y),
-            )
-            .context("pan camera")?;
-        }
+        let (eye, zoom) = self.pose_for_mode(t, self.remainder, mode)?;
         let c = self.actual;
         let mut diagnostics = vec![
             format!(
@@ -626,9 +598,12 @@ impl<'a> Engine<'a> {
                 t.position()
             ),
             format!(
-                "{} {:?} P{} B{} {}  TICK {}",
+                "{} {:?} P{} B{} {}  EFFECTIVE P{} B{} {}  TICK {}",
                 if self.automatic { "AI" } else { "MAN" },
-                c.direction,
+                self.controls.direction,
+                self.controls.power,
+                self.controls.brake,
+                if self.controls.emergency { "EB" } else { "" },
                 c.power,
                 c.brake,
                 if c.emergency { "EB" } else { "" },
@@ -666,7 +641,7 @@ impl<'a> Engine<'a> {
             pixels: Vec::new(),
             width,
             height,
-            camera: self.camera,
+            camera: mode,
             diagnostics,
         };
         view.pixels = self.display.draw(
@@ -675,12 +650,13 @@ impl<'a> Engine<'a> {
                 controls: self.controls,
                 ui: &self.ui,
                 automatic: self.automatic,
-                zoom: self.zoom,
+                zoom,
                 panel: self.plugin.as_ref().map(|p| p.panel.as_slice()),
                 world: &self.world,
                 id: self.id,
                 eye,
-                mode: self.camera,
+                mode,
+                track_anchor: (mode == Camera::Track).then_some(self.anchor),
                 timetable: self.timetable,
                 alpha: self.remainder,
             },
@@ -696,10 +672,19 @@ impl<'a> Engine<'a> {
         dump: Option<&std::path::Path>,
         preview: Option<&str>,
     ) -> Result<()> {
-        if matches!(preview, Some("departure" | "hmi")) {
-            return self.departure(dump.context("missing PNG output")?, preview == Some("hmi"));
+        if let Some(kind @ ("departure" | "hmi" | "drm" | "motion")) = preview {
+            return self.departure(dump.context("missing PNG output")?, kind);
         }
         self.input(Action::ToggleAi)?;
+        match preview {
+            Some("ats") => self.ui.ats_debug = true,
+            Some("instruments") => {
+                self.ui.clock = true;
+                self.toggle_fast();
+            }
+            Some("route-info") => self.ui.route_info.cycle(),
+            _ => {}
+        }
         if preview == Some("timetable") {
             self.timetable = true;
             self.ui.paper = true;
@@ -712,6 +697,23 @@ impl<'a> Engine<'a> {
         let mut hud = Vec::new();
         let profile = std::env::var_os("OPENBVE_PAGE_PROFILE").is_some();
         for frame in 1..=n {
+            // Exercise a real change of view after the first resident cab frame.
+            if matches!(
+                preview,
+                Some(
+                    "exterior" | "carriage" | "saloon" | "broadside" | "door-detail" | "return-cab"
+                )
+            ) && frame == n.min(2)
+            {
+                self.input(Action::Camera(Camera::Exterior))?;
+                if let Some(side @ ("carriage" | "saloon" | "broadside" | "door-detail")) = preview
+                {
+                    self.capture_side(side)?;
+                }
+            }
+            if preview == Some("return-cab") && frame == n.min(3) {
+                self.input(Action::Camera(Camera::Cab))?;
+            }
             // Integer scheduling also supports display rates above the simulation rate.
             let target = u128::from(frame) * u128::from(HZ);
             while u128::from(self.world.ticks()) < target / u128::from(hz) {
@@ -724,7 +726,7 @@ impl<'a> Engine<'a> {
             self.remainder = (target % u128::from(hz)) as f64 / f64::from(hz);
             let start = profile.then(std::time::Instant::now);
             let view = self.view(if preview.is_some() && frame == n {
-                Output::Capture
+                Output::Composited
             } else {
                 Output::Readback
             })?;
@@ -827,15 +829,15 @@ impl Engine<'_> {
         self.remainder = 0.;
         self.camera = Camera::Cab;
         self.car = 0;
-        self.anchor = self.train()?.position();
-        self.zoom = 1.;
-        self.pan = [0.; 2];
+        self.anchor = camera::track_anchor(self.train()?);
+        self.rig = Default::default();
         self.fly_by = false;
-        self.roll = 0.;
-        self.offset = glam::DVec3::ZERO;
+        self.fly_zoom = false;
+        self.lookahead = false;
         self.ui.legacy_rain = None;
         self.ui.boarding_complete = None;
         self.ui.notice = None;
+        self.ui.reset_notices();
         if let Some(p) = &mut self.plugin {
             p.initialize();
         }
@@ -915,7 +917,7 @@ impl Engine<'_> {
         let max = match ui.menu {
             Menu::Jump => stations.len(),
             Menu::Controls => ui.commands.len() + 1,
-            Menu::Reset => 1,
+            Menu::Reset | Menu::Quit => 1,
             Menu::Errors => ui.load_log.get().map_or(0, Vec::len).saturating_sub(1),
             _ => 4,
         };
@@ -976,7 +978,11 @@ impl Engine<'_> {
                     ui.menu = Menu::Controls;
                     ui.selected = 1;
                 }
-                (Menu::Main, 4) => return Ok(Some(crate::Next::Exit)),
+                (Menu::Main, 4) => {
+                    ui.menu = Menu::Quit;
+                    ui.selected = 0;
+                }
+                (Menu::Quit, 1) => return Ok(Some(crate::Next::Exit)),
                 (Menu::Jump, 0) => ui.menu = Menu::Main,
                 (Menu::Jump, n) => {
                     if let Some(&station) = stations.get(n - 1) {
@@ -999,8 +1005,12 @@ impl Engine<'_> {
 impl Engine<'_> {
     /// In this verification mode the input sequence is time based. Only the
     /// actual ATS handles and physics can make the train move.
-    fn departure(&mut self, path: &std::path::Path, hmi: bool) -> Result<()> {
+    fn departure(&mut self, path: &std::path::Path, kind: &str) -> Result<()> {
         use crate::safety::replay::{self, Command};
+        let hmi = kind == "hmi";
+        let motion = kind == "motion";
+        let drm = kind == "drm";
+        let paced = kind == "departure";
         anyhow::ensure!(
             self.plugin.is_some(),
             "departure capture requires active train plugins"
@@ -1013,6 +1023,14 @@ impl Engine<'_> {
             .context("departure requires TMLDN or EAL2024")?;
         let tml = first.name.trim() == "TUM";
         let hz = u64::from(HZ);
+        // Capture the powered Lo Wu desk at 10:32:28 after initialization.
+        let still_tick = if hmi && !tml {
+            28 * hz
+        } else if drm {
+            5 * hz
+        } else {
+            hz
+        };
         let go = replay::launch(tml);
         let initial = self.beacons;
         let mut panel = Vec::new();
@@ -1024,10 +1042,17 @@ impl Engine<'_> {
         let mut page_ms = Vec::new();
         let mut before = None;
         let mut swaps = 0;
-        self.ui.monitor = !hmi;
+        self.ui.monitor = paced || motion;
+        self.trace_cab_motion |= motion;
+        let start = self.train()?.position();
+        if drm {
+            self.input(Action::Camera(Camera::Exterior))?;
+            self.capture_side("carriage")?;
+        }
         let mut started = None;
         let mut lag = 0f64;
-        for tick in 0..go + 130 * hz {
+        let duration = if motion { 240 } else { 130 };
+        for tick in 0..go + duration * hz {
             for action in replay::actions(tml, tick) {
                 match action {
                     Command::Close => self
@@ -1058,13 +1083,50 @@ impl Engine<'_> {
                 panel.clone_from(&p.panel);
             }
             self.ui.elapsed = tick as f64 / hz as f64;
-            if tick == hz {
+            if motion && tick == still_tick {
+                // Prime the real animated cab before the first motion sample.
+                self.view(Output::Capture)?;
+            }
+            let train = self.train()?;
+            let body = train.driver_motion(1.);
+            let accelerating =
+                motion && still.is_none() && train.acceleration() > 0.2 && body.pitch > 0.003;
+            let braking = motion
+                && still.is_some()
+                && train.speed() > 5.
+                && train.acceleration() < -0.2
+                && body.pitch < -0.003;
+            if accelerating || braking {
+                eprintln!(
+                    "F1 capture tick={} z_m={:.2} speed_kmh={:.2} accel_mps2={:.3} driver_pitch_mrad={:.3} driver_roll_mrad={:.3} brake={}",
+                    self.world.ticks(),
+                    train.position(),
+                    train.speed() * 3.6,
+                    train.acceleration(),
+                    body.pitch * 1000.,
+                    body.roll * 1000.,
+                    self.actual.brake
+                );
+                // Sparse snapshots can be kilometres apart without window
+                // frames pumping the intervening pages.
+                if braking {
+                    self.display.reposition();
+                }
+            }
+            if (!motion && tick == still_tick) || accelerating {
                 let frame = self.view(Output::Capture)?;
                 if hmi {
                     self.audit_hmi("standstill")?;
                 }
                 still = Some((panel.clone(), frame));
-            } else if tick > go && proof.is_none() && self.train()?.speed() >= 5. {
+            } else if braking
+                || (!motion && tick > go && proof.is_none() && self.train()?.speed() >= 5.)
+            {
+                // Sample the over-door map after clearing the platform.
+                // The plugin must see the same 120 Hz inputs as the cab test.
+                if drm && self.train()?.position() < start + 200. {
+                    continue;
+                }
                 // The digital gauge floors the perceived speed to whole km/h.
                 let driver = self.train()?.specification().cab.car;
                 if hmi
@@ -1112,6 +1174,40 @@ impl Engine<'_> {
                     image::ColorType::Rgb8,
                     image::ImageFormat::Png,
                 )?;
+                if motion {
+                    anyhow::ensure!(slots > 0 && cab > 0, "static motion capture");
+                    return self.plugin.take().context("plugin unavailable")?.unload();
+                }
+                if drm {
+                    let slot = if tml { 22 } else { 90 };
+                    // Reject small changes in ray noise or camera rounding.
+                    // The display is above the opening, so moving doors and
+                    // passing scenery cannot make a stale station sign pass.
+                    let map = (h / 10..h / 3)
+                        .flat_map(|y| y * w + w / 4..y * w + w * 3 / 4)
+                        .filter(|&i| {
+                            image.pixels[i].to_be_bytes()[1..]
+                                .iter()
+                                .zip(&moving.pixels[i].to_be_bytes()[1..])
+                                .any(|(a, b)| a.abs_diff(*b) > 32)
+                        })
+                        .count();
+                    let train = self.train()?;
+                    eprintln!(
+                        "DRM capture at {:.1} m, {:.1} km/h, destination {:?}, panel[{slot}] {:?} -> {:?}, {} beacons, {map} changed pixels in map region",
+                        train.position(),
+                        train.speed() * 3.6,
+                        self.world.destination(self.id),
+                        old.get(slot),
+                        panel.get(slot),
+                        self.beacons - initial
+                    );
+                    anyhow::ensure!(
+                        slots > 0 && map > w * h / 1000,
+                        "static map region or ATS data"
+                    );
+                    return self.plugin.take().context("plugin unavailable")?.unload();
+                }
                 if hmi {
                     eprintln!("Changed panel slots={slots} central image pixels={cab}");
                     self.audit_hmi("moving")?;
@@ -1125,7 +1221,7 @@ impl Engine<'_> {
                 );
                 proof = Some(slots > 0 && cab > 0 && lamps > 0);
             }
-            if !hmi && tick >= go - 20 * hz && tick % 2 == 0 {
+            if paced && tick >= go - 20 * hz && tick % 2 == 0 {
                 // Give the asynchronous loader the same lookahead as a real
                 // train, while skipping static waiting time before departure.
                 let origin = *started.get_or_insert_with(std::time::Instant::now);
@@ -1144,8 +1240,8 @@ impl Engine<'_> {
             }
         }
         anyhow::ensure!(
-            !hmi && !page_ms.is_empty(),
-            "train did not reach the HMI capture speed"
+            paced && !page_ms.is_empty(),
+            "train did not reach the departure capture point"
         );
         page_ms.sort_by(f64::total_cmp);
         let beacons = self.beacons - initial;

@@ -7,7 +7,7 @@ compile_error!("The ModernBVE desktop application requires a 64-bit target.");
 // debug devices on the same Windows adapter. Keep their lifetimes disjoint.
 #[cfg(all(test, windows))]
 static GPU_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-const MODERNBVE_VERSION_DISPLAY: &str = "ModernBVE v1.14.1.4rs beta 2";
+const MODERNBVE_VERSION_DISPLAY: &str = "ModernBVE v1.14.1.4rs beta 3";
 mod assets;
 mod launcher;
 mod overlay;
@@ -153,19 +153,20 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
     if opts.gpu_validation && !info.validation {
         eprintln!("Requested {backend:?} validation layer is unavailable");
     }
-    if matches!(opts.preview.as_deref(), Some("map" | "gradient")) {
+    if let Some(kind @ ("map" | "gradient" | "controls" | "about")) = opts.preview.as_deref() {
         launcher::preview(
             &device,
-            opts.route.as_deref().context("preview requires /route")?,
-            opts.train.as_deref().context("preview requires /train")?,
-            opts.preview.as_deref() == Some("gradient"),
+            backend,
+            opts.route.as_deref(),
+            opts.train.as_deref(),
+            kind,
             opts.dump_frame.as_deref().context("preview output")?,
         )?;
         return Ok(Next::Exit);
     }
     if !opts.probe && opts.route.is_none() && opts.train.is_none() && opts.frames.is_none() {
         return Ok(
-            match launcher::run(&device, events(events_slot)?, customize)? {
+            match launcher::run(&device, backend, events(events_slot)?, customize)? {
                 launcher::Action::Close => Next::Exit,
                 launcher::Action::Start(r, t) => Next::Start(r, t),
             },
@@ -181,6 +182,23 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         info.vram_bytes >> 20
     );
     let mut renderer = LitRenderer::new(&device, opts.rt).context("initializing lighting graph")?;
+    let classic = opts.graphics == Some(cli::Graphics::Classic);
+    if opts.graphics == Some(cli::Graphics::RayTraced)
+        && renderer.path() != openbve_render::lighting::LightingPath::Inline
+    {
+        anyhow::bail!(
+            "Ray Traced mode needs hardware ray queries on DX12 or Vulkan. Select Enhanced or Auto."
+        );
+    }
+    let graphics = if classic {
+        "Classic"
+    } else if renderer.path() == openbve_render::lighting::LightingPath::Inline {
+        "Ray Traced"
+    } else {
+        "Enhanced"
+    };
+    eprintln!("Graphics mode {graphics}");
+    renderer.set_classic(classic)?;
     if opts.probe {
         println!("Lighting graph ready ({:?})", renderer.path());
         return Ok(Next::Exit);
@@ -274,10 +292,14 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         Some("Ultra") => 4096,
         _ => 512,
     };
-    renderer.set_shadow_resolution(if headless { 64 } else { resolution })?;
+    renderer.set_shadow_resolution(if headless && opts.dump_frame.is_none() {
+        64
+    } else {
+        resolution
+    })?;
     let temporal = opts.temporal()?;
     renderer.set_ray_reconstruction(temporal.ray_reconstruction())?;
-    let mut label = format!("{backend:?} {:?}", renderer.path());
+    let mut label = format!("{backend:?} {:?} {graphics}", renderer.path());
     if opts.rt == openbve_render::lighting::RtMode::Path {
         label.push_str(" Path");
         eprintln!("Path tracing: 3 diffuse segments, direct sun sampling, glossy rays");
@@ -316,6 +338,12 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         streaming: Default::default(),
         overlay: Default::default(),
         sources: Sources {
+            // Options.cs defaults EnableBveTsHacks to true.
+            legacy_lighting: route.legacy_object_lighting(
+                !config
+                    .get("simulation", "enablebvetshacks")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("false")),
+            ),
             temporal,
             viewing,
             sounds: sound_report,
@@ -333,6 +361,7 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         },
         resident: None,
         extent,
+        last_camera: None,
         previous: Vec::new(),
         cab_draws: Vec::new(),
     };

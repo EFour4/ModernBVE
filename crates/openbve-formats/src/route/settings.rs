@@ -108,6 +108,8 @@ impl Settings {
         // Default compatibility signal set, assets/Compatibility/Signals/Japanese.xml.
         let mut s = Self {
             units,
+            // OpenBveApi/System/BaseOptions.cs InitialDestination.
+            destination: -1,
             speed_unit: KMH,
             ai_speed: f64::INFINITY,
             signal_speeds: [0., 25., 55., 75., f64::INFINITY, f64::INFINITY]

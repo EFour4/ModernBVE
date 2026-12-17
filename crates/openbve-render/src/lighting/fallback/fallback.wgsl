@@ -130,8 +130,10 @@ fn ssr(pixel:u32,p:vec3f,v:vec3f,n:vec3f,rough:f32)->vec3f {
         if d<0. || d>thickness {continue;}
         let fresnel=0.04+0.96*pow(1.-saturate(dot(n,v)),5.);
         let fade=smoothstep(0.,0.08,min(min(uv.x,uv.y),min(1.-uv.x,1.-uv.y)));
+        if modern(){return mix(environment_light(pixel),albedo(k).rgb,fade);}
         return albedo(k).rgb*fresnel*(1.-rough/0.45)*fade;
     }
+    if modern(){return environment_light(pixel);}
     return vec3f(0.);
 }
 
@@ -144,13 +146,24 @@ fn fallback(@builtin(global_invocation_id) id:vec3u){
         data[light(0)+pixel]=pack4x8unorm(base);
         return;
     }
+    if light(23)==1u || (modern() && (finish(pixel)==1u || finish(pixel)==7u)) {
+        data[light(0)+pixel]=pack4x8unorm(vec4f(base.rgb*authored(pixel),base.a));
+        return;
+    }
     let p=position(pixel);
     let n=normal(pixel);
     var v=-view_axis();
     if perspective_view() && dot(p,p)>1e-10 {v=normalize(-p);}
     let ao=gtao(id.xy,p,v,n);
-    let direct=shadow_visibility(p,n)*saturate(dot(n,sun()));
+    let visibility=shadow_visibility(p,n);
+    let direct=visibility*saturate(dot(n,sun()));
     let diffuse=base.rgb*diffuse_light(ao,direct,irradiance(p));
     let specular=ssr(pixel,p,v,n,roughness(pixel));
-    data[light(0)+pixel]=pack4x8unorm(vec4f(diffuse+specular,base.a));
+    var lit=diffuse+specular;
+    if modern() {
+        let fill=sky_light()*(0.45+0.47*ao)+irradiance(p);
+        let energy=fill*fill+direct_color()*direct_color()*direct;
+        lit=modern_surface(pixel,base.rgb,sqrt(energy),specular,visibility);
+    }
+    data[light(0)+pixel]=pack4x8unorm(vec4f(lit,base.a));
 }

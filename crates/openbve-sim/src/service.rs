@@ -15,6 +15,7 @@ pub enum StationState {
 pub struct Doors {
     fraction: [f64; 2],
     target: [bool; 2],
+    pub buttons: [bool; 2],
     pub unlocked: Side,
     pub open_seconds: f64,
     pub close_seconds: f64,
@@ -25,6 +26,7 @@ impl Default for Doors {
         Self {
             fraction: [0.; 2],
             target: [false; 2],
+            buttons: [false; 2],
             unlocked: Side::Both,
             open_seconds: 1. / 0.8,
             close_seconds: 1. / 0.8,
@@ -38,6 +40,11 @@ pub(super) fn sides(side: Side) -> [bool; 2] {
     ]
 }
 impl Doors {
+    /// TrainManager/Train/Doors.cs, AnticipatedOpen can lead the moving leaf.
+    pub fn target(&self) -> [bool; 2] {
+        self.target
+    }
+
     pub fn fraction(&self) -> [f64; 2] {
         self.fraction
     }
@@ -93,9 +100,11 @@ impl Train {
         self.front = position;
         self.speed = 0.;
         self.acceleration = 0.;
+        self.driver_body.reset();
         self.constant_speed = false;
         self.power = Default::default();
         self.doors.target = sides(target.doors);
+        self.doors.buttons = [false; 2];
         self.station = StationState::Approaching;
         self.next_station = station;
         for car in &mut self.cars {
@@ -135,6 +144,22 @@ impl Train {
             return;
         };
         if let StationState::Boarding { departure, .. } = self.station {
+            // TrainManager/Train/Station.cs:445-471. Only fully open doors at
+            // scheduled stops impart a sideways impulse from boarding passengers.
+            if s.doors != Side::None
+                && self.doors.fraction != [0.; 2]
+                && let Some(random) = &mut self.loading_sway
+            {
+                let probability = 2. * s.passenger_ratio * STEP;
+                for car in &mut self.cars {
+                    if car.spec.loading_sway && probability >= random.next_double() {
+                        let side = usize::from(random.next_double() >= 0.5);
+                        if self.doors.fraction[side] == 1. {
+                            car.roll.impulse += if side == 0 { -1. } else { 1. };
+                        }
+                    }
+                }
+            }
             if time >= departure - self.doors.close_seconds
                 && (ai || self.dat.devices.close != DoorMode::Manual)
             {

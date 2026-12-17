@@ -117,7 +117,16 @@ fn physical<D: AccelerationDevice>(
             transparency: TransparencyClass::Opaque,
         });
     }
-    let mut transfer = PreparedTextures::new(images, 1 << 20, &[ImageId(1)])?.begin_upload();
+    // The same door image contains a solid frame, a window opening
+    // and intermediate alpha along its edges.
+    let door_id = ImageId(images.len());
+    images.push(rgba(
+        [red, [0; 4], [240, 0, 0, 128], red],
+        TransparencyClass::SmoothAlpha,
+    ));
+    let mut transfer =
+        PreparedTextures::new(images, 1 << 20, &[ImageId(0), ImageId(1), ImageId(5)])?
+            .begin_upload();
     while !transfer.advance(&device, 56)? {}
     renderer.install_textures(transfer)?;
     let mut sample = |state: MaterialState, sun, meshlet: &geometry::Meshlet| -> Result<[u8; 4]> {
@@ -212,6 +221,110 @@ fn physical<D: AccelerationDevice>(
         sample(checker, -Vec3::Z, &tiled[0].lods[0].meshlets[0])?,
         [120, 120, 0, 255]
     );
+    // OpenBVE/Graphics/NewRenderer.cs:233-244. A fully opaque texel on
+    // an alpha face must stop the rear glass from bleeding through it.
+    let rear = Draw {
+        meshlet: &batches[0].lods[0].meshlets[0],
+        placement: Placement::Fixed(Pose {
+            position: WorldPos64(DVec3::new(0., 0., 2.)),
+            ..eye
+        }),
+        surface: Surface::Opaque,
+        mip: None,
+        color: [255; 4],
+        material: Some(MaterialState::new(&display, Some(ImageId(2)), None)),
+    };
+    for coverage in [1, 4] {
+        renderer.set_coverage_samples(coverage)?;
+        for shift in [[0., 0.], [0.5, 0.], [0., 0.5]] {
+            let mut door = MaterialState::new(&display, Some(door_id), None);
+            door.texture_shift = shift;
+            let front = Draw {
+                placement: Placement::Fixed(Pose {
+                    position: WorldPos64(DVec3::Z),
+                    ..eye
+                }),
+                material: Some(door),
+                ..rear
+            };
+            for draws in [[rear, front], [front, rear]] {
+                renderer.reset();
+                let frame = renderer.render(
+                    &device,
+                    camera,
+                    &mut page,
+                    Scene {
+                        draws: &draws,
+                        roughness: &[],
+                        mips: &[],
+                        runs: &[],
+                        sun: Vec3::NEG_Z,
+                        probes: &[],
+                    },
+                )?;
+                let image = frame.read(&device)?;
+                let i = 8 * 16 + 8;
+                let pixel = image.current[i];
+                if shift == [0., 0.] {
+                    assert_eq!(pixel, red);
+                    assert_eq!(image.depth[i], 0.75);
+                } else if shift[0] > 0. {
+                    assert_eq!(pixel, [0, 0, 120, 128]);
+                    assert_eq!(image.depth[i], 0.);
+                } else {
+                    assert!(pixel[0] > 0 && pixel[2] > 0 && pixel[3] == 192);
+                    assert_eq!(image.depth[i], 0.);
+                }
+            }
+        }
+    }
+    // Cab overlays always read the authored level, even with derivatives
+    // that would average eight repeats into one pixel in the world.
+    renderer.set_coverage_samples(1)?;
+    checker.texture_shift = [0.25; 2];
+    let mut stroke = MaterialState::new(&display, Some(ImageId(0)), None);
+    stroke.texture_shift = [0.375, 0.];
+    for (batch, state, expected) in [
+        (&tiled, checker, red),
+        // 25% of a keyed red stroke must survive over a transparent pixel.
+        (&batches, stroke, [60, 0, 0, 64]),
+    ] {
+        renderer.reset();
+        renderer.set_environment(Environment {
+            background: 0..0,
+            cab_start: 0,
+            headlamp: eye,
+            wetness: 0.,
+            darkness: 0.,
+            seconds: 0.,
+        });
+        let draw = Draw {
+            meshlet: &batch[0].lods[0].meshlets[0],
+            material: Some(state),
+            ..rear
+        };
+        let frame = renderer.render(
+            &device,
+            camera,
+            &mut page,
+            Scene {
+                draws: &[draw],
+                roughness: &[],
+                mips: &[],
+                runs: &[],
+                sun: Vec3::NEG_Z,
+                probes: &[],
+            },
+        )?;
+        let pixel = frame.read(&device)?.rgba[8 * 16 + 8];
+        assert!(
+            pixel
+                .into_iter()
+                .zip(expected)
+                .all(|(a, b)| a.abs_diff(b) <= 1),
+            "cab {pixel:?} expected {expected:?}"
+        );
+    }
     Ok(())
 }
 

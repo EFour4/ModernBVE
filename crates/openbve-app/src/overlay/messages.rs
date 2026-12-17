@@ -11,6 +11,17 @@ pub(super) enum Kind {
     Countdown,
     Depart,
     Notice,
+    Camera,
+    Restriction,
+    Time,
+    Backface,
+    Mouse,
+    Cpu,
+    Expert,
+    Signal,
+    Station,
+    Access,
+    Denied,
     Plugin,
 }
 
@@ -260,7 +271,7 @@ impl Messages {
             let color = match (r, g, b) {
                 (0, 0, 0) => match line.kind {
                     Kind::Missing | Kind::Load => 0xff00b3,
-                    Kind::Plugin => 0xff5555,
+                    Kind::Plugin | Kind::Denied => 0xff5555,
                     _ => 0xffffff,
                 },
                 _ => u32::from_be_bytes([0, r, g, b]),

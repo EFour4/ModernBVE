@@ -45,6 +45,23 @@ pub struct Route {
     pub commands: Vec<Command>,
     pub warnings: Vec<DiagnosticWarning>,
 }
+impl Route {
+    /// Route.CsvRw/CsvRwRouteParser.PreprocessOptions.cs overrides the
+    /// user's compatibility setting only when the route supplies a mode.
+    pub fn legacy_object_lighting(&self, default: bool) -> bool {
+        if self.commands.iter().any(|c| {
+            matches!(
+                c.name.as_str(),
+                "options.enablebvetshacks" | "options.enablehacks"
+            ) && !c.args.is_empty()
+        }) {
+            self.settings.hacks
+        } else {
+            default
+        }
+    }
+}
+
 impl Command {
     fn arg(&self, i: usize) -> &str {
         self.args.get(i).map_or("", String::as_str)

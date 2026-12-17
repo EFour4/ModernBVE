@@ -105,13 +105,21 @@ pub fn controller_axes() -> [f32; 6] {
 
 /// A single packet so the controls editor and driver cannot mix two pads.
 pub fn controller_state() -> Option<(u16, [f32; 6])> {
+    controller_states()[0]
+}
+
+/// Connected devices in joystick order. Slot zero remains the first
+/// connected pad for compatibility with existing assignments.
+pub fn controller_states() -> [Option<(u16, [f32; 6])>; 4] {
     let mut state = XINPUT_STATE::default();
+    let mut pads = [None; 4];
+    let mut next = 0;
     for slot in 0..4 {
         // SAFETY: The synchronous call writes only to this live, correctly sized state.
         if unsafe { XInputGetState(slot, &mut state) } == 0 {
             let g = state.Gamepad;
             let axis = |v: i16| (f32::from(v) / 32767.).max(-1.);
-            return Some((
+            pads[next] = Some((
                 g.wButtons.0,
                 [
                     axis(g.sThumbLX),
@@ -122,7 +130,8 @@ pub fn controller_state() -> Option<(u16, [f32; 6])> {
                     f32::from(g.bRightTrigger) / 255.,
                 ],
             ));
+            next += 1;
         }
     }
-    None
+    pads
 }

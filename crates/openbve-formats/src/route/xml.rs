@@ -7,6 +7,57 @@ use crate::{FormatError, encoding::read_text, numeric::number, vfs::combine_file
 use roxmltree::{Document, Node};
 use std::path::Path;
 
+/// RouteManager2/SignalManager/SignalObject.Compatability.cs. Each signal
+/// lists the inclusive upper aspect of each state, in declaration order.
+#[derive(Debug)]
+pub struct CompatibilitySignals {
+    pub heads: Vec<Vec<(i32, String)>>,
+    pub post: String,
+}
+
+pub fn read_compatibility_signals(path: &Path) -> Result<CompatibilitySignals, FormatError> {
+    let source = read_text(path, None)?;
+    let doc = Document::parse(&source.text).map_err(|e| {
+        FormatError::parse(
+            path,
+            e.pos().row as usize,
+            e.pos().col as usize,
+            e.to_string(),
+        )
+    })?;
+    let set = doc
+        .root_element()
+        .child("CompatibilitySignals")
+        .ok_or_else(|| FormatError::parse(path, 1, 1, "missing CompatibilitySignals"))?;
+    let mut heads = Vec::new();
+    for signal in set.children().filter(|node| node.has_tag_name("Signal")) {
+        let mut states = Vec::new();
+        for aspect in signal.children().filter(|node| node.has_tag_name("Aspect")) {
+            let number = aspect
+                .attribute("Number")
+                .and_then(|v| v.trim().parse().ok())
+                .ok_or_else(|| {
+                    FormatError::parse(
+                        path,
+                        doc.text_pos_at(aspect.range().start).row as usize,
+                        1,
+                        "invalid signal aspect number",
+                    )
+                })?;
+            states.push((number, aspect.text().unwrap_or_default().trim().to_owned()));
+        }
+        heads.push(states);
+    }
+    let post = match set.value("SignalPost") {
+        "" => r"Japanese\signal_post.csv",
+        file => file,
+    };
+    Ok(CompatibilitySignals {
+        heads,
+        post: post.to_owned(),
+    })
+}
+
 #[derive(Debug, Clone)]
 pub struct Marker {
     pub start: f64,

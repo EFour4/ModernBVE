@@ -10,8 +10,9 @@ mod score;
 mod service;
 mod world;
 
-pub use dynamics::{Axle, Car, Roll, Track};
+pub use dynamics::{Axle, Car, DriverMotion, Roll, Track};
 pub use inverter::{Inverter, InverterPoint};
+use openbve_formats::script::{Damping, ScriptRandom};
 use openbve_formats::train::{CarIndex, Consist, TrainDat};
 use openbve_math::TrackDistance;
 pub use score::{BlackBoxEntry, ScoreEvent, ScoreKind, SessionScore, StopRecord};
@@ -64,6 +65,9 @@ pub struct RenderState {
     pub position: TrackDistance,
     pub speed: f64,
     pub roll: f64,
+    /// Shaking and toppling only. Re-sample cant at the interpolated axles.
+    pub suspension_roll: f64,
+    pub pitch: f64,
     pub doors: [f64; 2],
 }
 
@@ -75,6 +79,8 @@ pub struct Train {
     front: TrackDistance,
     speed: f64,
     acceleration: f64,
+    driver_body: dynamics::DriverBody,
+    loading_sway: Option<ScriptRandom>,
     constant_speed: bool,
     step_count: u64,
     power: brakes::NotchedHandle,
@@ -124,6 +130,8 @@ impl Train {
             front: TrackDistance(position),
             speed,
             acceleration: 0.,
+            driver_body: dynamics::DriverBody::new(Damping::new(6., 0.3)?),
+            loading_sway: None,
             constant_speed: false,
             step_count: 0,
             power: Default::default(),
@@ -139,8 +147,32 @@ impl Train {
     pub fn speed(&self) -> f64 {
         self.speed
     }
+    /// CabHandles.cs 262-297 limits automatic air to release, lap, service.
+    pub fn set_loco_brake(&mut self, value: u32) {
+        if let Some(car) = self.cars.get_mut(self.dat.cab.car.0) {
+            car.brake.set_loco_brake(value);
+        }
+    }
+    pub fn loco_brake(&self) -> u32 {
+        self.cars
+            .get(self.dat.cab.car.0)
+            .map_or(0, |c| c.brake.loco_brake())
+    }
+    pub fn loco_brake_limit(&self) -> u32 {
+        self.cars
+            .get(self.dat.cab.car.0)
+            .map_or(0, |c| c.brake.loco_brake_limit())
+    }
     pub fn acceleration(&self) -> f64 {
         self.acceleration
+    }
+    pub fn driver_motion(&self, alpha: f64) -> DriverMotion {
+        self.driver_body.sample(alpha)
+    }
+    /// Options.cs defaults passenger loading sway off. Use a private
+    /// deterministic stream so enabling it never changes script randomness.
+    pub fn configure_loading_sway(&mut self, enabled: bool) {
+        self.loading_sway = enabled.then(|| ScriptRandom::seeded(0));
     }
     /// Plugin.SetHandles accepts the ATS constant-speed request only
     /// on trains fitted with the device in train.dat.
@@ -186,21 +218,25 @@ impl Train {
     pub fn render(&self, index: CarIndex, alpha: f64) -> Option<RenderState> {
         let car = self.cars.get(index.0)?;
         let a = car.previous;
-        let b = self.snapshot(car);
+        let b = Self::snapshot(car, &self.doors);
         let mix = |x: f64, y: f64| x + (y - x) * alpha.clamp(0., 1.);
         Some(RenderState {
             position: TrackDistance(mix(a.position.0, b.position.0)),
             speed: mix(a.speed, b.speed),
             roll: mix(a.roll, b.roll),
+            suspension_roll: mix(a.suspension_roll, b.suspension_roll),
+            pitch: mix(a.pitch, b.pitch),
             doors: std::array::from_fn(|i| mix(a.doors[i], b.doors[i])),
         })
     }
-    fn snapshot(&self, car: &Car) -> RenderState {
+    fn snapshot(car: &Car, doors: &Doors) -> RenderState {
         RenderState {
             position: TrackDistance(car.center),
             speed: car.speed,
             roll: car.roll.angle(),
-            doors: self.doors.fraction(),
+            suspension_roll: car.roll.shaking + car.roll.toppling,
+            pitch: car.pitch.angle,
+            doors: doors.fraction(),
         }
     }
     /// Single tick on uniform track. Use World for route following and traffic.
@@ -215,12 +251,7 @@ impl Train {
 
     fn move_cars(&mut self) {
         for car in &mut self.cars {
-            car.previous = RenderState {
-                position: TrackDistance(car.center),
-                speed: car.speed,
-                roll: car.roll.angle(),
-                doors: self.doors.fraction(),
-            };
+            car.previous = Self::snapshot(car, &self.doors);
             car.center += car.speed * STEP;
         }
         self.sync_ends();
@@ -256,10 +287,15 @@ impl Train {
         }
         for car in &mut self.cars {
             car.acceleration = (car.speed - car.previous.speed) / STEP;
+            car.pitch.update(car.acceleration);
         }
         let speed = self.cars.iter().map(|c| c.speed).sum::<f64>() / n as f64;
         self.acceleration = (speed - self.speed) / STEP;
         self.speed = speed;
+        if let Some(driver) = self.cars.get(self.dat.cab.car.0) {
+            self.driver_body
+                .update(self.acceleration, driver.speed, driver.track.axles);
+        }
     }
 
     fn sync_ends(&mut self) {

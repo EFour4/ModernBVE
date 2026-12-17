@@ -49,6 +49,49 @@ fn spec() -> std::result::Result<TrainDat, openbve_formats::FormatError> {
 }
 
 #[test]
+fn cab_pitch_and_driver_body_follow_acceleration_and_signed_curvature() -> Result {
+    let mut dat = spec()?;
+    dat.motion.power_jerk.up = 1000.;
+    let mut train = Train::new(dat.clone(), 0., 10.)?;
+    let mut mirror = Train::new(dat.clone(), 0., 10.)?;
+    let mut s_bend = Train::new(dat, 0., 10.)?;
+    let track = |front, rear| Track {
+        axles: [front, rear].map(|radius| Axle {
+            radius,
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let controls = Controls {
+        power: 1,
+        ..Controls::default()
+    };
+    for i in 1..=90 {
+        train.step(controls, track(100., 0.));
+        mirror.step(controls, track(-200., -200.));
+        s_bend.step(controls, track(100., -100.));
+        if i == 1 {
+            // CarBase.cs:980-1036 fast/slow jerk, angular rate limited to target error.
+            let pitch = train.render(CarIndex(0), 1.).ok_or("no cab")?.pitch;
+            assert!((pitch - 0.03 * (-0.8 * STEP).atan() * STEP).abs() < 1e-15);
+        }
+        if i <= 20 {
+            // Damping(6,0.3) does not retarget before 1/6 second.
+            assert_eq!(train.driver_motion(1.), DriverMotion::default());
+        }
+    }
+    let motion = train.driver_motion(1.);
+    assert!(motion.pitch > 0. && motion.roll < 0.);
+    assert_eq!(motion.roll, -mirror.driver_motion(1.).roll);
+    assert_eq!(s_bend.driver_motion(1.).roll, 0.);
+    assert_eq!(
+        train.driver_motion(0.5).pitch,
+        0.5 * (motion.pitch + train.driver_motion(0.).pitch)
+    );
+    Ok(())
+}
+
+#[test]
 fn notch_curve_and_consist_mass_compensation() -> Result {
     let mut dat = spec()?;
     dat.car.trailers = 1;

@@ -480,13 +480,14 @@ impl<D: Device> Renderer<D> {
         let mut data = job.input_words;
         let mut words = layout.words;
         let base = data.len();
-        const FRAME_WORDS: u32 = 28;
+        const FRAME_WORDS: u32 = 47;
         // Reserve the common case in one growth. Visibility produces a
         // tightly sized header, then draw records, two transforms per draw
         // and lighting data would otherwise repeatedly copy that header.
         let extra = FRAME_WORDS as usize + draws.len() * (5 + MATERIAL_WORDS + 32);
         let light = if lighting.is_some() {
-            32 + draws.len()
+            // Lighting header, material hints, roughness, and up to eight lights.
+            103 + 2 * draws.len()
         } else {
             0
         };
@@ -494,6 +495,23 @@ impl<D: Device> Renderer<D> {
             .map_err(|_| Invalid("frame input allocation"))?;
         data.resize(base + FRAME_WORDS as usize, 0);
         data[base + 22] = self.coverage_samples;
+        // NewRenderer.cs renders the interior in its own projection.
+        // Keep the cab on native pixel centres while the world jitters.
+        // Preserve the previous jitter for the motion-vector convention.
+        let cab_start = lighting
+            .as_ref()
+            .and_then(|plan| plan.environment)
+            .map_or(draws.len(), |env| env.cab_start.min(draws.len()));
+        data[base + 28] = cab_start as u32;
+        if cab_start < draws.len() {
+            let cab_vp = camera.projection
+                * view
+                    .origin
+                    .view_matrix(camera.eye.position, camera.eye.orientation);
+            data[base + 29..base + 45].copy_from_slice(&cab_vp.to_cols_array().map(f32::to_bits));
+            data[base + 45..base + 47]
+                .copy_from_slice(&previous.jitter.to_array().map(f32::to_bits));
+        }
         allocate(&mut words, FRAME_WORDS)?;
         let mut copies = Vec::new();
         let mut reserve = |buf, count: u32| {
@@ -554,7 +572,15 @@ impl<D: Device> Renderer<D> {
                 Some(k) => *offsets.get(k).ok_or(Invalid("mip index"))?,
                 None => 0,
             };
-            let (surface, state) = self.materials.pack(draw)?;
+            let (mut surface, mut state) = self.materials.pack(draw)?;
+            if i >= cab_start {
+                // Cab layers are pinned RGBA8. The overlay blend pass needs
+                // fractional coverage even for binary-keyed source glyphs.
+                state[2] |= 128;
+                if matches!(surface, Surface::Cutout) {
+                    surface = Surface::Glass;
+                }
+            }
             let state_offset = materials + MATERIAL_WORDS * i;
             data[state_offset..state_offset + MATERIAL_WORDS].copy_from_slice(&state);
             let start = table + 5 * i;

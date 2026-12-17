@@ -2,7 +2,7 @@
 //! OpenBVE/UserInterface/formMain.Designer.cs:633–735, 1069–1133,
 //! 1243–1263, 1593–1638, 3685–3799, 4263–4279 and 4481–4867.
 use super::Action;
-use crate::ui::{Ui, asset, gamepad, settings};
+use crate::ui::{Ui, asset, gamepads, settings};
 use anyhow::{Context, Result};
 use openbve_formats::interface::{Controls, Illustrations, Language, Options};
 use std::{
@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 use winit::keyboard::KeyCode;
+mod about;
 mod browser;
 mod controls;
 mod location;
@@ -102,6 +103,8 @@ fn group(ui: &mut Ui, [x, y, w, h]: Rect, title: &str, bg: u32) {
 
 #[derive(Clone, Copy, PartialEq)]
 enum Hit {
+    Link(about::Link),
+    DismissAbout,
     Page(usize),
     Close,
     Start,
@@ -238,6 +241,8 @@ impl Widgets {
 }
 
 pub struct Form {
+    pub about: bool,
+    pub graphics: String,
     pub options: Options,
     pub controls: Controls,
     pub action: Option<Action>,
@@ -274,6 +279,8 @@ impl Form {
             .map(|s| s.split('\t').map(String::from).collect())
             .collect();
         Ok(Self {
+            about: false,
+            graphics: String::new(),
             panes: [Browser::new(&options, 0)?, Browser::new(&options, 1)?],
             focus: 0,
             address: None,
@@ -341,7 +348,7 @@ impl Form {
         self.widgets.active_page = self.page;
         for (i, (name, english, _, _)) in SECTIONS.iter().enumerate() {
             let r = [8, 176 + i as i32 * 32, 144, 26];
-            let title = tr(&self.lang, &format!("panel.{name}"), english);
+            let title = about::caption(&self.lang, &format!("panel.{name}"), english);
             self.widgets.button(
                 ui,
                 r,
@@ -354,32 +361,19 @@ impl Form {
             ui,
             [8, h - 32, 144, 26],
             Hit::Close,
-            tr(&self.lang, "panel.close", "Close"),
+            about::caption(&self.lang, "panel.close", "Close"),
             true,
         );
-        ui.rect([0, h - 150, 158, 102], WHITE);
-        ui.rect([0, h - 142, 158, 92], 0x808080);
-        label(
-            ui,
-            [10, h - 137, 145, 18],
-            crate::MODERNBVE_VERSION_DISPLAY,
-            false,
-            WHITE,
-        );
+        self.version_panel(ui, h);
         ui.rect([160, 0, w - 160, 32], accent);
         ui.text(
             168,
             8,
-            tr(&self.lang, &format!("{key}.title"), fallback),
+            about::caption(&self.lang, &format!("{key}.title"), fallback),
             14,
             false,
             WHITE,
         );
-        let brand = crate::MODERNBVE_VERSION_DISPLAY;
-        let x = w - 12 - ui.width(brand, 12, false);
-        if x > 168 + ui.width(tr(&self.lang, &format!("{key}.title"), fallback), 14, false) {
-            ui.text(x, 9, brand, 12, false, WHITE);
-        }
         ui.rect([160, 34, w - 160, h - 34], bg);
         match self.page {
             0 => self.start(ui, w, h),
@@ -389,13 +383,22 @@ impl Form {
             _ => self.packages_page(ui, w, h),
         }
         if !self.status.is_empty() {
-            ui.rect([6, 347, 148, 186], 0xe8e8e8);
-            start::paragraph(ui, [12, 352, 136, 174], &self.status, 0);
+            let height = (h - 500).clamp(0, 186);
+            if height > 16 {
+                ui.rect([6, 347, 148, height], 0xe8e8e8);
+                start::paragraph(ui, [12, 352, 136, height - 12], &self.status, 0);
+            }
+        }
+        if self.about {
+            self.about_dialog(ui, w, h);
         }
         Ok(())
     }
 
     pub fn move_to(&mut self, x: i32, y: i32) {
+        if self.page == 2 && !self.about {
+            self.editor.drag_to(y, self.controls.bindings.len());
+        }
         if self.dragging {
             self.pan[0] += (x - self.widgets.pointer[0]) as f32;
             self.pan[1] += (y - self.widgets.pointer[1]) as f32;
@@ -403,6 +406,7 @@ impl Form {
         self.widgets.pointer = [x, y];
     }
     pub fn release(&mut self) {
+        self.editor.release();
         self.dragging = false;
     }
     pub fn click(&mut self, x: i32, y: i32, double: bool) {
@@ -414,6 +418,12 @@ impl Form {
     }
     fn activate(&mut self, double: bool) -> Result<()> {
         let hit = self.widgets.hovered();
+        if self.about {
+            if hit == Some(Hit::DismissAbout) {
+                self.about = false;
+            }
+            return Ok(());
+        }
         if self.popup.is_some() && !matches!(hit, Some(Hit::Choice(_))) {
             self.popup = None;
             return Ok(());
@@ -432,6 +442,13 @@ impl Form {
             return Ok(());
         };
         match hit {
+            Hit::Link(about::Link::About) => {
+                self.release();
+                self.editor.cancel();
+                self.about = true;
+            }
+            Hit::Link(link) => link.open()?,
+            Hit::DismissAbout => {}
             Hit::OptionsTab(index) => self.options_tab = index,
             Hit::Close => self.action = Some(Action::Close),
             Hit::Page(i) => {
@@ -504,6 +521,9 @@ impl Form {
     }
 
     pub fn wheel(&mut self, lines: i32) {
+        if self.about {
+            return;
+        }
         let delta = lines.clamp(-10, 10);
         match self.page {
             0 => {
@@ -535,6 +555,12 @@ impl Form {
         }
     }
     pub fn key(&mut self, code: KeyCode, text: &str, modifiers: i32) {
+        if self.about {
+            if matches!(code, KeyCode::Escape | KeyCode::Enter | KeyCode::Space) {
+                self.about = false;
+            }
+            return;
+        }
         if self.page == 0 && self.popup.is_none() && self.browser_key(code, text, modifiers) {
             return;
         }

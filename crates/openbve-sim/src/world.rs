@@ -44,6 +44,7 @@ pub struct Beacon {
 
 struct Traffic {
     train: Train,
+    destination: i32,
     driver: Driver,
     score: SessionScore,
     receiver: f64,
@@ -66,6 +67,7 @@ pub struct World<'a> {
     remainder: u128,
     start_time: f64,
     beacons: Vec<Beacon>,
+    destinations: Vec<Destination>,
     limits: Vec<(f64, f64)>,
     /// Equivalent gradient coefficient in metres. Zero preserves BVE resistance.
     pub curve_coefficient: f64,
@@ -94,6 +96,30 @@ impl<'a> World<'a> {
             remainder: 0,
             start_time: route.settings.start_time.unwrap_or(0.),
             beacons: Vec::new(),
+            destinations: route
+                .events
+                .iter()
+                .filter_map(|e| {
+                    let Event::Destination {
+                        kind,
+                        next,
+                        previous,
+                        once,
+                        ..
+                    } = e.kind
+                    else {
+                        return None;
+                    };
+                    Some(Destination {
+                        position: e.position.0,
+                        kind,
+                        next,
+                        previous,
+                        once,
+                        consumed: false,
+                    })
+                })
+                .collect(),
             limits: route
                 .events
                 .iter()
@@ -116,8 +142,18 @@ impl<'a> World<'a> {
         let id = TrainId(self.traffic.len());
         let first = self.route.stations.iter().position(score::player_stop);
         let score = SessionScore::new(&self.route.stations, first);
+        let receiver = receiver_position(&train);
+        let mut destination = self.route.settings.destination;
+        update_destination(
+            &mut self.destinations,
+            id,
+            f64::NEG_INFINITY,
+            receiver,
+            &mut destination,
+        );
         self.traffic.push(Traffic {
-            receiver: receiver_position(&train),
+            receiver,
+            destination,
             sync_elapsed: 0.,
             train,
             driver,
@@ -133,6 +169,9 @@ impl<'a> World<'a> {
     }
     pub fn train(&self, id: TrainId) -> Option<&Train> {
         self.traffic.get(id.0).map(|t| &t.train)
+    }
+    pub fn destination(&self, id: TrainId) -> Option<i32> {
+        self.traffic.get(id.0).map(|t| t.destination)
     }
     pub fn train_mut(&mut self, id: TrainId) -> Option<&mut Train> {
         self.traffic.get_mut(id.0).map(|t| &mut t.train)
@@ -206,6 +245,13 @@ impl<'a> World<'a> {
         // Detection uses an open old endpoint, so travelling backward
         // automatically rearms events for a subsequent forward crossing.
         self.beacons.retain(|b| b.train != id);
+        update_destination(
+            &mut self.destinations,
+            id,
+            from,
+            t.receiver,
+            &mut t.destination,
+        );
         detect(
             self.route,
             &self.signals,
@@ -220,6 +266,24 @@ impl<'a> World<'a> {
     }
     pub fn signals(&self) -> &[Signal] {
         &self.signals
+    }
+    /// CsvRwRouteParser.cs creates an extra two-aspect (0, 4) section
+    /// before the first explicit block. Its free aspect is always 4.
+    pub fn initial_signal_aspect(&self) -> i32 {
+        let end = self
+            .route
+            .sections
+            .first()
+            .map_or(f64::INFINITY, |s| s.position.0);
+        if self
+            .traffic
+            .iter()
+            .any(|t| t.train.position() - t.train.length() < end)
+        {
+            0
+        } else {
+            4
+        }
     }
     pub fn grant_permission(&mut self, section: usize) {
         if let Some(i) = section.checked_sub(1)
@@ -289,6 +353,13 @@ impl<'a> World<'a> {
             let from = t.receiver;
             t.receiver += train.cars.first().map_or(0., |c| c.speed * STEP);
             train.move_cars();
+            update_destination(
+                &mut self.destinations,
+                TrainId(i),
+                from,
+                t.receiver,
+                &mut t.destination,
+            );
             detect(
                 self.route,
                 &self.signals,
@@ -311,6 +382,13 @@ impl<'a> World<'a> {
                 t.sync_elapsed -= 10.;
                 let previous = t.receiver;
                 t.receiver = receiver_position(train);
+                update_destination(
+                    &mut self.destinations,
+                    TrainId(i),
+                    previous,
+                    t.receiver,
+                    &mut t.destination,
+                );
                 detect(
                     self.route,
                     &self.signals,
@@ -486,7 +564,7 @@ fn update_axles(
 }
 
 fn sample(route: &Route, x: f64) -> Result<Axle, SimError> {
-    let f = route.track.follow(TrackDistance(x), false)?;
+    let f = route.track.follow(TrackDistance(x), true)?;
     Ok(Axle {
         direction_y: f.orientation.direction.y,
         up_y: f.orientation.up.y,
@@ -511,6 +589,49 @@ fn density(s: &Settings, y: f64) -> f64 {
     let temperature = (sea_t + lapse * y).max(1.);
     let pressure = (sea_p * (1. + lapse * y / sea_t).powf(-exponent)).max(0.001);
     (pressure * molar / (gas * temperature)).max(0.001)
+}
+
+// RouteManager2/Events/DestinationChange.cs. The lead beacon receiver
+// triggers the sign change, including when the player is driven by ATO.
+struct Destination {
+    position: f64,
+    kind: i32,
+    next: i32,
+    previous: i32,
+    once: bool,
+    consumed: bool,
+}
+
+fn update_destination(
+    events: &mut [Destination],
+    id: TrainId,
+    from: f64,
+    to: f64,
+    value: &mut i32,
+) {
+    if events.is_empty() || from == to {
+        return;
+    }
+    let forward = from < to;
+    let boundary = |x| events.partition_point(|e| e.position < x || (forward && e.position == x));
+    let (a, b) = (boundary(from), boundary(to));
+    let events = &mut events[a.min(b)..a.max(b)];
+    let change = |event: &mut Destination| {
+        // The player is added before the AI traffic in openbve-app.
+        if event.consumed || (event.kind == -1 && id.0 == 0) || (event.kind == 1 && id.0 != 0) {
+            return;
+        }
+        let code = if forward { event.next } else { event.previous };
+        if code != -1 {
+            *value = code;
+        }
+        event.consumed = event.once;
+    };
+    if forward {
+        events.iter_mut().for_each(change);
+    } else {
+        events.iter_mut().rev().for_each(change);
+    }
 }
 
 fn detect(

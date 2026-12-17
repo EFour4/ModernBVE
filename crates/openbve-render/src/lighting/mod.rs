@@ -1,6 +1,8 @@
 //! Hybrid lighting between the coverage resolve and TAA. Both paths
 //! consume the same camera-relative surface, motion and material buffers.
+mod environment;
 mod fallback;
+pub use environment::Environment;
 mod scene;
 pub use scene::{BlasKey, PageUpload, RayVolume, RoutePage};
 
@@ -87,6 +89,9 @@ enum Passes<P> {
 
 pub struct LitRenderer<D: AccelerationDevice> {
     path_tracing: bool,
+    classic: bool,
+    environment: Option<Environment>,
+    exposure: f32,
     rr: bool,
     base: Renderer<D>,
     passes: Passes<D::Pipeline>,
@@ -126,6 +131,9 @@ impl<D: AccelerationDevice> LitRenderer<D> {
         Ok(Self {
             path_tracing: mode == RtMode::Path,
             rr: false,
+            classic: false,
+            environment: None,
+            exposure: 1.,
             passes,
             base: Renderer::new(device)?,
             composite: compile(COMMON, "composite")?,
@@ -133,6 +141,20 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             resolution: 512,
             route_light: None,
         })
+    }
+    pub fn set_classic(&mut self, classic: bool) -> Result<()> {
+        if classic && self.path() != LightingPath::Raster {
+            return Err(Invalid("Classic requires raster lighting"));
+        }
+        if self.classic != classic {
+            self.reset();
+        }
+        self.classic = classic;
+        Ok(())
+    }
+    pub fn set_environment(&mut self, next: Environment) {
+        self.exposure = next.adapt(self.environment.as_ref(), self.exposure);
+        self.environment = Some(next);
     }
     pub fn set_ray_reconstruction(&mut self, enabled: bool) -> Result<()> {
         if enabled && self.path() != LightingPath::Inline {
@@ -167,6 +189,7 @@ impl<D: AccelerationDevice> LitRenderer<D> {
     }
     pub fn reset(&mut self) {
         self.base.reset();
+        self.environment = None;
     }
     /// RouteManager2/Climate/Atmosphere.cs defaults both colors to
     /// Color24.LightGrey. Preserve the standalone renderer's neutral
@@ -277,6 +300,10 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             Ok(())
         };
         let plan = LightingPlan {
+            classic: self.classic,
+            environment: self.environment.as_ref(),
+            exposure: self.exposure,
+            draws: scene.draws,
             rr: self.rr,
             path_tracing: self.path_tracing,
             passes: &self.passes,
@@ -308,6 +335,10 @@ type Trace<'a, B> = dyn Fn(&B, [u32; 3]) -> Result<()> + 'a;
 
 pub(crate) struct LightingPlan<'a, D: Device> {
     pub(crate) rr: bool,
+    classic: bool,
+    pub(crate) environment: Option<&'a Environment>,
+    exposure: f32,
+    draws: &'a [Draw<'a>],
     path_tracing: bool,
     passes: &'a Passes<D::Pipeline>,
     composite: &'a D::Pipeline,
@@ -341,7 +372,11 @@ impl<D: Device> LightingPlan<'_, D> {
     ) -> Result<Packed> {
         let n = data[1] * data[2];
         let input = data.len();
-        let mut header = [0u32; 23];
+        let mut header = [0u32; 39];
+        // NewRenderer.cs:327-336 uses the light directly in view space
+        // for the 3D cab. Bring that vector into the G-buffer's basis.
+        let cab_light = camera.eye.orientation.transform_vector(self.sun.as_dvec3());
+        header[36..39].copy_from_slice(&cab_light.as_vec3().to_array().map(f32::to_bits));
         if let Some(colors) = self.route_light {
             header[20..22].copy_from_slice(&colors);
         }
@@ -354,6 +389,11 @@ impl<D: Device> LightingPlan<'_, D> {
             data.resize(data.len() + count as usize, 1f32.to_bits());
         } else {
             data.extend(self.roughness.iter().map(|r| r.to_bits()));
+        }
+        if self.classic {
+            header[23] = 1;
+        } else if let Some(env) = self.environment {
+            env.pack(&mut header, words, data, self.draws, camera, self.exposure)?;
         }
         let mut packed = Packed {
             input,
@@ -438,8 +478,10 @@ impl<D: Device> LightingPlan<'_, D> {
                 light,
             } => {
                 let size = self.resolution.div_ceil(8);
-                encoder.dispatch(clear, buffer, [size, size, 4])?;
-                encoder.dispatch(shadows, buffer, [bins, 4, 16])?;
+                if !self.classic {
+                    encoder.dispatch(clear, buffer, [size, size, 4])?;
+                    encoder.dispatch(shadows, buffer, [bins, 4, 16])?;
+                }
                 encoder.dispatch(light, buffer, groups)?;
                 encoder.dispatch(self.composite, buffer, groups)?;
             }

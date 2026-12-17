@@ -1,7 +1,7 @@
 use super::input::{Bindings, Command, Mode};
 use crate::{Camera, Engine};
 use anyhow::{Context, Result};
-use openbve_rhi::{WindowHandle, desktop::controller_state};
+use openbve_rhi::{WindowHandle, desktop::controller_states};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use winit::{
@@ -84,7 +84,8 @@ struct Simulator<'a> {
     error: Option<anyhow::Error>,
     input: Bindings,
     camera: Camera,
-    hud: bool,
+    mouse_grab: bool,
+    mouse_delta: [f64; 2],
     loaded: bool,
     next: crate::Next,
     last_frame: Instant,
@@ -93,10 +94,29 @@ struct Simulator<'a> {
 }
 
 impl Simulator<'_> {
+    fn grab(&mut self, enabled: bool) {
+        use winit::window::CursorGrabMode;
+        if let Some(window) = &self.window {
+            if enabled {
+                let _ = window
+                    .set_cursor_grab(CursorGrabMode::Locked)
+                    .or_else(|_| window.set_cursor_grab(CursorGrabMode::Confined));
+            } else {
+                let _ = window.set_cursor_grab(CursorGrabMode::None);
+            }
+            window.set_cursor_visible(!enabled);
+        }
+        self.mouse_grab = enabled;
+        self.mouse_delta = [0.; 2];
+    }
     fn execute(&mut self, event_loop: &ActiveEventLoop, command: Command) -> Result<()> {
         match command {
             Command::Drive(action) => self.engine.input(action)?,
-            Command::ToggleHud => self.hud = !self.hud,
+            Command::ToggleHud => self.engine.ui.toggle_interface(),
+            Command::Fps => self.engine.ui.show_fps ^= true,
+            Command::Ats => self.engine.ui.ats_debug ^= true,
+            Command::Backface => self.engine.ui.toggle_backface(),
+            Command::RouteInfo => self.engine.ui.route_info.cycle(),
             Command::Menu(key) => {
                 use crate::overlay::Menu;
                 use winit::keyboard::KeyCode::{Enter, Escape, NumpadEnter};
@@ -132,13 +152,21 @@ impl Simulator<'_> {
                     );
                 }
             }
-            Command::Clock => self.engine.ui.hide_clock ^= true,
+            Command::Clock => self.engine.ui.clock ^= true,
+            Command::Speed | Command::Gradient | Command::Distance
+                if self.engine.ui.restricted_in_expert() => {}
             Command::Speed => self.engine.ui.speed = (self.engine.ui.speed + 1) % 3,
             Command::Gradient => self.engine.ui.gradient = (self.engine.ui.gradient + 1) % 4,
             Command::Distance => self.engine.ui.distance = (self.engine.ui.distance + 1) % 3,
-            Command::Fast => self.engine.ui.fast ^= true,
-            Command::CpuMode => self.low_cpu ^= true,
-            Command::Quit => event_loop.exit(),
+            Command::Fast => self.engine.toggle_fast(),
+            Command::CpuMode => {
+                self.low_cpu ^= true;
+                self.engine.ui.cpu(self.low_cpu);
+            }
+            Command::Quit => {
+                self.engine.ui.menu = crate::overlay::Menu::Quit;
+                self.engine.ui.selected = 0;
+            }
         }
         Ok(())
     }
@@ -156,12 +184,17 @@ impl Simulator<'_> {
         self.last_frame = now;
         if self.loaded && self.window.as_ref().is_some_and(|w| w.has_focus()) {
             self.input.mode = Mode::from_ui(&self.engine.ui);
-            let (buttons, axes) = controller_state().unwrap_or((0, [f32::NAN; 6]));
-            for command in self.input.sample(buttons, axes, self.camera) {
+            for command in self.input.sample_devices(&controller_states(), self.camera) {
                 self.execute(event_loop, command)?;
             }
         }
 
+        if self.engine.ui.paused() {
+            self.input.stop_camera();
+            if self.mouse_grab {
+                self.grab(false);
+            }
+        }
         let Some(window) = &self.window else {
             return Ok(());
         };
@@ -175,7 +208,13 @@ impl Simulator<'_> {
             return Ok(());
         }
         // Bound catch-up after a blocking window drag or system suspension.
-        self.engine.advance(elapsed.as_secs_f64().min(0.25))?;
+        let dt = elapsed.as_secs_f64().min(0.25);
+        self.engine.camera_motion(
+            self.input.camera_motion(),
+            std::mem::take(&mut self.mouse_delta),
+            dt,
+        )?;
+        self.engine.advance(dt)?;
         if !elapsed.is_zero() {
             let rate = 1.0 / elapsed.as_secs_f64();
             self.fps = if self.fps == 0.0 {
@@ -191,7 +230,7 @@ impl Simulator<'_> {
                 handle: WindowHandle::new(window.clone())?,
                 dpi: window.scale_factor(),
                 extent: [size.width, size.height],
-                fps: self.hud.then_some(self.fps),
+                fps: Some(self.fps),
             })
             .context("presenting simulator frame")?;
         self.camera = frame.camera;
@@ -220,6 +259,9 @@ impl Simulator<'_> {
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Focused(false) => {
+                if self.mouse_grab {
+                    self.grab(false);
+                }
                 for command in self.input.release_all() {
                     self.execute(event_loop, command)?;
                 }
@@ -285,6 +327,14 @@ impl Simulator<'_> {
                     self.execute(event_loop, command)?;
                 }
             }
+            WindowEvent::MouseInput {
+                button: winit::event::MouseButton::Right,
+                state: winit::event::ElementState::Pressed,
+                ..
+            } if self.loaded && !self.engine.ui.paused() => {
+                self.grab(!self.mouse_grab);
+                self.engine.ui.mouse_grab(self.mouse_grab);
+            }
             WindowEvent::MouseWheel { delta, .. } => {
                 let sign = match delta {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y.signum() as i32,
@@ -316,6 +366,19 @@ impl Simulator<'_> {
 }
 
 impl ApplicationHandler for Simulator<'_> {
+    fn device_event(
+        &mut self,
+        _: &ActiveEventLoop,
+        _: winit::event::DeviceId,
+        event: winit::event::DeviceEvent,
+    ) {
+        if self.mouse_grab
+            && let winit::event::DeviceEvent::MouseMotion { delta } = event
+        {
+            self.mouse_delta[0] += delta.0;
+            self.mouse_delta[1] += delta.1;
+        }
+    }
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -451,7 +514,8 @@ pub(super) fn run(
         loaded: false,
         next: crate::Next::Exit,
         camera: Camera::Cab,
-        hud: false,
+        mouse_grab: false,
+        mouse_delta: [0.; 2],
         last_frame: Instant::now(),
         fps: 0.0,
     };

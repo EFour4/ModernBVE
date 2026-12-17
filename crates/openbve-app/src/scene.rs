@@ -9,14 +9,16 @@ use openbve_formats::{
     route::{Route, Side},
     train::{CarIndex, TrainDat},
 };
-use openbve_math::{DepthMode, Orientation64, Radians64, TrackDistance, perspective_lh};
+use openbve_math::{
+    DepthMode, Orientation64, Radians64, TrackDistance, perspective_lh, pivot_axles, rotate,
+};
 use openbve_render::{
     Draw, Placement, Pose, Surface,
     geometry::{MeshAtlas, Meshlet},
     lighting::{LitRenderer, RoutePage, Scene},
 };
 use openbve_rhi::AccelerationDevice;
-use openbve_sim::{Train, TrainId, World};
+use openbve_sim::{RenderState, Train, TrainId, World};
 
 fn pose(route: &Route, z: f64) -> Result<Pose> {
     let (position, orientation) = route.track.follow(TrackDistance(z), false)?.banked_pose();
@@ -30,23 +32,117 @@ fn offset(mut pose: Pose, local: DVec3) -> Pose {
     pose
 }
 
-pub fn eye(route: &Route, t: &Train, camera: Camera, anchor: f64, alpha: f64) -> Result<Pose> {
+// CarBase.UpdateTopplingCantAndSpring and UpdateObjects. Sample displacement
+// before rolling the entire chord once, about the lower rail. The car and
+// driver's anchor share this frame even when the axle overhangs differ.
+fn car_pose(
+    route: &Route,
+    state: RenderState,
+    axles: [f64; 2],
+    interior: bool,
+    inaccuracies: bool,
+) -> Result<Pose> {
+    let z = state.position.0;
+    let rear = route
+        .track
+        .follow(TrackDistance(z + axles[0]), inaccuracies)?;
+    let front = route
+        .track
+        .follow(TrackDistance(z + axles[1]), inaccuracies)?;
+    let Some(frame) =
+        Orientation64::from_direction_up(front.position.0 - rear.position.0, DVec3::Y)
+    else {
+        return pose(route, z);
+    };
+    let (midpoint, mut orientation) = pivot_axles(
+        openbve_math::WorldPos64((front.position.0 + rear.position.0) * 0.5),
+        frame,
+        front.gauge,
+        front.cant,
+        rear.cant,
+        Radians64(state.suspension_roll),
+    );
+    if interior && state.pitch != 0. {
+        let pitch = Radians64(state.pitch);
+        orientation.direction = rotate(orientation.direction, orientation.side, pitch);
+        orientation.up = rotate(orientation.up, orientation.side, pitch);
+    }
+    Ok(Pose {
+        position: openbve_math::WorldPos64(
+            midpoint.0 - orientation.direction * ((axles[0] + axles[1]) * 0.5),
+        ),
+        orientation,
+    })
+}
+
+/// Isolate track irregularity from nominal grade, curvature, cant and
+/// acceleration using the same pair of axle locations for both frames.
+pub fn trace_motion(route: &Route, t: &Train, tick: u64, animated: bool, eye: Pose) -> Result<()> {
+    let index = t.specification().cab.car;
+    let state = t.render(index, 1.).context("missing driver")?;
+    let axles = t.cars()[index.0].axle_offsets();
+    let ideal = car_pose(route, state, axles, true, false)?;
+    let actual = car_pose(route, state, axles, true, true)?;
+    let shift = actual.position.0 - ideal.position.0;
+    let f = ideal.orientation;
+    let d = actual.orientation.direction;
+    let body = if animated {
+        t.driver_motion(1.)
+    } else {
+        Default::default()
+    };
+    eprintln!(
+        "CabMotion tick={tick} z_m={:.3} speed_kmh={:.3} animated={animated} lateral_mm={:.4} heave_mm={:.4} yaw_mrad={:.5} pitch_mrad={:.5} roll_mrad={:.5} car_pitch_mrad={:.5} suspension_roll_mrad={:.5} driver_pitch_mrad={:.5} driver_roll_mrad={:.5} eye_m={:.6},{:.6},{:.6}",
+        t.position(),
+        t.speed() * 3.6,
+        shift.dot(f.side) * 1000.,
+        shift.dot(f.up) * 1000.,
+        d.dot(f.side).atan2(d.dot(f.direction)) * 1000.,
+        d.dot(f.up).atan2(d.dot(f.direction)) * 1000.,
+        actual
+            .orientation
+            .up
+            .dot(f.side)
+            .atan2(actual.orientation.up.dot(f.up))
+            * 1000.,
+        state.pitch * 1000.,
+        state.suspension_roll * 1000.,
+        body.pitch * 1000.,
+        body.roll * 1000.,
+        eye.position.0.x,
+        eye.position.0.y,
+        eye.position.0.z
+    );
+    Ok(())
+}
+
+pub fn eye(
+    route: &Route,
+    t: &Train,
+    camera: Camera,
+    car: usize,
+    anchor: f64,
+    alpha: f64,
+) -> Result<Pose> {
     let cab = t.specification().cab;
-    let driver = t.render(cab.car, alpha).context("missing driver")?;
-    let center = pose(route, driver.position.0)?;
     match camera {
-        Camera::Cab => Ok(offset(center, cab.position)),
-        Camera::Exterior | Camera::Track => {
-            let mut eye = if camera == Camera::Track {
-                offset(pose(route, anchor)?, DVec3::new(6., 2.5, 0.))
+        Camera::Track => pose(route, anchor),
+        Camera::Cab | Camera::Exterior => {
+            // CarBase.GetAnchor uses the axle midpoint plus the driver's local coordinates.
+            let car = if camera == Camera::Cab {
+                cab.car.0
             } else {
-                offset(center, DVec3::new(-7., 5., -18.))
+                car
             };
-            let target = offset(center, DVec3::new(0., 1.5, 0.));
-            eye.orientation =
-                Orientation64::from_direction_up(target.position.0 - eye.position.0, DVec3::Y)
-                    .context("invalid camera direction")?;
-            Ok(eye)
+            let state = t
+                .render(CarIndex(car), alpha)
+                .context("missing camera car")?;
+            let axles = t.cars()[car].axle_offsets();
+            let base = car_pose(route, state, axles, camera == Camera::Cab, true)?;
+            Ok(offset(
+                base,
+                cab.position + DVec3::Z * (0.5 * (axles[0] + axles[1])),
+            ))
         }
     }
 }
@@ -119,11 +215,30 @@ pub struct Viewpoint<'a> {
     pub id: TrainId,
     pub eye: Pose,
     pub mode: Camera,
+    pub track_anchor: Option<f64>,
     pub alpha: f64,
     pub timetable: bool,
     pub wiper_speed: u8,
 }
+// A low-memory adapter can only fit one section. Keep its matching
+// camera until the replacement textures, meshes and BLAS are all ready.
+fn resident_camera(requested: Camera, single_view: Option<bool>) -> Camera {
+    match single_view {
+        Some(false) => Camera::Cab,
+        Some(true) if requested == Camera::Cab => Camera::Exterior,
+        _ => requested,
+    }
+}
+
 pub trait Display {
+    fn has_animated_cab(&self) -> bool;
+    fn prepare_view(
+        &mut self,
+        t: &Train,
+        requested: Camera,
+        anchor: f64,
+        output: &Output,
+    ) -> Result<Camera>;
     fn vendor_presents(&self) -> u32 {
         0
     }
@@ -142,6 +257,7 @@ mod stream;
 pub use stream::*;
 #[derive(Clone)]
 pub struct Sources {
+    pub legacy_lighting: bool,
     pub temporal: openbve_rhi::TemporalOptions,
     pub viewing: crate::assets::ViewingDistance,
     pub sounds: std::sync::Arc<crate::assets::LoadReport>,
@@ -155,7 +271,7 @@ pub struct Sources {
 }
 pub struct Resident<D: AccelerationDevice> {
     center: f64,
-    exterior: bool,
+    single_view: Option<bool>,
     assets: crate::assets::Playback,
     models: Models,
     page: RoutePage<'static, D>,
@@ -171,10 +287,16 @@ pub struct Graphics<'a, D: AccelerationDevice + DesktopDevice> {
     pub streaming: Streaming<D>,
     pub overlay: crate::overlay::Overlay,
     pub extent: [u32; 2],
+    pub last_camera: Option<Camera>,
     pub previous: Vec<Pose>,
     pub cab_draws: Vec<crate::assets::CabGlyph>,
 }
 impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
+    fn has_animated_cab(&self) -> bool {
+        self.resident
+            .as_ref()
+            .is_some_and(|r| r.assets.has_animated_cab())
+    }
     fn vendor_presents(&self) -> u32 {
         self.device.vendor_presents()
     }
@@ -199,7 +321,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         self.resident = None;
     }
     fn pump(&mut self, t: &Train) -> Result<f64> {
-        self.stream_frame(t, false)?;
+        self.stream_frame(t, false, None)?;
         Ok(self.resident.as_ref().context("no scene page")?.center)
     }
     fn loading(
@@ -291,10 +413,41 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         )?;
         Ok(false)
     }
-    fn draw(&mut self, view: Viewpoint<'_>, hud: &View, output: Output) -> Result<Vec<u32>> {
+    fn prepare_view(
+        &mut self,
+        t: &Train,
+        requested: Camera,
+        anchor: f64,
+        output: &Output,
+    ) -> Result<Camera> {
         if matches!(output, Output::Window { .. }) {
             self.device.begin_render()?;
         }
+        self.stream_frame(
+            t,
+            requested != Camera::Cab,
+            (requested == Camera::Track).then_some(anchor),
+        )?;
+        let mode = resident_camera(
+            requested,
+            self.resident
+                .as_ref()
+                .context("missing scenery page")?
+                .single_view,
+        );
+        // Disoccluded cab instruments and car sides have no usable history
+        // from the other camera. Reset only on an actual change of section.
+        if self
+            .last_camera
+            .replace(mode)
+            .is_some_and(|old| old != mode)
+        {
+            self.renderer.reset();
+            self.previous.clear();
+        }
+        Ok(mode)
+    }
+    fn draw(&mut self, view: Viewpoint<'_>, hud: &View, output: Output) -> Result<Vec<u32>> {
         if let Output::Window { extent, .. } = &output
             && self.extent != *extent
         {
@@ -309,9 +462,8 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             self.previous.clear();
         }
         let t = view.world.train(view.id).context("missing train")?;
-        let z = t.position();
+        let z = view.track_anchor.unwrap_or_else(|| t.position());
         let exterior = view.mode != Camera::Cab;
-        self.stream_frame(t, exterior)?;
         let r = self.route.as_ref();
         let resident = self.resident.as_mut().context("missing scenery page")?;
         let m = &resident.models;
@@ -338,8 +490,10 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             .map(|v| v.as_vec3())
             .unwrap_or(Vec3::new(0.2236068, 0.8660254, -0.4472136));
         let volume = self.renderer.ray_volume(camera, sun);
-        let mut draws = resident.assets.scenery_in(&inputs, volume.as_ref())?;
+        let mut draws = resident.assets.scenery_in(&inputs, volume.as_ref(), z)?;
+        let scenery_end = draws.len();
         draws.extend(resident.assets.background(view.eye));
+        let sky_end = draws.len();
         self.renderer.set_route_lighting(inputs.light);
         let mut cars = Vec::new();
         let mut panel_inputs = inputs;
@@ -393,65 +547,96 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                     );
                 }
             }
-            for (s, sig) in r.sections.iter().zip(view.world.signals()) {
-                if (s.position.0 - z).abs() > distance {
-                    continue;
+            // Only the generated demo needs an illustrative marker.
+            // Authored routes place heads independently from sections.
+            if self.sources.route.is_none() {
+                for (s, sig) in r.sections.iter().zip(view.world.signals()) {
+                    if (s.position.0 - z).abs() > distance {
+                        continue;
+                    }
+                    let base = pose(r, s.position.0)?;
+                    add(
+                        &m.marker,
+                        Placement::Fixed(offset(base, DVec3::new(2.3, 1.35, 0.))),
+                        [55, 58, 64, 255],
+                    );
+                    add(
+                        &m.signal,
+                        Placement::Fixed(offset(base, DVec3::new(2.3, 3., 0.))),
+                        if sig.aspect == 0 {
+                            [255, 35, 20, 255]
+                        } else {
+                            [25, 255, 150, 255]
+                        },
+                    );
                 }
-                let base = pose(r, s.position.0)?;
-                add(
-                    &m.marker,
-                    Placement::Fixed(offset(base, DVec3::new(2.3, 1.35, 0.))),
-                    [55, 58, 64, 255],
-                );
-                add(
-                    &m.signal,
-                    Placement::Fixed(offset(base, DVec3::new(2.3, 3., 0.))),
-                    if sig.aspect_for(view.id) == 0 {
-                        [255, 35, 20, 255]
-                    } else {
-                        [25, 255, 150, 255]
-                    },
-                );
             }
         }
         let car = t.specification().car;
+        // CarBase.UpdateCarSectionElement forces the current script state
+        // on section changes. After a camera cut or a sparse capture there
+        // was no intervening exterior frame to advance the refresh timer.
+        let fresh_section = self.previous.is_empty();
         for i in 0..t.cars().len() {
+            if !exterior && i != t.specification().cab.car.0 {
+                continue;
+            }
             let state = t
                 .render(CarIndex(i), view.alpha)
                 .context("missing car pose")?;
-            let base = pose(r, state.position.0)?;
+            let base = car_pose(r, state, t.cars()[i].axle_offsets(), !exterior, true)?;
             let prev = self.previous.get(i).copied().unwrap_or(base);
             if let Some(old) = self.previous.get_mut(i) {
                 *old = base;
             } else {
-                self.previous.push(base);
+                self.previous.resize(i + 1, base);
             }
             if view.mode == Camera::Cab {
-                if i == t.specification().cab.car.0 {
-                    let ctx = inputs.car(r, state.position.0 + t.cars()[i].axle_offsets()[1], base);
-                    panel_inputs = ctx;
-                    cars.extend(resident.assets.cab(
-                        &ctx,
-                        base,
-                        prev,
-                        matches!(output, Output::Capture).then_some(&mut self.cab_draws),
-                    )?);
-                }
+                let ctx = inputs.car(r, state.position.0 + t.cars()[i].axle_offsets()[1], base);
+                panel_inputs = ctx;
+                cars.extend(resident.assets.cab(
+                    &ctx,
+                    base,
+                    prev,
+                    matches!(output, Output::Capture).then_some(&mut self.cab_draws),
+                )?);
                 continue;
             }
             let moving = |y| Placement::Moving {
                 current: offset(base, DVec3::Y * y),
                 previous: offset(prev, DVec3::Y * y),
             };
-            let car_inputs = inputs.car(r, state.position.0 + t.cars()[i].axle_offsets()[1], base);
+            let mut car_inputs =
+                inputs.car(r, state.position.0 + t.cars()[i].axle_offsets()[1], base);
+            car_inputs.snapshot = fresh_section;
             if let Some(parts) = resident.assets.car(i, base, prev, &car_inputs)? {
                 cars.extend(parts);
-            } else {
+            } else if resident.single_view != Some(false) {
                 add(&m.body, moving(car.height * 0.5), [222, 229, 238, 255]);
                 add(&m.windows, moving(car.height * 0.66), [28, 74, 104, 255]);
             }
         }
+        let car_start = draws.len();
         draws.extend(cars);
+        // LibRender2/BaseRenderer.cs:1602. Override only the current frame
+        // so turning culling back on restores per-face Face2 flags.
+        if view.ui.no_culling {
+            for material in draws.iter_mut().filter_map(|d| d.material.as_mut()) {
+                material.cull_back_face = false;
+            }
+        }
+        let leading = pose(r, t.position())?;
+        self.renderer
+            .set_environment(openbve_render::lighting::Environment {
+                background: scenery_end..sky_end,
+                cab_start: if exterior { draws.len() } else { car_start },
+                headlamp: offset(leading, DVec3::new(0., 1.15, 0.25)),
+                wetness: inputs.weather[0] as f32 / 100.,
+                darkness: panel_inputs
+                    .track_darkness
+                    .max(inputs.car(r, z, leading).track_darkness),
+                seconds: view.world.time(),
+            });
         let roughness: Vec<_> = draws
             .iter()
             .map(|d| d.material.map_or(1., |m| m.roughness))
@@ -468,7 +653,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             Output::Window {
                 extent, fps, dpi, ..
             } => Some((*extent, *fps, *dpi)),
-            Output::Capture => Some((self.extent, None, 1.)),
+            Output::Capture | Output::Composited => Some((self.extent, None, 1.)),
             Output::Readback => None,
         };
         if let Some((extent, fps, dpi)) = composite {
@@ -477,7 +662,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 "invalid window extent"
             );
             let ui = self.overlay.draw(crate::overlay::FrameUi {
-                capture: matches!(&output, Output::Capture),
+                capture: matches!(&output, Output::Capture | Output::Composited),
                 dpi,
                 report: &resident.assets.report,
                 extent,
@@ -548,7 +733,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             )?;
             return Ok(Vec::new());
         }
-        if matches!(output, Output::Capture) {
+        if matches!(output, Output::Capture | Output::Composited) {
             return Ok(
                 crate::ui::capture(self.device, &frame.buffer, self.extent, frame.color)?
                     .into_iter()
@@ -578,12 +763,48 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
 mod tests {
     use super::*;
     #[test]
+    fn car_body_follows_axle_chord_on_curve_with_asymmetric_overhang() -> Result<()> {
+        let route = crate::demo_route()?;
+        let axles = [-8.415, 7.185];
+        let z = 400.;
+        let state = RenderState {
+            position: TrackDistance(z),
+            ..Default::default()
+        };
+        let car = car_pose(&route, state, axles, false, true)?;
+        let rear = route.track.follow(TrackDistance(z + axles[0]), true)?;
+        let front = route.track.follow(TrackDistance(z + axles[1]), true)?;
+        let middle = offset(car, DVec3::Z * ((axles[0] + axles[1]) * 0.5));
+        let cant = ((0.5 * (front.cant.atan() + rear.cant.atan())).tan() / front.gauge.0).atan();
+        let pivot = middle.position.0 - (rear.position.0 + front.position.0) * 0.5;
+        assert!((pivot.length() - front.gauge.0 * (0.5 * cant).sin().abs()).abs() < 1e-8);
+        assert!(
+            car.orientation
+                .direction
+                .dot((front.position.0 - rear.position.0).normalize())
+                > 0.999999
+        );
+        assert!((car.position.0 - pose(&route, z)?.position.0).length() > 0.01);
+        Ok(())
+    }
+
+    #[test]
+    fn camera_follows_resident_section_during_budget_fallback() {
+        for mode in [Camera::Cab, Camera::Track, Camera::Exterior] {
+            assert_eq!(resident_camera(mode, None), mode);
+            assert_eq!(resident_camera(mode, Some(false)), Camera::Cab);
+            assert_ne!(resident_camera(mode, Some(true)), Camera::Cab);
+        }
+        assert_eq!(resident_camera(Camera::Track, Some(true)), Camera::Track);
+    }
+
+    #[test]
     fn cab_follows_driver_and_track_camera_stays_put() -> Result<()> {
-        let r = crate::demo_route()?;
+        let r = test_track(0)?;
         let dat = crate::demo_train()?;
         let a = Train::new(dat.clone(), 10., 0.)?;
         let b = Train::new(dat, 80., 0.)?;
-        let at = |t: &Train, c| eye(&r, t, c, 50., 1.);
+        let at = |t: &Train, c| eye(&r, t, c, 0, 50., 1.);
         assert!((at(&a, Camera::Cab)?.position.0 - DVec3::new(0., 2.2, 9.)).length() < 1e-6);
         assert_eq!(
             at(&a, Camera::Track)?.position,
@@ -593,6 +814,31 @@ mod tests {
             at(&a, Camera::Exterior)?.position,
             at(&b, Camera::Exterior)?.position
         );
+        Ok(())
+    }
+
+    fn test_track(accuracy: u8) -> Result<Route> {
+        Ok(openbve_formats::route::parse_route(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("demo/route.csv"),
+            &format!("With Track\n0,.Accuracy {accuracy}\n500,.Limit 80"),
+            1,
+        )?)
+    }
+
+    #[test]
+    fn cab_uses_independent_spatial_axle_motion_and_cant_without_stationary_drift() -> Result<()> {
+        let rough = test_track(4)?;
+        let smooth = test_track(0)?;
+        let train = Train::new(crate::demo_train()?, 100., 0.)?;
+        let cab = |route: &Route, alpha| eye(route, &train, Camera::Cab, 0, 0., alpha);
+        let a = cab(&rough, 0.)?;
+        let b = cab(&smooth, 0.)?;
+        assert_eq!(a.position, cab(&rough, 1.)?.position);
+        assert_eq!(b.orientation, Orientation64::IDENTITY);
+        assert!((a.position.0.y - b.position.0.y).abs() > 1e-5);
+        assert!(a.orientation.direction.x.abs() > 1e-6);
+        assert!(a.orientation.direction.y.abs() > 1e-6);
+        assert!(a.orientation.side.y.abs() > 1e-6);
         Ok(())
     }
 }

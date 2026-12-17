@@ -27,6 +27,22 @@ fn scene<D: Device>(device: D) -> Result<()> {
         indices: vec![0, 1, 2, 2, 3, 0],
         ..Default::default()
     })?;
+    // Two-pixel printed stroke on a flat sign at native resolution.
+    let stroke = meshes.insert(&StaticMesh32 {
+        vertices: [
+            [-0.0625, -0.8],
+            [0.0625, -0.8],
+            [0.0625, 0.8],
+            [-0.0625, 0.8],
+        ]
+        .map(|[x, y]| MeshVertex {
+            position: DVec3::new(x, y, 0.),
+            ..Default::default()
+        })
+        .to_vec(),
+        indices: vec![0, 1, 2, 2, 3, 0],
+        ..Default::default()
+    })?;
     // TML tunnel objects include quads welded down to a single point.
     // Use non-binary fractions so fused edge products can leave residues.
     let collapsed = meshes.insert(&StaticMesh32 {
@@ -104,6 +120,23 @@ fn scene<D: Device>(device: D) -> Result<()> {
             .read(&device)
             .map_err(Into::into)
     };
+    // World-space geometry stays aligned to the pixel grid for all 16
+    // jitter phases. History cannot spread a stroke into its neighbours.
+    renderer.set_coverage_samples(1)?;
+    let line = Draw {
+        meshlet: &stroke[0].lods[0].meshlets[0],
+        ..red
+    };
+    let paper = draw(0., 0.8, Surface::Opaque, [0, 0, 255, 255]);
+    for _ in 0..16 {
+        let frame = render(&mut renderer, &[paper, line])?;
+        assert_eq!(frame.current[p], red.color);
+        assert_eq!(frame.current[p + 1], paper.color);
+        assert_eq!(frame.rgba[p], red.color);
+        assert_eq!(frame.rgba[p + 1], paper.color);
+    }
+    renderer.set_coverage_samples(4)?;
+    renderer.reset();
     let frame = render(&mut renderer, &[blue, red])?;
     assert_eq!(frame.rgba[p], [255, 0, 0, 255]);
     assert_eq!(frame.depth[p], 0.8);

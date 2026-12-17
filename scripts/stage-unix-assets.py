@@ -42,19 +42,21 @@ def stage(destination):
     assets = destination / "assets"
     assets.mkdir(parents=True)
     source = REFERENCE / "assets"
-    for group in ("Languages", "In-game", "Controls", "Menu", "Compatibility/Windscreen"):
+    for group in ("Languages", "In-game", "Controls", "Menu", "Compatibility"):
+        allowed = {".xlf", ".png", ".cfg", ".controls", ".wav"}
+        if group == "Compatibility":
+            allowed.update({".csv", ".b3d", ".xml", ".bmp", ".dat", ".txt"})
         for path in (source / group).rglob("*"):
-            if path.suffix.lower() not in {".xlf", ".png", ".cfg", ".controls", ".wav"}:
+            if path.suffix.lower() not in allowed:
                 continue
             if path.is_file() and not path.is_symlink():
                 out = assets / path.relative_to(source)
                 out.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copyfile(path, out)
-    for needle in (source / "Compatibility").glob("needle_*.png"):
-        if needle.is_file() and not needle.is_symlink():
-            shutil.copyfile(needle, assets / "Compatibility" / needle.name)
     for required in ("Languages/en-US.xlf", "Languages/zh-HK.xlf", "Languages/ja-JP.xlf",
-                     "Controls/Default.controls", "In-game/Default/interface.cfg", "Menu/icon_folder.png"):
+                     "Controls/Default.controls", "In-game/Default/interface.cfg", "Menu/icon_folder.png",
+                     "Compatibility/Signals/Japanese.xml", "Compatibility/Signals/Japanese/signal_post.csv",
+                     "Compatibility/Signals/Graphics/light_red.png"):
         if not (assets / required).is_file():
             raise SystemExit(f"OpenBVE UI file missing: {source / required}")
     shutil.copyfile(ROOT / "crates/openbve-app/branding/ModernBVE-128.png", assets / "ModernBVE-128.png")

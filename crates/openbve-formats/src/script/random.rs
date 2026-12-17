@@ -46,6 +46,11 @@ impl ScriptRandom {
         next
     }
 
+    /// System.Random.NextDouble for train dynamics and other host events.
+    pub fn next_double(&mut self) -> f64 {
+        self.draw(0., 1., false)
+    }
+
     pub(crate) fn draw(&mut self, min: f64, max: f64, integer: bool) -> f64 {
         let (lo, hi) = if integer {
             (f64::from(min as i32), f64::from(max as i32))

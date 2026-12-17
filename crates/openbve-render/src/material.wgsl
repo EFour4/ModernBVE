@@ -7,6 +7,29 @@
 
 // groups.rs generates lookup() for the resident arrays in this scene.
 fn sample_layer(images:texture_2d_array<f32>, layer:i32, flags:u32, uv:vec2f, dx:vec2f, dy:vec2f)->vec4f {
+    if (flags&128u)!=0u {
+        // A shifted glyph occupies a tiny slice of an atlas. Filter only
+        // premultiplied base texels so no neighbour from a coarse mip leaks.
+        let extent=vec2f(textureDimensions(images,0));
+        let du=dx*extent;
+        let dv=dy*extent;
+        // Integrate the pixel footprint for minified instrument text. A
+        // single centre sample can entirely miss a one-texel stroke. The
+        // four locations are fixed across TAA phases and stay in the pixel.
+        let taps=select(1u,4u,max(dot(du,du),dot(dv,dv))>1.0);
+        var sum=vec4f(0.);
+        for (var i=0u;i<taps;i++) {
+            let offset=vec2f(f32(i&1u),f32(i>>1u))*0.5-0.25;
+            let sample_uv=uv+select(vec2f(0.),dx*offset.x+dy*offset.y,taps>1u);
+            switch flags & 3u {
+                case 1u: {sum+=textureSampleLevel(images,repeat_x,sample_uv,layer,0.);}
+                case 2u: {sum+=textureSampleLevel(images,repeat_y,sample_uv,layer,0.);}
+                case 3u: {sum+=textureSampleLevel(images,repeat_xy,sample_uv,layer,0.);}
+                default: {sum+=textureSampleLevel(images,clamp_xy,sample_uv,layer,0.);}
+            }
+        }
+        return sum/f32(taps);
+    }
     switch flags & 3u {
         case 1u: {return textureSampleGrad(images,repeat_x,uv,layer,dx,dy);}
         case 2u: {return textureSampleGrad(images,repeat_y,uv,layer,dx,dy);}

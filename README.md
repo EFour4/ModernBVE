@@ -39,6 +39,12 @@ ModernBVE is an independent, native 64-bit Rust re-implementation of OpenBVE. It
 3. Choose **Start new game**, browse to the route and select **Use default** or choose a train folder. Check the route map, gradient and encoding, then select **Start**. **Packages** shows the active folders. **Options** includes graphics, language and Windows DPI or a 75–300% scale override. Local preferences and controls live in `Settings\` beside the program.
 4. Use **F9** for load messages, **F10** for diagnostics and **Esc** for the game menu. Check **Customize controls** for the current assignments. Save a screenshot and the track position if reporting a problem.
 
+## Driving shortcuts
+
+The shipped keyboard profile uses **Z** to step a combined handle from emergency through the brake notches, neutral and into power. **Q** steps the other way. **A** moves one notch toward neutral. With separate handles, **Z/A** control power and **period/comma** apply and release the brake. F10 shows both the driver request and the effective notches after safety intervention.
+
+Use **F1** for the cab, **F2** for the exterior, **F3** for the track camera and **F4** for fly-by. Right-click to capture the mouse for looking around, then right-click again to release it. Use **Ctrl+C** for the clock, **Ctrl+T** for the timetable, **Ctrl+X** for FPS and **Ctrl+J** for accelerated time when the driving mode and safety plugin permit it. **F8** cycles the map and profile, **F9** displays loading messages and **Ctrl+F10** displays ATS panel data.
+
 ## Windows system requirements
 
 These are planning targets. Large routes, high resolutions and temporary train copies can need more memory and disk space.
@@ -69,13 +75,27 @@ Quote the complete route and train arguments, including paths with spaces. Suppl
 - Select `--backend vulkan|dx12|dx11` and `--rt auto|on|off|path`. Use `auto` for hardware detection. DX11 always uses raster lighting. The last example uses the built-in Harbour test scene.
 - Use `--require-hardware-gpu` to reject software adapters and `--gpu-validation` to request installed debug layers. Set `$env:OPENBVE_LOAD_LOG='1'` to echo F9 messages to stderr. Redact personal paths before sharing logs.
 
+## Beta 3 graphics modes
+
+Select **Options → Quality → Graphics mode** or supply one of these switches when launching a route.
+
+| Mode | Command | Effect |
+| --- | --- | --- |
+| Classic | `--graphics classic` | Uses the route's ambient and directional colours and original day/night textures. Bypasses modern shadows, material inference, reflections and exposure. |
+| Enhanced | `--graphics enhanced` | Raster shadows, contact shading, screen-space reflections, material highlights, local lights and exposure on all three backends. |
+| Ray Traced | `--graphics ray-traced` | Adds hardware visibility and indirect and glossy rays on DX12 or Vulkan. Add `--rt path` for experimental multi-bounce lighting. |
+
+Auto keeps existing `--rt` preferences and hardware fallback. Explicit Ray Traced mode requires ray-query support. Classic aims for the original lighting response and still uses ModernBVE's geometry, filtering and antialiasing.
+
+The two modern modes infer surface finishes from texture names and authored material properties in memory. They use the route's rain and brightness events, a train-relative low beam and up to eight nearby light fixtures. Exposure and highlight compression feed SDR output. Material detection is approximate, especially for baked textures or unusual filenames. Use Classic if an add-on looks wrong. The simulation, ATS interface and content files are shared across modes.
+
 ## What the beta renders
 
 - Native swapchains, 32-bit mesh indices, double-precision world positions and camera-relative rendering tested at 150 km. Meshlets and two-phase reverse-Z Hi-Z culling reduce work along the corridor. Background RoutePage preparation, BC texture streaming and paced acceleration-structure builds keep nearby scenery resident.
 - On supported Vulkan and DX12 devices, inline RayQuery provides alpha-tested cutout shadows, ray-traced ambient occlusion, one-bounce diffuse global illumination (RTGI) and glossy reflections. SVGF denoises these signals. The deterministic raster path uses four shadow cascades, GTAO, screen-space reflections and tunnel probes.
 - Experimental `--rt path` uses hardware ray queries on Vulkan or DX12. It keeps rasterized primary visibility, traces up to three 40 m diffuse segments with sunlight and emissive surfaces, and uses a single glossy reflection ray. Bounce textures are coarse proxies. Expect higher GPU cost, especially indoors.
 - Sixteen-phase jittered temporal anti-aliasing and weighted blended order-independent transparency for glass. Windows DX12 also supports optional reconstruction and frame generation.
-- Classic formMain layout, XLIFF language packs including en-US, zh-HK, zh-TW and ja-JP, interface.cfg HUD skins, F3 timetable views, embedded timetables and [Windscreen] weather and wipers. Localization and add-on compatibility are still evolving.
+- Classic formMain layout, XLIFF language packs including en-US, zh-HK, zh-TW and ja-JP, interface.cfg HUD skins, Ctrl+T timetable views, embedded timetables and [Windscreen] weather and wipers. Localization and add-on compatibility are still evolving.
 
 ### Experimental DX12 reconstruction and frame generation
 
@@ -156,7 +176,7 @@ bash scripts/package-macos.sh
 sudo apt install libsdl2-dev libvulkan1 fontconfig fonts-dejavu-core fonts-noto-cjk
 bash scripts/package-linux.sh
 tar -xzf "dist/ModernBVE-v1.14.1.4rs-beta2-linux-$(uname -m).tar.gz" -C dist
-"./dist/ModernBVE-v1.14.1.4rs-beta2-linux-$(uname -m)/ModernBVE" --backend vulkan --rt off
+"./dist/ModernBVE-v1.14.1.4rs-beta3-linux-$(uname -m)/ModernBVE" --backend vulkan --rt off
 ```
 
 Both ports use SDL2 audio and gamepads. Start with a train that works without plugins. The Windows x86 worker, managed ATS plugins and DirectX backends are unavailable. A train that depends on a Windows plugin can lose its cab displays, train protection or automatic driving. Check F9 for warnings.

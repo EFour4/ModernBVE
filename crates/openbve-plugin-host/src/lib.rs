@@ -167,6 +167,8 @@ pub struct Frame {
 
 #[derive(Debug)]
 pub struct Output {
+    /// ElapseData.DisableTimeAcceleration is sampled on every plugin tick.
+    pub disable_time_acceleration: bool,
     pub handles: Handles,
     pub panel: Vec<i32>,
     pub sound: [i32; 256],

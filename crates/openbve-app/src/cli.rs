@@ -1,10 +1,56 @@
 use anyhow::{Context, Result, bail, ensure};
 use openbve_render::lighting::RtMode;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Graphics {
+    Classic,
+    Enhanced,
+    RayTraced,
+}
+
+impl Graphics {
+    fn parse(name: &str) -> Result<Self> {
+        match name.to_ascii_lowercase().as_str() {
+            "classic" => Ok(Self::Classic),
+            "enhanced" => Ok(Self::Enhanced),
+            "ray-traced" | "ray traced" => Ok(Self::RayTraced),
+            _ => bail!("--graphics requires classic, enhanced or ray-traced"),
+        }
+    }
+}
 use std::{ffi::OsString, path::PathBuf};
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_settings_and_graphics_overrides() -> Result<()> {
+        let config = openbve_formats::interface::Options::parse(
+            "[quality]\nGraphics Mode = Classic\nRay Tracing = On",
+        );
+        let mut saved = Options::default();
+        saved.apply_preferences(&config)?;
+        assert_eq!(saved.rt, RtMode::Off);
+        for (args, expected) in [
+            ("--graphics enhanced", RtMode::Off),
+            ("--graphics ray-traced", RtMode::On),
+            ("--graphics ray-traced --rt path", RtMode::Path),
+            ("--rt on", RtMode::On),
+        ] {
+            let mut cli = Options::parse(args.split_whitespace().map(OsString::from))?;
+            cli.apply_preferences(&config)?;
+            assert_eq!(cli.rt, expected);
+            assert_ne!(cli.graphics, Some(Graphics::Classic));
+        }
+        let mut conflict = Options::parse(
+            "--graphics classic --rt path"
+                .split_whitespace()
+                .map(OsString::from),
+        )?;
+        assert!(conflict.apply_preferences(&config).is_err());
+        Ok(())
+    }
 
     #[test]
     fn ray_reconstruction_modes_are_explicit() -> Result<()> {
@@ -181,6 +227,7 @@ pub struct Options {
     pub train: Option<PathBuf>,
     pub backend: Option<Backend>,
     pub rt: RtMode,
+    pub graphics: Option<Graphics>,
     pub upscale: Option<String>,
     pub generation: Option<String>,
     rr: Option<bool>,
@@ -202,6 +249,7 @@ impl Options {
         Self {
             backend: self.backend,
             rt: self.rt,
+            graphics: self.graphics,
             explicit_rt: self.explicit_rt,
             upscale: self.upscale.clone(),
             generation: self.generation.clone(),
@@ -228,9 +276,31 @@ impl Options {
             };
         }
         let graphics = config.graphics();
-        if !self.explicit_rt {
-            self.rt = graphics.ray_tracing.to_ascii_lowercase().parse()?;
+        if !self.explicit_rt && self.graphics.is_none() {
+            self.graphics = config
+                .get("quality", "Graphics Mode")
+                .and_then(|s| Graphics::parse(s).ok());
         }
+        if !self.explicit_rt {
+            self.rt = match self.graphics {
+                Some(Graphics::Classic | Graphics::Enhanced) => RtMode::Off,
+                Some(Graphics::RayTraced) if graphics.ray_tracing.eq_ignore_ascii_case("path") => {
+                    RtMode::Path
+                }
+                Some(Graphics::RayTraced) => RtMode::On,
+                None => graphics.ray_tracing.to_ascii_lowercase().parse()?,
+            };
+        }
+        ensure!(
+            !matches!(
+                (self.graphics, self.rt),
+                (
+                    Some(Graphics::Classic | Graphics::Enhanced),
+                    RtMode::On | RtMode::Path | RtMode::Auto
+                ) | (Some(Graphics::RayTraced), RtMode::Off)
+            ),
+            "conflicting --graphics and --rt settings"
+        );
         self.budget.get_or_insert(graphics.vram_mib);
         // A saved DX12 preference must not block screenshots, probes,
         // another backend, or opening the launcher to change the setting.
@@ -245,6 +315,13 @@ impl Options {
         {
             self.upscale = config.get("quality", "upscaler").map(str::to_owned);
             self.generation = config.get("quality", "frameGeneration").map(str::to_owned);
+            if self.rt == RtMode::Off {
+                match self.upscale.as_deref() {
+                    Some("dlss-rr") => self.upscale = Some("dlss4".into()),
+                    Some("dlaa-rr") => self.upscale = Some("dlaa".into()),
+                    _ => {}
+                }
+            }
         }
         let temporal = self.temporal()?;
         if temporal.ray_reconstruction() {
@@ -350,9 +427,28 @@ impl Options {
                     ensure!(
                         matches!(
                             mode.as_str(),
-                            "map" | "gradient" | "hud" | "timetable" | "jump" | "departure" | "hmi"
+                            "map"
+                                | "controls"
+                                | "about"
+                                | "gradient"
+                                | "hud"
+                                | "timetable"
+                                | "jump"
+                                | "departure"
+                                | "hmi"
+                                | "motion"
+                                | "exterior"
+                                | "carriage"
+                                | "saloon"
+                                | "drm"
+                                | "broadside"
+                                | "door-detail"
+                                | "return-cab"
+                                | "ats"
+                                | "instruments"
+                                | "route-info"
                         ),
-                        "expected map, gradient, hud, timetable, jump, hmi or departure"
+                        "expected map, controls, about, gradient, hud, timetable, jump, hmi, motion, departure, exterior, carriage, saloon, drm, broadside, door-detail, return-cab, ats, instruments or route-info"
                     );
                     out.preview = Some(mode);
                 }
@@ -383,6 +479,7 @@ impl Options {
                         _ => bail!("--backend requires vulkan, dx12 or dx11"),
                     })
                 }
+                "--graphics" => out.graphics = Some(Graphics::parse(&value()?)?),
                 "--rt" => {
                     out.rt = value()?.parse()?;
                     out.explicit_rt = true;
@@ -425,7 +522,10 @@ impl Options {
         );
         ensure!(
             out.capture_size.is_none()
-                || !matches!(out.preview.as_deref(), Some("map" | "gradient")),
+                || !matches!(
+                    out.preview.as_deref(),
+                    Some("map" | "gradient" | "controls" | "about")
+                ),
             "launcher previews have a fixed layout"
         );
         if out.dump_frame.is_some() {

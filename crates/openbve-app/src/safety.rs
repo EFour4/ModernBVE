@@ -131,6 +131,7 @@ pub struct Safety {
     section: Option<usize>,
     pub events: Vec<Event>,
     pub panel: Vec<i32>,
+    pub disable_time_acceleration: bool,
     pub sound: [i32; 256],
     pub calls: u64,
     pub returned: Handles,
@@ -173,6 +174,7 @@ impl Safety {
             section: None,
             events: Vec::new(),
             panel: Vec::new(),
+            disable_time_acceleration: false,
             sound: [0; 256],
             calls: 0,
             returned: Handles::default(),
@@ -215,6 +217,7 @@ impl Safety {
             self.events.push(Event::Stations(stations(route, t)));
         }
         let mut h = handles(c, self.specs);
+        h.loco_brake = t.loco_brake().try_into()?;
         h.const_speed = t.constant_speed();
         if self.last.is_none_or(|p| h.reverser != p.reverser) {
             self.events.push(Event::SetReverser(h.reverser));
@@ -305,6 +308,7 @@ impl Safety {
             );
         }
         self.returned = output.handles;
+        self.disable_time_acceleration = output.disable_time_acceleration;
         self.panel = output.panel;
         self.sound = output.sound;
         Ok(apply(self.returned, self.specs, d))

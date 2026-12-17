@@ -149,7 +149,7 @@ fn portable_layout_uses_the_executable_directory() -> Result<()> {
     assert_eq!(openbve_plugin_host::worker_for(&exe), Some(dir.join(name)));
     Ok(())
 }
-pub use openbve_rhi::desktop::controller_state as gamepad;
+pub use openbve_rhi::desktop::controller_states as gamepads;
 pub fn options() -> Result<openbve_formats::interface::Options> {
     let p = settings().join("options.cfg");
     let options = if p.is_file() {

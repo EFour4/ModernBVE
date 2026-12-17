@@ -21,6 +21,64 @@ fn train(x: f64, v: f64) -> Result<Train> {
 }
 
 #[test]
+fn boarding_sway_requires_enabled_open_side_and_resets_on_jump() -> Result {
+    let mut r = route("With Track\n0,.Sta A;;;0;L\n50,.Stop -1\n100,.Sta B;;;0;R\n150,.Stop 1")?;
+    for station in &mut r.stations {
+        station.dwell = 30.;
+        // Reach a probability of one per tick to exercise both door choices.
+        station.passenger_ratio = 0.5 / STEP;
+    }
+    for enabled in [false, true] {
+        let mut w = World::new(&r);
+        let mut t = train(0., 0.)?;
+        t.configure_loading_sway(enabled);
+        let id = w.add(t, Driver::Manual(Controls::default()));
+        for (i, direction) in [(0, -1.), (1, 1.)] {
+            w.jump(id, i)?;
+            let sway = |w: &World<'_>| {
+                w.train(id)
+                    .and_then(|t| t.render(CarIndex(0), 1.))
+                    .map(|r| r.suspension_roll)
+            };
+            assert_eq!(sway(&w), Some(0.));
+            for _ in 0..HZ {
+                w.tick()?;
+            }
+            assert_eq!(sway(&w), Some(0.));
+            for _ in 0..HZ {
+                w.tick()?;
+            }
+            let value = sway(&w).ok_or("missing driver car")?;
+            if enabled {
+                assert!(direction * value > 0.);
+            } else {
+                assert_eq!(value, 0.);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn destinations_follow_receiver_in_both_directions_and_respect_trigger_once() -> Result {
+    let r = route(
+        "Train.Destination 5\nWith Track\n0,.Sta A;;;0;L\n20,.Stop -1\n30,.Destination 1;-1;6;2;1\n40,.Destination -1;-1;42;43\n50,.Sta B;;;0;R\n60,.Stop 1\n70,.Destination 0;-1;7;4\n80,.Destination 0;-1;-1;-1\n90,.Sta C;;;0;L\n100,.Stop -1",
+    )?;
+    let mut w = World::new(&r);
+    let id = w.add(train(0., 0.)?, Driver::Manual(Controls::default()));
+    assert_eq!(w.destination(id), Some(5));
+    for (station, expected) in [(1, 6), (2, 7), (0, 4), (1, 4)] {
+        w.jump(id, station)?;
+        assert_eq!(w.destination(id), Some(expected));
+    }
+    let other = w.add(train(50., 0.)?, Driver::Automatic);
+    assert_eq!(w.destination(other), Some(42));
+    assert_eq!(w.destination(id), Some(4));
+    assert_eq!(route("With Track\n0,.Pitch 0")?.settings.destination, -1);
+    Ok(())
+}
+
+#[test]
 fn jump_repositions_interpolation_doors_clock_and_replays_receiver_events() -> Result {
     let mut r = route(
         "With Track\n0,.Sta A;;;0;L\n25,.Stop -1\n30,.Section 0;4\n40,.Tr 4;0;41\n60,.Tr 4;0;62,.Adhesion 75\n70,.Sta B;;;0;R\n85,.Stop 1;5;5;1\n90,.Stop 1;5;5;8\n100,.Section 0;4",

@@ -96,6 +96,17 @@ fn verify_pyramid<D: Device>(device: &D, culler: &Culler<D>) -> Result<()> {
 fn verify<D: Device>(device: D) -> anyhow::Result<()> {
     let culler = Culler::new(&device)?;
     verify_pyramid(&device, &culler)?;
+    // The top of a thin signal can emerge from behind a platform canopy
+    // even if the previous frame occluded the whole post. Keep the one
+    // newly visible texel through every reverse-Z reduction.
+    let mast = candidate([-0.0003, -0.8, 0.02], [0.0003, 0.8, 0.021]);
+    let (mut data, layout) = prepare(&[mast], Mat4::IDENTITY, Mat4::IDENTITY, [127, 65])?;
+    let start = layout.current_depth as usize;
+    data[layout.previous_depth as usize..start + 127 * 65].fill(0.7_f32.to_bits());
+    data[start + 6 * 127 + 63] = 0;
+    let result = run(&device, &culler, data, &layout)?;
+    assert_eq!(result[layout.early_draws as usize + 1], 0);
+    assert_eq!(result[layout.late_draws as usize + 1], 3);
     let mut items = [
         candidate([-1., 0.1, 0.2], [-0.6, 0.8, 0.3]), // fully occluded
         candidate([0.8, -1., 0.2], [1., -0.2, 0.3]),  // clear border in current

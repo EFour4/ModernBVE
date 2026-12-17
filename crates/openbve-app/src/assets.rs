@@ -20,6 +20,7 @@ mod instruments;
 pub use instruments::Instruments;
 mod environment;
 mod placements;
+mod signals;
 pub const PAGE_MARGIN: f64 = 250.;
 
 pub fn page_reserve(viewing: f64) -> f64 {
@@ -72,6 +73,7 @@ pub struct Assets {
     timetable_paths: HashMap<usize, PathBuf>,
     objects: Option<AssetVfs>,
     scenery: Vec<(f64, Pose, PathBuf)>,
+    signals: Vec<signals::SignalHead<Arc<Model>>>,
     cars: Vec<Option<(PathBuf, bool)>>,
 }
 
@@ -113,7 +115,9 @@ impl LoadReport {
 
 #[derive(Default)]
 struct Textures {
+    legacy_lighting: bool,
     report: LoadReport,
+    missing_states: std::collections::BTreeMap<(PathBuf, String), Vec<usize>>,
     images: Vec<RawImageRgba8>,
     ids: HashMap<TextureKey, Option<ImageId>>,
     previous: PageCache,
@@ -127,8 +131,74 @@ struct Textures {
 pub(super) struct PageCache {
     meshes: HashMap<PathBuf, StaticMesh32>,
     images: HashMap<TextureKey, RawImageRgba8>,
+    exterior: Option<ExteriorCache>,
     bytes: usize,
     limit: usize,
+}
+
+// The consist never changes within a route session. Keeping it at the
+// beginning of each CPU atlas preserves meshlet offsets and image IDs, even
+// when the rest of the page changes. No GPU handles or animation clocks.
+struct ExteriorCache {
+    atlas: MeshAtlas,
+    models: HashMap<PathBuf, Vec<Arc<Model>>>,
+    cars: Vec<Option<(PathBuf, bool)>>,
+    ids: HashMap<TextureKey, Option<ImageId>>,
+    images: Option<Vec<RawImageRgba8>>,
+    report: LoadReport,
+    bytes: usize,
+}
+
+impl ExteriorCache {
+    fn restore_images(&self) -> Option<Vec<RawImageRgba8>> {
+        if let Some(images) = &self.images {
+            return Some(images.clone());
+        }
+        // Sign banks can decode to several GiB. Reuse their immutable
+        // geometry and re-decode the image slots in original ID order on
+        // background workers instead of retaining unbounded pixel data.
+        let mut keys: Vec<_> = self
+            .ids
+            .iter()
+            .filter_map(|(key, id)| id.map(|i| (i.0, key)))
+            .collect();
+        keys.sort_unstable_by_key(|(id, _)| *id);
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(4);
+        std::thread::scope(|scope| {
+            let mut jobs = Vec::new();
+            for chunk in keys.chunks(keys.len().div_ceil(workers).max(1)) {
+                jobs.push(
+                    std::thread::Builder::new()
+                        .name("train-textures".into())
+                        .spawn_scoped(scope, move || {
+                            chunk
+                                .iter()
+                                .map(|(_, key)| {
+                                    Material {
+                                        daytime: Some(key.path.clone()),
+                                        transparent_color: key.key,
+                                        transparent_bmp_only: false,
+                                        transparency_texture: key.mask.clone(),
+                                        ..Default::default()
+                                    }
+                                    .load_texture(TextureSlot::Daytime)
+                                    .ok()
+                                    .flatten()
+                                })
+                                .collect::<Option<Vec<_>>>()
+                        })
+                        .ok()?,
+                );
+            }
+            let mut images = Vec::with_capacity(keys.len());
+            for job in jobs {
+                images.extend(job.join().ok()??);
+            }
+            Some(images)
+        })
+    }
 }
 
 #[derive(Hash, Eq, PartialEq, Clone)]
@@ -139,6 +209,23 @@ struct TextureKey {
 }
 
 impl Textures {
+    // A single missing sign state may be referenced on dozens of lines
+    // in a file included by every car. Keep every location and reference
+    // count, but issue a single F9 entry for each missing source.
+    fn report_missing_states(&mut self) {
+        for ((path, message), mut lines) in std::mem::take(&mut self.missing_states) {
+            let count = lines.len();
+            lines.sort_unstable();
+            lines.dedup();
+            let text = format!(
+                "{}: {message} ({count} references, lines {lines:?})",
+                path.display()
+            );
+            eprintln!("{text}");
+            self.report.warnings.push(text);
+        }
+    }
+
     fn resolve(&mut self, material: &Material, slot: TextureSlot) -> Option<ImageId> {
         let name = match slot {
             TextureSlot::Daytime => material.daytime.as_ref()?,
@@ -241,7 +328,11 @@ impl Textures {
         {
             let mesh = match self.previous.meshes.remove(path) {
                 Some(mesh) => mesh,
-                None => read_mesh(path)?,
+                None => {
+                    let mut mesh = read_mesh(path)?;
+                    mesh.apply_legacy_lighting(path, self.legacy_lighting);
+                    mesh
+                }
             };
             let parts = self.parts(atlas, &mesh, [false; 2])?;
             let bytes = std::mem::size_of_val(mesh.vertices.as_slice())
@@ -259,6 +350,14 @@ impl Textures {
         let collection = load_animated(path, None)?;
 
         for warning in collection.warnings {
+            if warning.message.starts_with("state ") && warning.message.ends_with(": missing asset")
+            {
+                self.missing_states
+                    .entry((warning.path, warning.message))
+                    .or_default()
+                    .push(warning.line);
+                continue;
+            }
             self.report.warnings.push(format!(
                 "{}:{} {}",
                 warning.path.display(),
@@ -281,7 +380,7 @@ impl Textures {
             let repeat = object.declaration.texture_repeat();
             let mut states = Vec::new();
             for (slot, source) in object.states.into_iter().zip(object.sources) {
-                let Some(mesh) = slot else {
+                let Some(mut mesh) = slot else {
                     states.push(Vec::new());
                     continue;
                 };
@@ -289,6 +388,7 @@ impl Textures {
                 if let Some(parts) = self.prototypes.get(&key) {
                     states.push(parts.clone());
                 } else {
+                    mesh.apply_legacy_lighting(&key.0, self.legacy_lighting);
                     let parts = self.parts(atlas, &mesh, repeat)?;
                     self.prototypes.insert(key, parts.clone());
                     states.push(parts);
@@ -315,6 +415,9 @@ pub(crate) fn route_objects(path: &Path) -> Option<PathBuf> {
 }
 
 impl Assets {
+    pub(super) fn set_legacy_lighting(&mut self, enabled: bool) {
+        self.textures.legacy_lighting = enabled;
+    }
     pub(super) fn reuse_sources(&mut self, previous: PageCache, budget: u64) {
         self.textures.previous = previous;
         self.textures.current.limit = (budget / 8).min(512 << 20) as usize;
@@ -350,16 +453,63 @@ impl Assets {
         self.cab = cab::load(&mut self.textures, atlas, path, live_panel)?;
         Ok(())
     }
-    pub fn load_cars(&mut self, atlas: &mut MeshAtlas, consist: &Consist) {
+    pub(super) fn begin_page(&mut self, consist: Option<&Consist>) -> MeshAtlas {
+        let Some(consist) = consist else {
+            return MeshAtlas::default();
+        };
+        if let Some(cache) = self.textures.previous.exterior.take()
+            && let Some(images) = cache.restore_images()
+        {
+            let atlas = cache.atlas.clone();
+            self.models.clone_from(&cache.models);
+            self.cars.clone_from(&cache.cars);
+            self.textures.ids.clone_from(&cache.ids);
+            self.textures.images = images;
+            self.textures.report.clone_from(&cache.report);
+            self.textures.current.bytes = cache.bytes;
+            self.textures.current.exterior = Some(cache);
+            return atlas;
+        }
+        let mut atlas = MeshAtlas::default();
+        // Avoid caching decoded images twice. Reserve the source-cache
+        // quota for the complete train prefix only when it fits.
+        let limit = std::mem::take(&mut self.textures.current.limit);
         for car in &consist.cars {
             let body = car
                 .body
                 .object
                 .as_ref()
-                .filter(|path| self.cache(atlas, path))
+                .filter(|path| self.cache(&mut atlas, path))
                 .map(|path| (path.clone(), car.body.reversed));
             self.cars.push(body);
         }
+        self.textures.current.limit = limit;
+        self.textures.report_missing_states();
+        let mut bytes =
+            std::mem::size_of_val(atlas.vertex_words()) + std::mem::size_of_val(atlas.indices());
+        let pixels = self
+            .textures
+            .images
+            .iter()
+            .map(|im| im.rgba.len())
+            .sum::<usize>();
+        if bytes <= limit {
+            let images = (pixels <= limit - bytes).then(|| {
+                bytes += pixels;
+                self.textures.images.clone()
+            });
+            self.textures.current.bytes = bytes;
+            self.textures.current.exterior = Some(ExteriorCache {
+                atlas: atlas.clone(),
+                models: self.models.clone(),
+                cars: self.cars.clone(),
+                ids: self.textures.ids.clone(),
+                images,
+                report: self.textures.report.clone(),
+                bytes,
+            });
+        }
+        atlas
     }
     pub fn load_route(
         &mut self,
@@ -440,27 +590,20 @@ impl Assets {
         self.models
             .values()
             .flatten()
+            .chain(self.signals.iter().flat_map(signals::SignalHead::models))
             .flat_map(|model| model.states.iter().flatten())
             .filter(|part| part.color[3] == 255 && seen.insert(part.meshlet.first_index))
             .map(|part| openbve_render::lighting::BlasKey::new(&part.meshlet, Some(part.material)))
             .collect()
     }
     pub fn playback(&mut self) -> Playback {
+        self.textures.report_missing_states();
         let instances = |path: &Path, z: f64| {
             self.models
                 .get(path)
                 .into_iter()
                 .flatten()
-                .map(|model| Instance {
-                    model: Arc::clone(model),
-                    animation: model.declaration.as_deref().map(|d| {
-                        RefCell::new(Playing {
-                            instance: d.clone().into_instance_at(openbve_math::TrackDistance(z)),
-                            frame: None,
-                            last_time: None,
-                        })
-                    }),
-                })
+                .map(|model| Instance::new(model, z))
                 .collect::<Vec<_>>()
         };
         Playback {
@@ -469,6 +612,11 @@ impl Assets {
             report: std::mem::take(&mut self.textures.report),
             cab: std::mem::take(&mut self.cab),
             background: std::mem::take(&mut self.background),
+            signals: self
+                .signals
+                .iter()
+                .map(signals::SignalHead::playback)
+                .collect(),
             scenery: self
                 .scenery
                 .iter()
@@ -498,6 +646,18 @@ struct Playing {
     last_time: Option<f64>,
 }
 impl Instance {
+    fn new(model: &Arc<Model>, z: f64) -> Self {
+        Self {
+            model: Arc::clone(model),
+            animation: model.declaration.as_deref().map(|d| {
+                RefCell::new(Playing {
+                    instance: d.clone().into_instance_at(openbve_math::TrackDistance(z)),
+                    frame: None,
+                    last_time: None,
+                })
+            }),
+        }
+    }
     fn append<'a>(
         &'a self,
         ctx: &Inputs,
@@ -505,6 +665,7 @@ impl Instance {
         out: &mut Vec<Draw<'a>>,
         volume: Option<&openbve_render::lighting::RayVolume>,
     ) -> Result<()> {
+        let mut prior = None;
         let frame = if let Some(animation) = &self.animation {
             let mut state = animation
                 .try_borrow_mut()
@@ -516,6 +677,9 @@ impl Instance {
             // CarBase.UpdateCarSectionElement forces a refresh after a jump.
             // Independent screenshots have no intervening display frames.
             let force = ctx.snapshot || state.frame.is_none();
+            if !force {
+                prior = state.frame;
+            }
             let mut host = *ctx;
             if let Some(frame) = state
                 .instance
@@ -539,7 +703,7 @@ impl Instance {
         if frame.is_some_and(|f| !f.scale.is_finite() || f.scale.abs().min_element() < 1e-8) {
             return Ok(());
         }
-        let translate = |mut p: Pose| {
+        let translate = |mut p: Pose, frame: Option<AnimationFrame>| {
             if let Some(f) = frame {
                 p.position.0 += p.orientation.transform_vector(f.translation);
                 // AnimatedObject.cs:688-698. In native +Z space the GL axis
@@ -566,10 +730,13 @@ impl Instance {
             p
         };
         let placement = match placement {
-            Placement::Fixed(p) => Placement::Fixed(translate(p)),
+            Placement::Fixed(p) => Placement::Fixed(translate(p, frame)),
             Placement::Moving { current, previous } => Placement::Moving {
-                current: translate(current),
-                previous: translate(previous),
+                current: translate(current, frame),
+                // The moving car transform is only part of the velocity.
+                // Re-project the same sliding door or wheel at its previous
+                // local pose, unless the animation switched mesh states.
+                previous: translate(previous, prior.filter(|old| old.state == index).or(frame)),
             },
             other => other,
         };
@@ -622,6 +789,7 @@ pub struct Playback {
     background: Vec<Part>,
     cab: Vec<Instance>,
     scenery: Vec<(f64, Pose, Vec<Instance>)>,
+    signals: Vec<signals::SignalHead<Instance>>,
     cars: Vec<Option<(bool, Vec<Instance>)>>,
     timetables: HashMap<i32, [Option<ImageId>; 2]>,
 }
@@ -630,15 +798,28 @@ impl Playback {
     /// clocks, previous script values and damping while using the new
     /// page's geometry and texture IDs.
     pub fn continue_cab(&mut self, previous: &mut Self) {
-        for (new, old) in self.cab.iter_mut().zip(&mut previous.cab) {
-            if new.model.declaration == old.model.declaration {
-                std::mem::swap(&mut new.animation, &mut old.animation);
+        fn resume(current: &mut [Instance], previous: &mut [Instance]) {
+            for (new, old) in current.iter_mut().zip(previous) {
+                if Arc::ptr_eq(&new.model, &old.model)
+                    || new.model.declaration == old.model.declaration
+                {
+                    std::mem::swap(&mut new.animation, &mut old.animation);
+                }
+            }
+        }
+        resume(&mut self.cab, &mut previous.cab);
+        for (new, old) in self.cars.iter_mut().zip(&mut previous.cars) {
+            if let (Some((_, current)), Some((_, prior))) = (new, old) {
+                resume(current, prior);
             }
         }
     }
 
     pub fn background(&self, eye: Pose) -> Vec<Draw<'_>> {
         background::draw(&self.background, eye)
+    }
+    pub fn has_animated_cab(&self) -> bool {
+        !self.cab.is_empty()
     }
     pub fn cab(
         &self,
@@ -671,31 +852,36 @@ impl Playback {
     }
     #[cfg(test)]
     pub fn scenery(&self, ctx: &Inputs) -> Result<Vec<Draw<'_>>> {
-        self.scenery_in(ctx, None)
+        self.scenery_in(ctx, None, ctx.position)
     }
     pub fn scenery_in(
         &self,
         ctx: &Inputs,
         volume: Option<&openbve_render::lighting::RayVolume>,
+        camera_position: f64,
     ) -> Result<Vec<Draw<'_>>> {
         let mut draws = Vec::with_capacity(self.draw_capacity.get());
         let distance = self.viewing.metres();
         let start = self
             .scenery
-            .partition_point(|s| s.0 < ctx.position - distance);
+            .partition_point(|s| s.0 < camera_position - distance);
         for (z, pose, instances) in self
             .scenery
             .iter()
             .skip(start)
-            .take_while(|s| s.0 <= ctx.position + distance)
+            .take_while(|s| s.0 <= camera_position + distance)
         {
+            let mut host = ctx.at(*z, *pose);
+            // Ordinary scenery has no assigned section. Only train and
+            // signal instances use their corresponding live aspect.
+            host.aspect = 0;
             for instance in instances {
-                instance.append(
-                    &ctx.at(*z, *pose),
-                    Placement::Fixed(*pose),
-                    &mut draws,
-                    volume,
-                )?;
+                instance.append(&host, Placement::Fixed(*pose), &mut draws, volume)?;
+            }
+        }
+        for signal in &self.signals {
+            if (signal.z - camera_position).abs() <= distance {
+                signal.append(ctx, volume, &mut draws)?;
             }
         }
         self.draw_capacity.set(draws.len().saturating_add(2048));
@@ -737,6 +923,417 @@ impl Playback {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn returning_to_a_car_refreshes_the_over_door_display_on_its_first_frame() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path();
+        std::fs::write(path.join("extensions.cfg"), "[Car0]\nObject=body.animated")?;
+        std::fs::write(
+            path.join("body.animated"),
+            "[Object]\nStates=station.csv,map.csv\nStateFunction=If[pluginstate[90] < 2,0,1]\nRefreshRate=1",
+        )?;
+        for (name, red) in [("station", 100), ("map", 200)] {
+            std::fs::write(
+                path.join(format!("{name}.csv")),
+                format!("CreateMeshBuilder\nCube,1,1,1\nSetColor,{red},0,0"),
+            )?;
+        }
+        let consist = openbve_formats::train::read_extensions_cfg(
+            &path.join("extensions.cfg"),
+            None,
+            &crate::demo_train()?,
+        )?;
+        let mut assets = Assets::default();
+        let _atlas = assets.begin_page(Some(&consist));
+        let playback = assets.playback();
+        let base = Pose {
+            position: WorldPos64(DVec3::ZERO),
+            orientation: Orientation64::IDENTITY,
+        };
+        for (time, status, snapshot, red) in [
+            (0., 1, true, 100),
+            (0.1, 3, false, 100),
+            (100., 3, true, 200),
+        ] {
+            let mut panel = [0; 256];
+            panel[90] = status;
+            let ctx = Inputs {
+                time,
+                snapshot,
+                panel: Some(&panel),
+                ..Default::default()
+            };
+            let parts = playback.car(0, base, base, &ctx)?.context("missing car")?;
+            assert_eq!(parts.first().context("missing map")?.color[0], red);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sliding_car_door_retains_previous_local_motion_across_page_change() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path();
+        std::fs::write(path.join("extensions.cfg"), "[Car0]\nObject=body.animated")?;
+        std::fs::write(
+            path.join("body.animated"),
+            "[Object]\nStates=leaf.csv\nPosition=-1.6,2,3\nTranslateZFunction=leftdoors * -0.75",
+        )?;
+        std::fs::write(path.join("leaf.csv"), "CreateMeshBuilder\nCube,0.02,1,0.4")?;
+        let consist = openbve_formats::train::read_extensions_cfg(
+            &path.join("extensions.cfg"),
+            None,
+            &crate::demo_train()?,
+        )?;
+        let mut cache = PageCache::default();
+        let mut prior = None;
+        let at = |z| Pose {
+            position: WorldPos64(DVec3::Z * z),
+            orientation: Orientation64::IDENTITY,
+        };
+        let mut old_distance = 0.;
+        for (frame, open) in [0., 0.5, 1., 1., 0.].into_iter().enumerate() {
+            let mut assets = Assets::default();
+            assets.reuse_sources(cache, 16 << 20);
+            let _atlas = assets.begin_page(Some(&consist));
+            cache = assets.finish_sources();
+            let mut playback = assets.playback();
+            if let Some(old) = &mut prior {
+                playback.continue_cab(old);
+            }
+            let z = frame as f64;
+            let ctx = Inputs {
+                time: z * 0.1,
+                doors: [open, 0.],
+                ..Default::default()
+            };
+            let draws = playback
+                .car(0, at(z), at(z - 1.), &ctx)?
+                .context("missing door")?;
+            let Placement::Moving { current, previous } = draws[0].placement else {
+                anyhow::bail!("stationary door");
+            };
+            assert_eq!(current.position.0.z, z + 3. - open * 0.75);
+            assert_eq!(previous.position.0.z, z - 1. + 3. - old_distance);
+            old_distance = open * 0.75;
+            prior = Some(playback);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cab_and_reversed_car_are_ready_together_across_pages() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path();
+        std::fs::write(
+            path.join("extensions.cfg"),
+            "[Car0]\nObject=body.animated\nReversed=true",
+        )?;
+        std::fs::write(
+            path.join("body.animated"),
+            "[Object]\nStates=body.csv,missing.b3d\nPosition=0,0,2\n[Object]\nStates=missing.b3d",
+        )?;
+        std::fs::write(
+            path.join("body.csv"),
+            "CreateMeshBuilder\nCube,1,1,1\nLoadTexture,body.png",
+        )?;
+        std::fs::write(path.join("panel.animated"), "[Object]\nStates=cab.csv")?;
+        std::fs::write(path.join("cab.csv"), "CreateMeshBuilder\nCube,1,1,1")?;
+        image::save_buffer(
+            path.join("body.png"),
+            &[20u8, 30, 40],
+            1,
+            1,
+            image::ColorType::Rgb8,
+        )?;
+        let consist = openbve_formats::train::read_extensions_cfg(
+            &path.join("extensions.cfg"),
+            None,
+            &crate::demo_train()?,
+        )?;
+        let pose = Pose {
+            position: WorldPos64(DVec3::ZERO),
+            orientation: Orientation64::IDENTITY,
+        };
+        let mut cache = PageCache::default();
+        for page in 0..3 {
+            let mut assets = Assets::default();
+            assets.reuse_sources(cache, 16 << 20);
+            let mut atlas = assets.begin_page(Some(&consist));
+            assets.load_cab(&mut atlas, path, false)?;
+            cache = assets.finish_sources();
+            assert!(cache.exterior.is_some());
+            if page == 1 {
+                // Replay an oversized exterior where only the atlas fits.
+                cache.exterior.as_mut().context("atlas")?.images = None;
+            }
+            let images = assets.take_images();
+            let playback = assets.playback();
+            assert_eq!(playback.report.warnings.len(), 1);
+            assert!(playback.report.warnings[0].contains("2 references"));
+            let ctx = Inputs::default();
+            let cab = playback.cab(&ctx, pose, pose, None)?;
+            assert!(!cab.is_empty());
+            let body = playback.car(0, pose, pose, &ctx)?.context("missing car")?;
+            let part = body.first().context("missing car geometry")?;
+            let image = part
+                .material
+                .and_then(|m| m.day)
+                .context("missing car texture")?;
+            assert_eq!(images[image.0].rgba, [20, 30, 40, 255]);
+            let Placement::Moving { current, .. } = part.placement else {
+                anyhow::bail!("static train exterior");
+            };
+            assert_eq!(current.position.0, DVec3::Z * -2.);
+            assert!(part.meshlet.first_index < cab[0].meshlet.first_index);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_consist_displays_textured_cars_alongside_cab() -> Result<()> {
+        use openbve_formats::train::{read_extensions_cfg, read_train_dat};
+        let Some(paths) = std::env::var_os("OPENBVE_EXTERIOR_TRAINS") else {
+            return Ok(());
+        };
+        let pose = Pose {
+            position: WorldPos64(DVec3::ZERO),
+            orientation: Orientation64::IDENTITY,
+        };
+        for path in std::env::split_paths(&paths) {
+            let dat = read_train_dat(&path.join("train.dat"), None)?;
+            let consist = read_extensions_cfg(&path.join("extensions.cfg"), None, &dat)?;
+            let mut assets = Assets::default();
+            assets.reuse_sources(PageCache::default(), 4096 << 20);
+            let start = std::time::Instant::now();
+            let mut atlas = assets.begin_page(Some(&consist));
+            eprintln!(
+                "Exterior in {:?}, {} MiB source, {} MiB cached",
+                start.elapsed(),
+                assets
+                    .textures
+                    .images
+                    .iter()
+                    .map(|i| i.rgba.len())
+                    .sum::<usize>()
+                    >> 20,
+                assets.textures.current.bytes >> 20
+            );
+            assets.load_cab(&mut atlas, &path, true)?;
+            eprintln!(
+                "Consist in {:?}, {} triangles, {} images",
+                start.elapsed(),
+                atlas.indices().len() / 3,
+                assets.textures.images.len()
+            );
+            let playback = assets.playback();
+            for i in 0..consist.cars.len() {
+                let draws = playback
+                    .car(i, pose, pose, &Inputs::default())?
+                    .context("missing car")?;
+                let textured = draws
+                    .iter()
+                    .filter(|d| d.material.is_some_and(|m| m.day.is_some()))
+                    .count();
+                eprintln!("car {i}: {} draws, {textured} textured", draws.len());
+                assert!(textured > 0);
+            }
+            let cache = assets.finish_sources();
+            let count = cache
+                .exterior
+                .as_ref()
+                .context("exterior atlas")?
+                .atlas
+                .indices()
+                .len();
+            drop(assets);
+            let mut adjacent = Assets::default();
+            adjacent.reuse_sources(cache, 4096 << 20);
+            let start = std::time::Instant::now();
+            let next = adjacent.begin_page(Some(&consist));
+            eprintln!("Restored exterior in {:?}", start.elapsed());
+            assert_eq!(count, next.indices().len());
+        }
+        Ok(())
+    }
+    #[test]
+    fn installed_split_door_edges_meet_and_slide_apart_on_the_correct_side() -> Result<()> {
+        let Some(folder) = std::env::var_os("OPENBVE_SP1900_TRAIN") else {
+            return Ok(());
+        };
+        let folder = Path::new(&folder);
+        let dat = openbve_formats::train::read_train_dat(&folder.join("train.dat"), None)?;
+        let mut consist = openbve_formats::train::read_extensions_cfg(
+            &folder.join("extensions.cfg"),
+            None,
+            &dat,
+        )?;
+        consist.cars.truncate(1);
+        let mut assets = Assets::default();
+        let _atlas = assets.begin_page(Some(&consist));
+        let playback = assets.playback();
+        let pose = Pose {
+            position: WorldPos64(DVec3::ZERO),
+            orientation: Orientation64::IDENTITY,
+        };
+        let (_, instances) = playback.cars[0].as_ref().context("exterior")?;
+        for (frame, doors) in [[0., 0.], [1., 0.], [0., 0.], [0., 1.], [0., 0.]]
+            .into_iter()
+            .enumerate()
+        {
+            let ctx = Inputs {
+                time: frame as f64,
+                doors,
+                ..Default::default()
+            };
+            let mut gaps = [0.; 2];
+            let mut leaves = 0;
+            for instance in instances {
+                let Some(name) = instance
+                    .model
+                    .declaration
+                    .as_ref()
+                    .and_then(|d| d.states.first())
+                    .and_then(Option::as_deref)
+                else {
+                    continue;
+                };
+                let (side, upper) = match name.to_ascii_lowercase().as_str() {
+                    "door\\doorl_l.b3d" => (0, false),
+                    "door\\doorl_r.b3d" => (0, true),
+                    "door\\doorr_l.b3d" => (1, true),
+                    "door\\doorr_r.b3d" => (1, false),
+                    _ => continue,
+                };
+                let mut draws = Vec::new();
+                instance.append(
+                    &ctx,
+                    Placement::Moving {
+                        current: pose,
+                        previous: pose,
+                    },
+                    &mut draws,
+                    None,
+                )?;
+                let part = draws.first().context("leaf")?;
+                let Placement::Moving { current, .. } = part.placement else {
+                    anyhow::bail!("fixed door");
+                };
+                assert!(
+                    part.material
+                        .is_some_and(|m| m.day.is_some() && m.cull_back_face)
+                );
+                let edge = current.position.0.z
+                    + f64::from(if upper {
+                        part.meshlet.min.z
+                    } else {
+                        part.meshlet.max.z
+                    });
+                gaps[side] += if upper { edge } else { -edge };
+                leaves += 1;
+            }
+            eprintln!("doors {doors:?}: centre doorway gaps {gaps:?} m");
+            assert_eq!(leaves, 4);
+            for (gap, open) in gaps.into_iter().zip(doors) {
+                assert!(if open == 0. {
+                    gap.abs() < 0.001
+                } else {
+                    gap > 1.5
+                });
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn installed_route_destination_drives_over_door_map() -> Result<()> {
+        use openbve_formats::train::{read_extensions_cfg, read_train_dat};
+        use openbve_sim::{Controls, Driver, Train, World};
+        let (Some(route), Some(folder), Some(position), Some(destination)) = (
+            std::env::var_os("OPENBVE_DRM_ROUTE"),
+            std::env::var_os("OPENBVE_DRM_TRAIN"),
+            std::env::var_os("OPENBVE_DRM_POSITION"),
+            std::env::var_os("OPENBVE_DRM_DESTINATION"),
+        ) else {
+            return Ok(());
+        };
+        let route = openbve_formats::route::read_route(Path::new(&route), None, 1)?;
+        let folder = Path::new(&folder);
+        let dat = read_train_dat(&folder.join("train.dat"), None)?;
+        let mut consist = read_extensions_cfg(&folder.join("extensions.cfg"), None, &dat)?;
+        let position = position.to_string_lossy().parse::<f64>()?;
+        let train = Train::with_consist(dat, consist.clone(), position, 0.)?;
+        let mut world = World::new(&route);
+        let controls = Controls::default();
+        let id = world.add(train, Driver::Manual(controls));
+        eprintln!(
+            "Map at {position} m, destination {:?}",
+            world.destination(id)
+        );
+        assert_eq!(
+            world.destination(id),
+            Some(destination.to_string_lossy().parse()?)
+        );
+        let train = world.train(id).context("train")?;
+        consist.cars.truncate(1);
+        let mut assets = Assets::default();
+        let _atlas = assets.begin_page(Some(&consist));
+        let playback = assets.playback();
+        let mut safety = crate::safety::Safety::load(folder, train.specification())?;
+        safety.update(&route, id, train, world.signals(), controls, world.time())?;
+        let pose = Pose {
+            position: WorldPos64(DVec3::ZERO),
+            orientation: Orientation64::IDENTITY,
+        };
+        let view = crate::scene::Viewpoint {
+            ui: &crate::overlay::State::default(),
+            automatic: false,
+            zoom: 1.,
+            panel: Some(&safety.panel),
+            controls,
+            world: &world,
+            id,
+            eye: pose,
+            mode: crate::Camera::Exterior,
+            track_anchor: None,
+            alpha: 1.,
+            timetable: false,
+            wiper_speed: 0,
+        };
+        let ctx = playback
+            .inputs(&view, train, &route)
+            .car(&route, position, pose);
+        let draws = playback.car(0, pose, pose, &ctx)?.context("car")?;
+        let mut maps = Vec::new();
+        for (key, image) in &assets.textures.ids {
+            let Some(image) = image else { continue };
+            let path = key.path.replace('\\', "/").to_ascii_lowercase();
+            if path.contains("/drm/")
+                && draws
+                    .iter()
+                    .any(|d| d.material.is_some_and(|m| m.day == Some(*image)))
+            {
+                let pixels = &assets.textures.images[image.0].rgba;
+                if pixels
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .any(|px| px[3] > 0 && px[..3].iter().any(|&v| v > 127))
+                {
+                    maps.push(path.rsplit('/').next().unwrap_or_default().to_owned());
+                }
+            }
+        }
+        eprintln!(
+            "{} panel[90]={:?} panel[22]={:?} visible map textures {maps:?}",
+            safety.name(),
+            safety.panel.get(90),
+            safety.panel.get(22)
+        );
+        safety.unload()?;
+        assert!(!maps.is_empty());
+        Ok(())
+    }
+
     #[test]
     fn texture_shifts_and_timetable_follow_each_instance() -> Result<()> {
         let dir = tempfile::tempdir()?;

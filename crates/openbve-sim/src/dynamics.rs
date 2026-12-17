@@ -1,5 +1,6 @@
 //! TrainManager/Car/CarBase.cs 911–1113, 1185–1537 and Car/Axle/BVEAxle.cs.
 use super::*;
+use openbve_formats::script::Damping;
 use openbve_formats::train::{Car as CarSpec, Readhesion};
 
 #[derive(Clone, Copy, Debug)]
@@ -54,6 +55,85 @@ fn approach(x: f64, target: f64, delta: f64) -> f64 {
         (x + delta).min(target)
     } else {
         (x - delta).max(target)
+    }
+}
+
+/// CarBase.UpdateTopplingCantAndSpring, longitudinal suspension. The medium
+/// channel in C# is tracked separately and does not feed the slow channel.
+#[derive(Debug, Default)]
+pub(super) struct Pitch {
+    fast: f64,
+    medium: f64,
+    slow: f64,
+    rate: f64,
+    pub(super) angle: f64,
+}
+impl Pitch {
+    pub(super) fn update(&mut self, acceleration: f64) {
+        self.fast = approach(self.fast, acceleration, 1.8 * STEP);
+        self.medium = approach(self.medium, self.fast, 1.2 * STEP);
+        self.slow = approach(self.slow, self.fast, STEP);
+        let error = 0.03 * (self.slow - self.fast).atan() - self.angle;
+        self.rate = (self.rate + 3. * sign(error) * STEP).clamp(-error.abs(), error.abs());
+        self.angle += self.rate * STEP;
+    }
+}
+
+/// DriverBody.cs. Seat-relative angles, in radians, independent of car motion.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DriverMotion {
+    pub pitch: f64,
+    pub roll: f64,
+}
+
+#[derive(Debug)]
+pub(super) struct DriverBody {
+    initial: Damping,
+    pitch: Damping,
+    roll: Damping,
+    slow: [f64; 2],
+    fast: [f64; 2],
+    previous: DriverMotion,
+    current: DriverMotion,
+}
+impl DriverBody {
+    pub(super) fn new(initial: Damping) -> Self {
+        Self {
+            initial,
+            pitch: initial,
+            roll: initial,
+            slow: [0.; 2],
+            fast: [0.; 2],
+            previous: DriverMotion::default(),
+            current: DriverMotion::default(),
+        }
+    }
+    pub(super) fn reset(&mut self) {
+        *self = Self::new(self.initial);
+    }
+    pub(super) fn update(&mut self, acceleration: f64, speed: f64, axles: [Axle; 2]) {
+        self.previous = self.current;
+        // Mean signed curvature implements the harmonic-mean radius,
+        // including tangent axles and opposing radii on reverse curves.
+        let [front, rear] = axles.map(|a| if a.radius == 0. { 0. } else { a.radius.recip() });
+        let lateral = speed * speed * (0.5 * (front + rear));
+        self.slow[0] = approach(self.slow[0], lateral, STEP);
+        self.fast[0] = approach(self.fast[0], lateral, 10. * STEP);
+        self.slow[1] = approach(self.slow[1], acceleration, 0.25 * STEP);
+        self.fast[1] = approach(self.fast[1], acceleration, 2. * STEP);
+        let x = self.slow[0] - self.fast[0];
+        let y = self.fast[1] - self.slow[1];
+        let pitch = (0.5 * (0.1 * y * y.abs()).atan()).min(0.1);
+        let roll = 0.5 * (0.3 * x * x.abs()).atan();
+        self.current.pitch = self.pitch.update(STEP, pitch, true);
+        self.current.roll = self.roll.update(STEP, roll, true);
+    }
+    pub(super) fn sample(&self, alpha: f64) -> DriverMotion {
+        let mix = |a: f64, b: f64| a + (b - a) * alpha.clamp(0., 1.);
+        DriverMotion {
+            pitch: mix(self.previous.pitch, self.current.pitch),
+            roll: mix(self.previous.roll, self.current.roll),
+        }
     }
 }
 
@@ -204,6 +284,7 @@ pub struct Car {
     pub inverter_output: Option<InverterPoint>,
     pub brake: brakes::Brake,
     pub roll: Roll,
+    pub(super) pitch: Pitch,
     pub motor_acceleration: f64,
     pub perceived_speed: f64,
     pub slip: [bool; 2],
@@ -230,6 +311,7 @@ impl Car {
         self.limiter.countdown = 0;
         self.limiter.ceiling = f64::INFINITY;
         self.roll = Roll::default();
+        self.pitch = Pitch::default();
         self.motor_acceleration = 0.;
         self.inverter_output = None;
         self.perceived_speed = 0.;
@@ -260,6 +342,7 @@ impl Car {
             inverter: None,
             inverter_output: None,
             roll: Roll::default(),
+            pitch: Pitch::default(),
             motor_acceleration: 0.,
             perceived_speed: speed,
             slip: [false; 2],
@@ -467,4 +550,36 @@ impl Car {
         );
         next
     }
+}
+
+#[test]
+fn driver_body_matches_compiled_csharp_trace() -> Result<(), SimError> {
+    // TrainManager/Train/DriverBody.cs and OpenBveApi/Objects/Damping.cs
+    // compiled unchanged. Sample every 30 updates at 120 Hz. At one second
+    // change from traction to braking and reverse the front axle curvature.
+    let expected = [
+        (0.0004693376712967766, -0.0013713135869603725),
+        (0.009897175054940217, -0.010922540429330652),
+        (0.03634254723801218, -0.0037448991338696618),
+        (0.04381845176420112, 0.003729317840271766),
+        (0.02591030427060573, 0.01295488087784848),
+        (-0.00037586797173517887, 0.08601407110922576),
+        (-0.010535531897173373, 0.06725740116518529),
+        (-0.017419015595863823, -0.0041627911550302064),
+    ];
+    let mut body = DriverBody::new(Damping::new(6., 0.3)?);
+    for (i, (pitch, roll)) in expected.into_iter().enumerate() {
+        let a = if i < 4 { 1. } else { -1. };
+        let mut axles = [Axle::default(); 2];
+        axles[0].radius = 100. * a;
+        for _ in 0..30 {
+            body.update(a, 10., axles);
+        }
+        let current = body.sample(1.);
+        assert!((current.pitch - pitch).abs() < 1e-12);
+        assert!((current.roll - roll).abs() < 1e-12);
+    }
+    body.reset();
+    assert_eq!(body.sample(0.5), DriverMotion::default());
+    Ok(())
 }

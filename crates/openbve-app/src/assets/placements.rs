@@ -11,6 +11,7 @@ pub(super) fn populate(
     center: f64,
 ) -> Result<()> {
     let mut loaded = HashMap::new();
+    let mut signals = Vec::new();
     // The train can move all the way to the stream hold boundary. Preserve
     // the requested sight distance even there, plus one frame of travel.
     let radius = page_reserve(assets.viewing.metres()) + assets.viewing.metres() + 16.;
@@ -108,16 +109,23 @@ pub(super) fn populate(
             }
         }
         for obj in &block.objects {
-            let Object::Free {
-                rail,
-                position,
-                model,
-                pose,
-            } = obj
-            else {
-                continue;
+            let (rail, position, model, pose) = match obj {
+                Object::Free {
+                    rail,
+                    position,
+                    model,
+                    pose,
+                } => (*rail, *position, *model, pose),
+                Object::Signal {
+                    show: true,
+                    position,
+                    model,
+                    pose,
+                    ..
+                } => (RailId(0), *position, *model, pose),
+                _ => continue,
             };
-            let Some(base) = rail_pose(*rail) else {
+            let Some(base) = rail_pose(rail) else {
                 continue;
             };
             let offset = DVec3::new(pose.offset.x, pose.offset.y, position.0 - start.0);
@@ -133,8 +141,34 @@ pub(super) fn populate(
                     direction: frame.transform_vector(local.direction),
                 },
             };
-            add("freeobj", *model, 0, position.0, world);
+            if let Object::Signal {
+                compatibility,
+                section,
+                post,
+                ..
+            } = obj
+            {
+                if (position.0 - center).abs() <= radius {
+                    signals.push(signals::Request {
+                        z: position.0,
+                        pose: world,
+                        section: *section,
+                        model,
+                        compatibility: *compatibility,
+                        post: post.then(|| Pose {
+                            position: WorldPos64(
+                                base.position.0
+                                    + frame.transform_vector(DVec3::new(offset.x, 0., offset.z)),
+                            ),
+                            orientation: frame,
+                        }),
+                    });
+                }
+            } else {
+                add("freeobj", model, 0, position.0, world);
+            }
         }
     }
+    signals::place(assets, atlas, r, vfs, signals);
     Ok(())
 }

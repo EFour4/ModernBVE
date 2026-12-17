@@ -117,6 +117,7 @@ float3 diffusePath(RaytracingAccelerationStructure scene,float3 p,float3 d,float
         p+=d*asfloat(h.y)+n*0.0005;
         uint m=frame(17)+10*h.x;
         float3 emit=(word(m+2)&4u)?float3(1,1,1):rgb(word(m+7));
+        if(word(light+23)==2 && word(word(light+24)+h.x)==5) emit=1.;
         throughput*=pow(rgb(reflected(h)),2.2);
         radiance+=throughput*emit;
         throughput*=1.-emit;
@@ -135,6 +136,7 @@ void lighting(RaytracingAccelerationStructure scene,uint pixel,uint dst) {
     const uint miss=0xffffffffu;
     if (!word(frame(6)+pixel)) return;
     uint light=frame(16), g=word(light+1)+8*pixel;
+    if (word(g+3)==7u) return; // Interior uses its own lighting, no world rays.
     // The sky and fully emissive pixels have no diffuse response. Keep
     // tracing black glossy surfaces, which can still reflect their surroundings.
     float rough=asfloat(word(g+7));
@@ -173,6 +175,20 @@ void lighting(RaytracingAccelerationStructure scene,uint pixel,uint dst) {
         if (dot(lobe,n)>0.) {
             uint4 h=trace(scene,float4(p,0.0001),float4(lobe,150.),RAY_FLAG_NONE);
             glossy=reflected(h);
+            // Shade the reflected surface with its own normal and visibility.
+            if (word(light+23)==2 && h.x<word(3)) {
+                uint mat=frame(17)+10*h.x;
+                float3 normal=hitNormal(h.x,h.z,lobe);
+                float3 hit=p+lobe*asfloat(h.y)+0.0005*normal;
+                float lit=saturate(dot(normal,sun));
+                if (lit>0. && shadow(scene,hit,sun)!=miss) lit=0.;
+                float3 fill=rgb(word(light+20))*0.66;
+                float3 lamp=rgb(word(mat+7));
+                if ((word(mat+2)&4u) || word(word(light+24)+h.x)==5) lamp=1.;
+                float3 shade=saturate(sqrt(fill*fill+lit*pow(rgb(word(light+21)),2.2))+lamp);
+                uint3 c=uint3(round(rgb(glossy)*shade*255.));
+                glossy=c.x|(c.y<<8)|(c.z<<16);
+            }
             distanceBits=h.y;
         }
     }

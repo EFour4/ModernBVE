@@ -1,6 +1,9 @@
 //! The same HUD list is submitted to the swapchain and golden image path.
 //! See Overlays.HUD.cs, Timetable.cs, Menu.SingleMenu.cs.
 mod messages;
+mod options;
+mod readout;
+mod route_info;
 use crate::{
     desktop::View,
     scene::{Sources, Viewpoint},
@@ -13,6 +16,8 @@ use openbve_formats::{
     train::HandleType,
 };
 use openbve_sim::{Direction, Train};
+pub use options::Interface;
+use options::Notice;
 use std::path::{Path, PathBuf};
 
 #[derive(Default, Copy, Clone, PartialEq)]
@@ -24,6 +29,7 @@ pub enum Menu {
     Controls,
     Assign,
     Reset,
+    Quit,
     Errors,
 }
 #[derive(Default)]
@@ -32,7 +38,15 @@ pub struct State {
     pub notice: Option<(f64, String)>,
     pub boarding_complete: Option<(usize, f64)>,
     pub show_events: bool,
-    pub hide_clock: bool,
+    pub clock: bool,
+    pub show_fps: bool,
+    pub interface: Interface,
+    pub ats_debug: bool,
+    pub expert: bool,
+    pub no_culling: bool,
+    pub route_info: route_info::Mode,
+    notifications: Vec<Notice>,
+    pub readout: readout::Readout,
     pub speed: u8,
     pub gradient: u8,
     pub distance: u8,
@@ -49,6 +63,15 @@ pub struct State {
     pub commands: Vec<String>,
 }
 impl State {
+    pub fn from_settings(settings: &crate::Config) -> Self {
+        Self {
+            readout: readout::Readout::new(settings),
+            expert: settings
+                .get("simulation", "mode")
+                .is_some_and(|v| v.eq_ignore_ascii_case("expert")),
+            ..Self::default()
+        }
+    }
     pub fn paused(&self) -> bool {
         self.pause || self.menu != Menu::Hidden
     }
@@ -73,7 +96,6 @@ struct Skin {
     elements: Vec<HudElement>,
     lang: Language,
     arcade: bool,
-    original: bool,
 }
 impl Skin {
     fn read(monitor: bool) -> Result<Self> {
@@ -109,7 +131,6 @@ impl Skin {
             show_warnings: !cfg
                 .get("verbosity", "showWarningMessages")
                 .is_some_and(|v| v.eq_ignore_ascii_case("false")),
-            original: dir.ends_with("Default"),
             dir,
             elements,
             lang,
@@ -195,6 +216,7 @@ fn indicator(
 #[derive(Default)]
 pub struct Overlay {
     messages: messages::Messages,
+    route_info: route_info::Chart,
     ui: Option<Ui>,
     skin: Option<Skin>,
     instruments: crate::assets::Instruments,
@@ -277,7 +299,8 @@ impl Overlay {
         ui.scale = sources.ui_scale.resolve(dpi).fit(extent, [400, 225]);
         let size = ui.scale.extent(extent);
         let w = size[0];
-        let diagnostics_height = fps.map_or(0, |_| 22 + 18 * hud.diagnostics.len() as i32);
+        let normal = !state.ats_debug && state.interface == Interface::Normal;
+        let diagnostics_height = 22 + 18 * hud.diagnostics.len() as i32;
         let c = view.controls;
         let brake = if c.emergency {
             "EB".to_string()
@@ -299,20 +322,16 @@ impl Overlay {
             let d = stop.position.0 - t.position();
             (d >= -stop.forward.max(10.) && d < 100.).then_some((s, stop, d))
         });
-        for e in &skin.elements {
+        for e in skin.elements.iter().filter(|_| normal) {
             let mut dy = 0;
             let mut lit = false;
             let text = match e.subject.as_str() {
-                "ai" if view.automatic => "AI".into(),
-                "clock" if state.hide_clock => continue,
-                "clock" if skin.original => {
-                    shadow(ui, w - 82, 6, &clock(view.world.time()), 16, 0xffffff);
-                    continue;
-                }
-                "clock" => clock(view.world.time()),
+                "ai" if view.automatic => "A.I.".into(),
+                "clock" if state.clock => clock(view.world.time()),
+                "fps" if state.show_fps => format!("{:.0} fps", fps.unwrap_or_default()),
                 "speed" => match state.speed {
-                    1 => format!("{:.1} km/h", t.speed() * 3.6),
-                    2 => format!("{:.1} mph", t.speed() * 3.6 / 1.609344),
+                    1 => format!("{:.2} km/h", t.speed().abs() * 3.6),
+                    2 => format!("{:.2} mph", t.speed().abs() * 3.6 / 1.609344),
                     _ => continue,
                 },
                 "gradient" if state.gradient != 0 => {
@@ -320,10 +339,12 @@ impl Overlay {
                         .track
                         .follow(openbve_math::TrackDistance(t.position()), false)?
                         .pitch_per_mille;
+                    let arrow = if grade < 0. { "↘" } else { "↗" };
                     match state.gradient {
-                        1 => format!("{:.2}%", grade / 10.),
-                        2 if grade.abs() > 0.001 => format!("1 : {:.0}", 1000. / grade),
-                        _ => format!("{grade:.1}‰"),
+                        _ if grade.abs() < 0.001 => "Level".into(),
+                        1 => format!("{:.2}% {arrow}", grade.abs() / 10.),
+                        2 => format!("1 in {:.0} {arrow}", 1000. / grade.abs()),
+                        _ => format!("{:.2}‰ {arrow}", grade.abs()),
                     }
                 }
                 "distnextstation" | "distnextstation2" if state.distance != 0 => {
@@ -348,6 +369,15 @@ impl Overlay {
                     Direction::Reverse => "B",
                 }
                 .into(),
+                "locobrake" if t.loco_brake_limit() > 0 => {
+                    if c.emergency {
+                        "EB".to_owned()
+                    } else if t.loco_brake() == 0 {
+                        "N".to_owned()
+                    } else {
+                        format!("B{}", t.loco_brake())
+                    }
+                }
                 "brake" if !single => brake.clone(),
                 "power" if !single => power.clone(),
                 "single" if single => {
@@ -408,6 +438,16 @@ impl Overlay {
                             view.world.time(),
                         );
                     }
+                    state.readout.update(msgs, &skin.lang, state.elapsed);
+                    for notice in &state.notifications {
+                        if notice.expires > state.elapsed {
+                            msgs.put(
+                                notice.kind,
+                                notice.text(&skin.lang),
+                                notice.expires - state.elapsed,
+                            );
+                        }
+                    }
                     if let Some((expires, text)) = &state.notice
                         && *expires > state.elapsed
                     {
@@ -421,11 +461,7 @@ impl Overlay {
                     {
                         msgs.put(messages::Kind::Plugin, msg.clone(), 1.);
                     }
-                    let top = if e.alignment[1] == -1 {
-                        diagnostics_height
-                    } else {
-                        0
-                    };
+                    let top = 0;
                     let bottom = msgs.draw(ui, e, size, capture, top);
                     if let Some((s, stop, d)) = station {
                         let x = e.position[0] as i32;
@@ -543,7 +579,9 @@ impl Overlay {
             };
             indicator(ui, e, &skin.dir, size, &text, dy, lit);
         }
-        if state.show_events {
+        self.route_info
+            .draw(ui, state.route_info, route, t.position(), size);
+        if state.show_events && normal {
             let next = route
                 .events
                 .partition_point(|e| e.position.0 < t.position());
@@ -568,7 +606,24 @@ impl Overlay {
                 );
             }
         }
-        if let Some(fps) = fps {
+        if state.ats_debug {
+            ui.fill([0, 0, w, size[1]], 0x585858, 160);
+            ui.fill([4, 4, 166, 18], 0x599fe6, 204);
+            shadow(ui, 7, 4, "ATS Plugin Variables", 14, 0xffffff);
+            let panel = view.panel.unwrap_or_default();
+            if panel.is_empty() {
+                shadow(ui, 4, 26, "No ATS plugin variables set.", 14, 0xffffff);
+            }
+            let rows = ((size[1] - 34) / 14).max(1) as usize;
+            let columns = panel.len().div_ceil(rows).max(1) as i32;
+            let stride = (w / columns).clamp(68, 126);
+            for (i, value) in panel.iter().enumerate() {
+                let x = 4 + (i / rows) as i32 * stride;
+                let y = 24 + (i % rows) as i32 * 14;
+                shadow(ui, x, y, &format!("{i:03} : {value}"), 12, 0xffffff);
+            }
+        } else if state.interface == Interface::Debug {
+            let fps = fps.unwrap_or_default();
             ui.fill([0, 0, w, diagnostics_height], 0, 175);
             shadow(
                 ui,
@@ -586,14 +641,17 @@ impl Overlay {
                 shadow(ui, 7, 18 * (i + 1) as i32, line, 14, 0xffffff);
             }
         }
-        if view.timetable && (!embedded || state.paper) {
+        if normal && view.timetable && (!embedded || state.paper) {
             timetable(ui, route, sources, t, size, state);
         }
         if state.waiting_for_scenery {
             shadow(ui, 8, size[1] - 52, "Loading scenery…", 16, 0xffffff);
         }
         if state.pause {
-            shadow(ui, w / 2 - 32, 30, "Pause", 20, 0xffffff);
+            ui.fill([0, 0, w, size[1]], 0, 128);
+            let text = skin.lang.get("menu.pause_title").unwrap_or("Pause");
+            let width = ui.width(text, 28, false);
+            shadow(ui, (w - width) / 2, size[1] / 2 - 14, text, 28, 0xffffff);
         }
         if state.menu != Menu::Hidden {
             menu(ui, skin, state, route, t, size);
@@ -689,6 +747,7 @@ fn menu(ui: &mut Ui, skin: &Skin, s: &State, r: &Route, t: &Train, [w, h]: [i32;
             .chain(s.commands.iter().cloned())
             .collect(),
         Menu::Assign => vec!["Press a key or Esc to cancel".to_owned()],
+        Menu::Quit => vec![tr("quit_no", "No"), tr("quit_yes", "Yes")],
         Menu::Reset => vec![tr("back", "Back"), tr("reset", "Reset to defaults")],
         Menu::Jump => std::iter::once(tr("back", "Back"))
             .chain(stops(r, t).into_iter().map(|i| r.stations[i].name.clone()))
@@ -714,6 +773,11 @@ fn menu(ui: &mut Ui, skin: &Skin, s: &State, r: &Route, t: &Train, [w, h]: [i32;
     let x = (w - width) / 2;
     let y = (h - rows as i32 * step) / 2;
     ui.fill([0, 0, w, h], 0, 105);
+    if s.menu == Menu::Quit {
+        let text = tr("quit_question", "Do you really want to quit?");
+        let tw = ui.width(&text, 20, false);
+        shadow(ui, (w - tw) / 2, y - 44, &text, 20, 0xffffff);
+    }
     ui.fill([x, y - 12, width, rows as i32 * step + 24], 0, 180);
     ui.push([x, y, width, h]);
     for (i, label) in labels.iter().skip(start).take(rows).enumerate() {

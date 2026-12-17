@@ -9,7 +9,7 @@ fn store4(i:u32,v:vec4f){
 }
 // Match the ray pass exactly. Skipped pixels have no current ray record.
 fn valid(i:u32)->bool {
-    return data[frame(6)+i]!=0 && light(15)==0 &&
+    return data[frame(6)+i]!=0 && light(15)==0 && finish(i)!=7u &&
         ((data[frame(4)+i]&0xffffffu)!=0u || roughness(i)<0.45);
 }
 
@@ -30,6 +30,10 @@ fn irradiance(i:u32)->vec3f {
         // their ambient level as a floor, without double lighting sky hits.
         let bounce=bitcast<vec3f>(vec3u(data[r+2],data[r+3],data[r+4]));
         let lit=pow(pow(direct_color(),vec3f(2.2))*direct+bounce,vec3f(1./2.2));
+        if modern() {
+            let fill=sky_light()*0.40;
+            return sqrt(fill*fill+bounce*0.87+direct_color()*direct_color()*direct);
+        }
         if route_light() {return max(lit,diffuse_light(0.,0.,vec3f(0.)));}
         return lit;
     }
@@ -45,12 +49,20 @@ fn irradiance(i:u32)->vec3f {
         if route_light() {fill=0.08*unpack4x8unorm(light(20)).rgb;}
         indirect=unpack4x8unorm(data[r+2]).rgb*(fill+0.15*direct_color()*lit);
     }
+    if modern() {
+        let ambient=sky_light()*(0.40+0.58*ao);
+        return sqrt(ambient*ambient+direct_color()*direct_color()*direct+indirect*1.25);
+    }
     return diffuse_light(ao,direct,indirect);
 }
 fn specular(i:u32)->vec3f {
     if !valid(i) {return vec3f(0.);}
     let r=light(17)+6*i;
     let rough=roughness(i);
+    if modern() && rough<0.45 {
+        if data[r+5]==MISS {return environment_light(i);}
+        return unpack4x8unorm(data[r+5]).rgb;
+    }
     if rough<0.45 && data[r+5]!=MISS {
         let fresnel=0.04+0.96*pow(1.-saturate(dot(normal(i),-normalize(position(i)))),5.);
         var reflected=unpack4x8unorm(data[r+5]).rgb;
@@ -58,6 +70,14 @@ fn specular(i:u32)->vec3f {
         return reflected*fresnel*(1.-rough/0.45);
     }
     return vec3f(0.);
+}
+
+fn shade_surface(i:u32,base:vec3f,irr:vec3f)->vec3f {
+    if finish(i)==7u {return base*authored(i);}
+    if !modern() || !valid(i) { return irr*base+specular(i); }
+    let r=light(17)+6*i;
+    let vis=0.5*(select(0.,1.,data[r]==MISS)+select(0.,1.,data[r+1]==MISS));
+    return modern_surface(i,base,irr,specular(i),vis);
 }
 
 // Input to Streamline. Leave albedo in frame(4) for the material guides.
@@ -69,7 +89,7 @@ fn noisy(@builtin(global_invocation_id) id:vec3u) {
     let i=id.x+id.y*data[1];
     let dst=light(18)+4*i;
     let base=albedo(i);
-    let lit=irradiance(i)*base.rgb+specular(i)+unpack4x8unorm(data[light(19)+i]).rgb;
+    let lit=shade_surface(i,base.rgb,irradiance(i))+unpack4x8unorm(data[light(19)+i]).rgb;
     let c=select(vec3f(148.,197.,237.)/255.,lit,base.a>0.);
     let linear=select(pow((c+0.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(0.04045));
     data[dst]=bitcast<u32>(linear.x);
@@ -190,7 +210,7 @@ fn wavelet_two(@builtin(global_invocation_id) id:vec3u){
     if id.x>=data[1] || id.y>=data[2] {return;}
     let i=id.x+data[1]*id.y;
     let base=albedo(i);
-    let lit=wavelet(id.xy,i,2)*base.rgb+specular(i);
+    let lit=shade_surface(i,base.rgb,wavelet(id.xy,i,2));
     // No later pass needs the albedo. Keep the original quantization
     // boundary for the final additive emission composite.
     let shaded=unpack4x8unorm(pack4x8unorm(vec4f(lit,base.a)));

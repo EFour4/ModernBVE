@@ -1,6 +1,7 @@
 //! Keyboard defaults from assets/Controls/Default.controls. Keep security
 //! switches latched until release, as in ProcessControls.Digital.cs.
 
+use crate::engine::camera::Motion;
 use crate::{Action, Camera};
 use openbve_plugin_host::Horn;
 use winit::keyboard::{KeyCode, ModifiersState};
@@ -9,6 +10,10 @@ use winit::keyboard::{KeyCode, ModifiersState};
 pub(super) enum Command {
     Drive(Action),
     ToggleHud,
+    Fps,
+    Ats,
+    Backface,
+    RouteInfo,
     Quit,
     Fullscreen,
     Clock,
@@ -34,6 +39,8 @@ fn digital(name: &str, single: bool, repeat: bool) -> Option<Command> {
         "POWER_DECREASE" if !single => Drive(Action::PowerDown),
         "BRAKE_DECREASE" => Drive(Action::BrakeDown),
         "BRAKE_INCREASE" => Drive(Action::BrakeUp),
+        "LOCOBRAKE_INCREASE" => Drive(Action::LocoBrake(1)),
+        "LOCOBRAKE_DECREASE" => Drive(Action::LocoBrake(-1)),
         "SINGLE_POWER" if single => Drive(Action::PowerUp),
         "SINGLE_NEUTRAL" if single => Drive(Action::Neutral),
         "SINGLE_BRAKE" if single => Drive(Action::BrakeUp),
@@ -61,6 +68,7 @@ fn digital(name: &str, single: bool, repeat: bool) -> Option<Command> {
         "CAMERA_HEADOUT_LEFT" => Drive(Action::HeadOut(-1)),
         "CAMERA_HEADOUT_RIGHT" => Drive(Action::HeadOut(1)),
         "CAMERA_RESTRICTION" => Drive(Action::CameraRestriction),
+        "ACCESS_PERMISSIVE_SECTION" => Drive(Action::ContactSignaller),
         "ACCESSIBILITY_CURRENT_SPEED" => Drive(Action::ReadSpeed),
         "ACCESSIBILITY_NEXT_SIGNAL" => Drive(Action::ReadSignal),
         "ACCESSIBILITY_NEXT_STATION" => Drive(Action::ReadStation),
@@ -80,7 +88,9 @@ fn digital(name: &str, single: bool, repeat: bool) -> Option<Command> {
         "TIMETABLE_TOGGLE" => Drive(Action::ToggleTimetable),
         "MISC_INTERFACE" => ToggleHud,
         "MISC_FULLSCREEN" => Command::Fullscreen,
-        "MISC_FPS" | "DEBUG_ATS" => ToggleHud,
+        "MISC_FPS" => Command::Fps,
+        "DEBUG_ATS" => Command::Ats,
+        "MISC_BACKFACE" => Command::Backface,
         "MISC_CLOCK" => Command::Clock,
         "MISC_SPEED" => Command::Speed,
         "MISC_GRADIENT" => Command::Gradient,
@@ -91,7 +101,7 @@ fn digital(name: &str, single: bool, repeat: bool) -> Option<Command> {
         "MENU_UP" => Command::Menu(KeyCode::ArrowUp),
         "MENU_DOWN" => Command::Menu(KeyCode::ArrowDown),
         "MENU_ENTER" => Command::Menu(KeyCode::Enter),
-        "ROUTE_INFORMATION" => Command::Menu(KeyCode::F9),
+        "ROUTE_INFORMATION" => Command::RouteInfo,
         "CAMERA_POI_PREVIOUS" => Drive(Action::PreviousPoint),
         "MISC_QUIT" => Quit,
         _ => return None,
@@ -162,6 +172,7 @@ impl Mode {
             Self::Paused => matches!(
                 command,
                 Command::Menu(Pause | Escape | F9)
+                    | Command::RouteInfo
                     | Command::Fullscreen
                     | Quit
                     | Drive(Action::ToggleMute)
@@ -177,6 +188,8 @@ pub(super) struct Bindings {
     pub single: bool,
     pub config: Option<openbve_formats::interface::Controls>,
     held: std::collections::HashMap<KeyCode, usize>,
+    camera_keys: std::collections::HashMap<KeyCode, Action>,
+    camera_pad: Motion,
     keys: u64,
     pad_keys: u64,
     blocked: u64,
@@ -211,6 +224,17 @@ fn release(index: usize) -> Command {
     })
 }
 impl Bindings {
+    pub fn camera_motion(&self) -> Motion {
+        let mut motion = self.camera_pad;
+        for &action in self.camera_keys.values() {
+            motion.include(action, 1.);
+        }
+        motion
+    }
+    pub fn stop_camera(&mut self) {
+        self.camera_keys.clear();
+        self.camera_pad = Motion::default();
+    }
     fn update_latches(&mut self, keys: u64, driving: bool) {
         // Keep sending existing releases. A button first pressed in a
         // menu must be released before it can operate the train.
@@ -220,8 +244,17 @@ impl Bindings {
         }
         self.pad_keys = keys & !self.blocked;
     }
-    pub fn sample(&mut self, buttons: u16, axes: [f32; 6], camera: Camera) -> Vec<Command> {
+    #[cfg(test)]
+    fn sample(&mut self, buttons: u16, axes: [f32; 6], camera: Camera) -> Vec<Command> {
+        self.sample_devices(&[Some((buttons, axes))], camera)
+    }
+    pub fn sample_devices(
+        &mut self,
+        pads: &[Option<(u16, [f32; 6])>],
+        camera: Camera,
+    ) -> Vec<Command> {
         use openbve_formats::interface::ControlInput;
+        self.camera_pad = Motion::default();
         if self.disabled {
             return Vec::new();
         }
@@ -240,9 +273,18 @@ impl Bindings {
             else {
                 continue;
             };
-            if device != "0" && !device.eq_ignore_ascii_case("xinput") {
+            let slot = if device.eq_ignore_ascii_case("xinput") {
+                0
+            } else if let Ok(slot) = device.parse::<usize>() {
+                slot
+            } else {
                 continue;
-            }
+            };
+            let (buttons, axes) = pads
+                .get(slot)
+                .copied()
+                .flatten()
+                .unwrap_or((0, [f32::NAN; 6]));
             let Ok(n) = usize::try_from(*element) else {
                 continue;
             };
@@ -259,6 +301,11 @@ impl Bindings {
                 let v = directed.signum()
                     * ((directed.abs() - threshold) / (1. - threshold)).clamp(0., 1.);
                 let scaler = |x: f32| (x * 32767.).round_ties_even() as i16;
+                if let Some(Drive(action)) = digital(&binding.command, self.single, false)
+                    && self.camera_pad.include(action, f64::from(v.max(0.)))
+                {
+                    continue;
+                }
                 let action = match binding.command.as_str() {
                     "POWER_FULLAXIS" if !self.single => {
                         Some(Action::PowerAxis(scaler((v + 1.) * 0.5)))
@@ -295,6 +342,12 @@ impl Bindings {
                 continue;
             }
             active.push(row);
+            if self.mode == Mode::Driving
+                && let Some(Drive(action)) = digital(&binding.command, self.single, false)
+                && self.camera_pad.include(action, 1.)
+            {
+                continue;
+            }
             if let Some(k) = latch(&binding.command) {
                 keys |= 1 << k;
             } else if !self.active.contains(&row)
@@ -305,6 +358,7 @@ impl Bindings {
             }
         }
         if !mapped {
+            let buttons = pads.first().copied().flatten().unwrap_or_default().0;
             return self.gamepad(buttons, camera).collect();
         }
         self.active = active;
@@ -338,6 +392,7 @@ impl Bindings {
     pub fn keyboard(&mut self, code: KeyCode, down: bool, repeat: bool) -> Option<Command> {
         use openbve_formats::interface::ControlInput;
         if !down {
+            self.camera_keys.remove(&code);
             let index = self.held.remove(&code)?;
             let prev = self.security();
             if !self.held.values().any(|&i| i == index) {
@@ -364,27 +419,21 @@ impl Bindings {
                 continue;
             }
             assigned = true;
+            // Default.controls assigns RouteInformation twice. Retain the
+            // ModernBVE F9 load log alongside the upstream F8 cycling map.
+            if code == KeyCode::F9 && mods == 0 && b.command == "ROUTE_INFORMATION" && !repeat {
+                return Some(Command::Menu(KeyCode::F9));
+            }
             if self.mode == Mode::Driving
-                && let Some((camera, timetable)) = self.view
+                && let Some((camera, _)) = self.view
             {
                 // Preserve the contextual shortcuts only for the default assignments.
                 use KeyCode::*;
                 match (code, mods, b.command.as_str()) {
-                    (F3, 0, "CAMERA_TRACK") if !repeat => {
-                        return Some(Drive(if camera == Camera::Cab {
-                            Action::ToggleTimetable
-                        } else {
-                            Action::FlyBy
-                        }));
-                    }
-                    (F4, 0, "CAMERA_FLYBY") if timetable => return Some(Drive(Action::Scroll(46))),
-                    (F4, 0, "CAMERA_FLYBY") if !repeat => {
-                        return Some(Drive(Action::PointOfInterest));
-                    }
-                    (PageUp, 0, "SECURITY_C1") if camera != Camera::Cab => {
+                    (PageUp, 0, "SECURITY_C1") if camera == Camera::Exterior => {
                         return Some(Drive(Action::Car(-1)));
                     }
-                    (PageDown, 0, "SECURITY_C2") if camera != Camera::Cab => {
+                    (PageDown, 0, "SECURITY_C2") if camera == Camera::Exterior => {
                         return Some(Drive(Action::Car(1)));
                     }
                     _ => {}
@@ -406,6 +455,16 @@ impl Bindings {
             if let Some(cmd) = digital(&b.command, self.single, repeat)
                 && self.mode.allows(cmd)
             {
+                if let Drive(
+                    action
+                    @ (Action::Move(_) | Action::Roll(_) | Action::Pan(..) | Action::Zoom(_)),
+                ) = cmd
+                {
+                    if !repeat {
+                        self.camera_keys.insert(code, action);
+                    }
+                    return None;
+                }
                 return Some(cmd);
             }
         }
@@ -492,6 +551,7 @@ impl Bindings {
     }
 
     pub fn release_all(&mut self) -> impl Iterator<Item = Command> + use<> {
+        self.stop_camera();
         let previous = self.security();
         self.keys = 0;
         self.buttons = 0;
@@ -530,10 +590,74 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn single_handle_z_and_q_traverse_neutral() {
+        let mut input = Bindings {
+            single: true,
+            ..Bindings::default()
+        };
+        let mut c = openbve_sim::Controls {
+            emergency: true,
+            brake: 8,
+            ..Default::default()
+        };
+        for (key, count, expected) in [
+            (KeyZ, 1, (0, 8)),
+            (KeyZ, 7, (0, 1)),
+            (KeyZ, 1, (0, 0)),
+            (KeyZ, 5, (4, 0)),
+            (KeyQ, 1, (3, 0)),
+            (KeyA, 1, (2, 0)),
+            (KeyQ, 2, (0, 0)),
+            (KeyQ, 10, (0, 8)),
+            (KeyA, 9, (0, 0)),
+        ] {
+            for step in 0..count {
+                let Some(Drive(action)) = input.keyboard(key, true, step > 0) else {
+                    unreachable!()
+                };
+                crate::engine::step_single(&mut c, action, 4, 8);
+            }
+            assert!(!c.emergency);
+            assert_eq!((c.power, c.brake), expected);
+            input.keyboard(key, false, false);
+        }
+    }
+
+    #[test]
+    fn default_dispatch_gaps() -> anyhow::Result<()> {
+        let config = openbve_formats::interface::Controls::read(
+            &crate::ui::asset().join("Controls/Default.controls"),
+        )?;
+        let mut missing = std::collections::BTreeSet::new();
+        for b in &config.bindings {
+            if digital(&b.command, false, false).is_none()
+                && digital(&b.command, true, false).is_none()
+                && latch(&b.command).is_none()
+            {
+                missing.insert(b.command.as_str());
+            }
+        }
+        assert_eq!(
+            missing.into_iter().collect::<Vec<_>>(),
+            [
+                "CYLINDER_COCKS",
+                "DRIVER_SUPERVISION",
+                "PLAY_MIC_SOUNDS",
+                "SWITCH_MENU",
+                "UNCOUPLE_FRONT",
+                "UNCOUPLE_REAR"
+            ]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn default_controls_follow_reference_and_repeat_only_notches() {
         let mut input = Bindings::default();
         for (key, action) in [
             (KeyZ, Action::PowerUp),
+            (BracketRight, Action::LocoBrake(1)),
+            (BracketLeft, Action::LocoBrake(-1)),
             (KeyA, Action::PowerDown),
             (Period, Action::BrakeUp),
             (Comma, Action::BrakeDown),
@@ -571,6 +695,27 @@ mod tests {
     }
 
     #[test]
+    fn camera_keys_stay_down_independently_of_repeat_and_release() {
+        let mut input = Bindings::default();
+        input.keyboard(ArrowRight, true, false);
+        input.keyboard(ArrowRight, true, true);
+        input.keyboard(Numpad9, true, false);
+        assert_eq!(input.camera_motion().yaw, 1.);
+        assert_eq!(input.camera_motion().translation.z, 1.);
+        input.keyboard(ArrowRight, false, false);
+        assert_eq!(input.camera_motion().yaw, 0.);
+        assert_eq!(input.camera_motion().translation.z, 1.);
+        input.release_all().for_each(drop);
+        assert_eq!(input.camera_motion().translation.z, 0.);
+        input.modifiers = ModifiersState::CONTROL;
+        assert_eq!(
+            input.keyboard(ArrowRight, true, false),
+            Some(Drive(Action::HeadOut(1)))
+        );
+        assert_eq!(input.camera_motion().yaw, 0.);
+    }
+
+    #[test]
     fn context_hotkeys_keep_defaults_but_honor_reassignments() -> anyhow::Result<()> {
         let mut input = Bindings {
             view: Some((Camera::Cab, false)),
@@ -578,13 +723,10 @@ mod tests {
         };
         assert_eq!(
             input.keyboard(F3, true, false),
-            Some(Drive(Action::ToggleTimetable))
+            Some(Drive(Action::Camera(Camera::Track)))
         );
         input.view = Some((Camera::Exterior, true));
-        assert_eq!(
-            input.keyboard(F4, true, false),
-            Some(Drive(Action::Scroll(46)))
-        );
+        assert_eq!(input.keyboard(F4, true, false), Some(Drive(Action::FlyBy)));
         assert_eq!(
             input.keyboard(PageDown, true, false),
             Some(Drive(Action::Car(1)))
@@ -737,6 +879,26 @@ mod tests {
     }
 
     #[test]
+    fn joystick_slot_capture_and_disconnect_release_only_its_binding() -> anyhow::Result<()> {
+        let config =
+            openbve_formats::interface::Controls::parse("SECURITY_A2, joystick, 1, button, 0, 0")?;
+        let mut b = Bindings {
+            config: Some(config),
+            ..Default::default()
+        };
+        let pressed = Some((0x1000, [0.; 6]));
+        assert!(b.sample_devices(&[pressed, None], Camera::Cab).is_empty());
+        assert_eq!(
+            b.sample_devices(&[None, pressed], Camera::Cab),
+            [Drive(Action::Key(2, true))]
+        );
+        assert_eq!(
+            b.sample_devices(&[pressed, None], Camera::Cab),
+            [Drive(Action::Key(2, false))]
+        );
+        Ok(())
+    }
+    #[test]
     fn xinput_injection_respects_controls_edges_axes_hats_and_disconnect() -> anyhow::Result<()> {
         let config = openbve_formats::interface::Controls::parse(
             "SECURITY_A2, joystick, 0, button, 0, 0\nBRAKE_INCREASE, joystick, 0, axis, 1, -1, 0\nREVERSER_FORWARD, joystick, 0, hat, 0, 1, 0\nSECURITY_A2, keyboard, Delete, 0",
@@ -768,6 +930,31 @@ mod tests {
         assert!(b.sample(0xffff, axes, Camera::Cab).is_empty());
         Ok(())
     }
+    #[test]
+    fn display_commands_have_distinct_bindings_and_do_not_repeat() {
+        let mut b = Bindings::default();
+        for (key, expected) in [
+            (F8, Command::RouteInfo),
+            (F9, Command::Menu(F9)),
+            (F10, ToggleHud),
+            (F11, Command::Backface),
+        ] {
+            assert_eq!(b.keyboard(key, true, false), Some(expected));
+            assert_eq!(b.keyboard(key, true, true), None);
+        }
+        b.modifiers = ModifiersState::CONTROL;
+        for (key, expected) in [
+            (KeyJ, Command::Fast),
+            (KeyC, Command::Clock),
+            (KeyX, Command::Fps),
+            (F10, Command::Ats),
+            (KeyQ, Command::Quit),
+        ] {
+            assert_eq!(b.keyboard(key, true, false), Some(expected));
+            assert_eq!(b.keyboard(key, true, true), None);
+        }
+    }
+
     #[test]
     fn virtual_keys_wiper_and_modified_keys_balance_press_and_release() {
         let mut b = Bindings::default();

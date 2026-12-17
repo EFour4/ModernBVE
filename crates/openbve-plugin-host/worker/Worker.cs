@@ -156,7 +156,7 @@ internal sealed class Worker
         }
         finally { nested?.Report(); }
         panel = props.Panel ?? new int[0];
-        if (panel.Length > (Limit - 5 - 28 - sounds.Length * 4) / 4)
+        if (panel.Length > (Limit - 5 - 29 - sounds.Length * 4) / 4)
             throw new InvalidDataException("Panel exceeds frame limit");
     }
 
@@ -253,6 +253,7 @@ internal sealed class Worker
             w.Write(sounds[i]);
             if (sounds[i] == 1) sounds[i] = 2;
         }
+        w.Write(data.DisableTimeAcceleration);
     }
 
     private SoundHandle Play(int index, double volume, double pitch, bool looped)

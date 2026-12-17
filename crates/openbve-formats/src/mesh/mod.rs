@@ -21,6 +21,29 @@ pub use x::{parse_x, parse_x_with_encoding};
 
 type Result<T> = std::result::Result<T, FormatError>;
 
+impl StaticMesh32 {
+    /// Object.CsvB3d/Plugin.NewParser.cs:276 and OpenBveApi MeshBuilder.cs:89.
+    /// This runs on the loaded prototype, before the renderer deduplicates
+    /// identical images. Keep explicit flags when the option is off.
+    pub fn apply_legacy_lighting(&mut self, source: &Path, enabled: bool) {
+        if !enabled
+            || !source
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("csv") || e.eq_ignore_ascii_case("b3d"))
+        {
+            return;
+        }
+        for batch in &mut self.batches {
+            let m = &mut batch.material;
+            if m.daytime.as_deref().is_some_and(|s| !s.trim().is_empty())
+                && m.nighttime.as_deref().is_some_and(|s| !s.trim().is_empty())
+            {
+                m.disable_lighting = true;
+            }
+        }
+    }
+}
+
 pub fn read_mesh(path: &Path) -> Result<StaticMesh32> {
     read_mesh_with_encoding(path, None)
 }

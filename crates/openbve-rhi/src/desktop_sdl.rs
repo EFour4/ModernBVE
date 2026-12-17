@@ -39,7 +39,7 @@ impl StereoOutput {
 struct Controllers {
     events: EventPump,
     subsystem: GameControllerSubsystem,
-    active: Option<GameController>,
+    active: Vec<GameController>,
 }
 
 impl Controllers {
@@ -48,21 +48,28 @@ impl Controllers {
         Some(Self {
             events: sdl.event_pump().ok()?,
             subsystem: sdl.game_controller().ok()?,
-            active: None,
+            active: Vec::new(),
         })
     }
 
-    fn poll(&mut self) -> Option<(u16, [f32; 6])> {
+    fn poll(&mut self) -> [Option<(u16, [f32; 6])>; 4] {
         // Drain hotplug events so the list of joysticks stays up to date.
         self.events.poll_iter().for_each(drop);
         self.subsystem.update();
-        if !self.active.as_ref().is_some_and(GameController::attached) {
-            self.active = (0..self.subsystem.num_joysticks().ok()?)
+        let count = self.subsystem.num_joysticks().unwrap_or_default();
+        if self.active.len() != (count as usize).min(4) || self.active.iter().any(|p| !p.attached())
+        {
+            self.active = (0..count)
                 .filter(|&i| self.subsystem.is_game_controller(i))
-                .find_map(|i| self.subsystem.open(i).ok());
+                .filter_map(|i| self.subsystem.open(i).ok())
+                .take(4)
+                .collect();
         }
-        let pad = self.active.as_ref()?;
-        Some(packet(|b| pad.button(b), |a| pad.axis(a)))
+        std::array::from_fn(|index| {
+            self.active
+                .get(index)
+                .map(|pad| packet(|b| pad.button(b), |a| pad.axis(a)))
+        })
     }
 }
 
@@ -106,10 +113,18 @@ fn packet(pressed: impl Fn(Button) -> bool, axis: impl Fn(Axis) -> i16) -> (u16,
 }
 
 pub fn controller_state() -> Option<(u16, [f32; 6])> {
+    controller_states()[0]
+}
+
+pub fn controller_states() -> [Option<(u16, [f32; 6])>; 4] {
     thread_local! {
         static PADS: RefCell<Option<Controllers>> = RefCell::new(Controllers::open());
     }
-    PADS.with(|pads| pads.borrow_mut().as_mut()?.poll())
+    PADS.with(|pads| {
+        pads.borrow_mut()
+            .as_mut()
+            .map_or([None; 4], Controllers::poll)
+    })
 }
 
 #[cfg(test)]

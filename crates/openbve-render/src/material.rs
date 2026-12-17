@@ -2,13 +2,7 @@
 //! applies the exact RGB key before LibRender2/Textures/TextureManager.cs:792–814
 //! uploads the level-zero image and generates mips. Keep keyed alpha intact
 //! and store premultiplied color so hardware filtering never mixes hidden RGB.
-use crate::{
-    Draw,
-    RenderError::Invalid,
-    Surface,
-    frame::Result,
-    texture::{Compression, mips},
-};
+use crate::{Draw, RenderError::Invalid, Surface, frame::Result, texture::mips};
 use openbve_formats::{BlendMode, GlowAttenuation, Material, RawImageRgba8, TransparencyClass};
 use openbve_rhi::{BufferKind, Device, Shader, TextureArray};
 use std::collections::VecDeque;
@@ -33,6 +27,7 @@ pub struct MaterialState {
     pub night_blend: f32,
     /// Microfacet width for traced and screen-space reflections.
     pub roughness: f32,
+    pub(crate) finish: Finish,
     /// Legacy AddFace hides the reverse side. AddFace2 keeps both.
     pub cull_back_face: bool,
     glow: f32,
@@ -41,6 +36,137 @@ pub struct MaterialState {
     additive: bool,
     cross_fade: bool,
     no_shadow: bool,
+}
+
+/// Hints for modern lighting only. Do not change the texture, its sampling
+/// flags, alpha test, source geometry or the original day/night blend.
+#[repr(u32)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Finish {
+    Matte,
+    Protected,
+    Steel,
+    Glass,
+    Masonry,
+    Fixture,
+    Metal,
+}
+impl Finish {
+    fn infer(m: &Material) -> Self {
+        let name = m
+            .daytime
+            .as_deref()
+            .or(m.nighttime.as_deref())
+            .unwrap_or_default()
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
+        let has = |words: &[&str]| {
+            name.split(|c: char| !c.is_alphabetic())
+                .any(|word| words.contains(&word))
+        };
+        if m.transparent_color.is_some()
+            || m.transparency_texture.is_some()
+            || m.glow_half_distance != 0
+            || has(&[
+                "ats",
+                "signal",
+                "sign",
+                "led",
+                "timetable",
+                "panel",
+                "tims",
+                "speedometer",
+                "hmi",
+                "decal",
+                "lampred",
+                "stop",
+                "indicator",
+                "screen",
+            ])
+        {
+            return Self::Protected;
+        }
+        if has(&[
+            "light",
+            "lamp",
+            "lights",
+            "fluorescent",
+            "luminaire",
+            "照明",
+            "燈",
+        ]) && !has(&["wall", "base", "pole", "post", "box"])
+        {
+            return Self::Fixture;
+        }
+        if m.emissive_enabled
+            || m.disable_lighting
+            || m.blend == BlendMode::Additive
+            || m.nighttime.is_some()
+        {
+            return Self::Protected;
+        }
+        if m.specular_enabled && m.specular != [0; 3] {
+            return Self::Matte;
+        }
+        if has(&["iron", "railhead", "railtop", "railsteel", "レール", "鋼軌"])
+            || matches!(name.split('.').next(), Some("rail" | "rails"))
+        {
+            return Self::Steel;
+        }
+        if has(&["glass", "window", "windows", "ガラス", "玻璃"]) {
+            return Self::Glass;
+        }
+        if has(&[
+            "steel",
+            "metal",
+            "chrome",
+            "aluminium",
+            "aluminum",
+            "stainless",
+        ]) {
+            return Self::Metal;
+        }
+        if has(&[
+            "concrete",
+            "asphalt",
+            "platform",
+            "cement",
+            "paving",
+            "pavement",
+            "tile",
+            "tiles",
+            "コンクリート",
+            "月台",
+        ]) {
+            return Self::Masonry;
+        }
+        Self::Matte
+    }
+}
+
+#[test]
+fn legacy_finish_hints_respect_overlays_and_authored_materials() {
+    for (name, expected) in [
+        ("Rail/iron_dark.bmp", Finish::Steel),
+        ("Rail/rail_fst_base_dark.bmp", Finish::Matte),
+        ("light_wall.bmp", Finish::Matte),
+        ("light1.bmp", Finish::Fixture),
+        ("signal_light.bmp", Finish::Protected),
+        ("panel_glass.png", Finish::Protected),
+        ("glass2.bmp", Finish::Glass),
+        ("platform.dds", Finish::Masonry),
+        ("railway.png", Finish::Matte),
+    ] {
+        let mut m = Material {
+            daytime: Some(name.into()),
+            ..Default::default()
+        };
+        assert_eq!(Finish::infer(&m), expected);
+        m.transparent_color = Some([0, 0, 255]);
+        assert_eq!(Finish::infer(&m), Finish::Protected);
+    }
 }
 
 impl MaterialState {
@@ -96,6 +222,7 @@ impl MaterialState {
             texture_override: None,
             night_blend: 0.,
             roughness: Self::surface_roughness(material),
+            finish: Finish::infer(material),
             // Signed half-distance encodes the exponent in Glow.GetDistanceFactor.
             cull_back_face: false,
             glow: match material.glow_attenuation {
@@ -626,12 +753,14 @@ fn fill_array(array: &mut TextureArray, job: Vec<RawImageRgba8>) -> Result<()> {
     Ok(())
 }
 
-// Select the highest native mip that fits. Generate the chain against the
-// original coverage and RGB mask before dropping any levels. Reuse the
-// filtered mip tail when an array needs no padding.
+// LibRender2/Textures/TextureManager.cs:792–814 keeps the original
+// dimensions before mip generation. A budgeted layer may constrain a
+// single axis, for example a train-side panorama in a short array.
 fn resident_levels(image: RawImageRgba8, width: u32, height: u32) -> Result<Vec<RawImageRgba8>> {
-    let image = if image.width > width || image.height > height {
-        let mut levels = mips::levels(image, Compression::Bc7)?;
+    let image = if (image.width > width) != (image.height > height) {
+        mips::fit_layer(&image, width, height)?
+    } else if image.width > width {
+        let mut levels = mips::rgba_levels(image)?;
         let index = levels
             .iter()
             .position(|level| level.width <= width && level.height <= height)
@@ -643,10 +772,7 @@ fn resident_levels(image: RawImageRgba8, width: u32, height: u32) -> Result<Vec<
     } else {
         image
     };
-    Ok(mips::levels(
-        expand(image, width, height),
-        Compression::Bc7,
-    )?)
+    Ok(mips::rgba_levels(expand(image, width, height))?)
 }
 
 // Array layers require equal extents. Expand smaller images by replicating
@@ -695,6 +821,21 @@ fn expand(image: RawImageRgba8, width: u32, height: u32) -> RawImageRgba8 {
 mod tests {
     use super::*;
     #[test]
+    fn pinned_cab_base_survives_page_pressure_byte_for_byte() -> Result<()> {
+        let image = RawImageRgba8 {
+            width: 22,
+            height: 480,
+            rgba: (0..22 * 480)
+                .flat_map(|p| [p as u8, (p / 22) as u8, 19, 255])
+                .collect(),
+            transparency: TransparencyClass::Opaque,
+        };
+        let (arrays, _, _) = prepare(vec![image.clone()], 4096, 65536, &[ImageId(0)])?;
+        assert_eq!([arrays[0].width, arrays[0].height], [22, 480]);
+        assert_eq!(arrays[0].rgba[..image.rgba.len()], image.rgba);
+        Ok(())
+    }
+    #[test]
     fn full_budget_retry_preserves_reflections_for_pinned_windows() -> Result<()> {
         let image = RawImageRgba8 {
             width: 256,
@@ -737,6 +878,30 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn narrow_array_dimension_keeps_strokes_on_the_other_axis() -> Result<()> {
+        // A wide train-side sign can fit at full width but be constrained
+        // by the height of its texture array. Keep single-column strokes.
+        let gold = [240, 180, 0, 255];
+        let blue = [0, 32, 80, 255];
+        let row = [gold, blue].concat();
+        let horizontal = RawImageRgba8 {
+            width: 2,
+            height: 3,
+            rgba: row.repeat(3),
+            transparency: TransparencyClass::Opaque,
+        };
+        let vertical = RawImageRgba8 {
+            width: 3,
+            height: 2,
+            rgba: [gold.repeat(3), blue.repeat(3)].concat(),
+            transparency: TransparencyClass::Opaque,
+        };
+        assert_eq!(resident_levels(horizontal, 2, 1)?[0].rgba, row);
+        assert_eq!(resident_levels(vertical, 1, 2)?[0].rgba, row);
+        Ok(())
     }
 
     #[test]

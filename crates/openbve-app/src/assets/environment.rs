@@ -9,9 +9,16 @@ use openbve_formats::{
 };
 use openbve_sim::Train;
 
+#[cfg(test)]
+mod door_tests;
+
 #[derive(Default, Clone, Copy)]
 pub struct Inputs<'a> {
-    pub(super) snapshot: bool,
+    pub(super) signals: &'a [openbve_sim::Signal],
+    pub(super) initial_aspect: i32,
+    pub(super) aspect: i32,
+    pub(super) section_limit: f64,
+    pub(crate) snapshot: bool,
     pub(super) train: Option<&'a Train>,
     pub(super) panel: Option<&'a [i32]>,
     pub(super) controls: openbve_sim::Controls,
@@ -27,7 +34,8 @@ pub struct Inputs<'a> {
     pub embedded_table: bool,
     pub(super) wiper_speed: u8,
     pub(super) glass: Option<&'a openbve_formats::cab::Glass>,
-    pub(super) weather: [i32; 2],
+    pub weather: [i32; 2],
+    pub track_darkness: f32,
     pub(super) overrides: [Option<ImageId>; 2],
     pub(super) cab: f64,
     pub(super) distance: f64,
@@ -35,6 +43,7 @@ pub struct Inputs<'a> {
     pub(super) speed: f64,
     pub(super) acceleration: f64,
     pub(super) cars: usize,
+    pub(super) destination: i32,
     pub(super) length: f64,
     pub(super) doors: [f64; 2],
 }
@@ -77,6 +86,8 @@ impl ScriptHost for Inputs<'_> {
         });
         let pressure = || car.map(|(_, _, c)| c.brake.pressures()).unwrap_or_default();
         match var {
+            SectionAspectNumber => f64::from(self.aspect),
+            SectionLimit => self.section_limit,
             BrakeMainReservoir | BrakeMainReservoirOfCar => pressure().main,
             BrakeEqualizingReservoir | BrakeEqualizingReservoirOfCar => pressure().equalizing,
             BrakeBrakePipe | BrakeBrakePipeOfCar => pressure().pipe,
@@ -93,6 +104,12 @@ impl ScriptHost for Inputs<'_> {
             // FunctionScripts.cs:936-1018
             PowerNotch => f64::from(self.controls.power),
             PowerNotches => f64::from(self.power_limit),
+            // FunctionScripts.cs 950-963 exposes driver demand and the
+            // declared maximum (three air positions, last index two).
+            LocoBrakeNotch => self.train.map_or(0., |t| f64::from(t.loco_brake())),
+            LocoBrakeNotches => self
+                .train
+                .map_or(0., |t| f64::from(t.specification().handles.loco_brake)),
             BrakeNotch => f64::from(self.controls.brake),
             BrakeNotches => f64::from(self.brake_limit),
             BrakeNotchLinear if !self.controls.emergency => {
@@ -116,6 +133,7 @@ impl ScriptHost for Inputs<'_> {
             TrainAcceleration | TrainAccelerationOfCar => self.acceleration,
             TrainTrackDistance | PlayerTrackDistance => self.distance,
             TrainCars => self.cars as f64,
+            TrainDestination => f64::from(self.destination),
             TrainLength => self.length,
             CameraDistance => self.camera.length(),
             CameraXDistance => self.camera.x,
@@ -124,6 +142,16 @@ impl ScriptHost for Inputs<'_> {
             Doors | DoorsIndex => self.doors[0].max(self.doors[1]),
             LeftDoors | LeftDoorsIndex => self.doors[0],
             RightDoors | RightDoorsIndex => self.doors[1],
+            // FunctionScripts.cs:794-850 reads the commanded end state
+            // separately from the current door animation fraction.
+            LeftDoorsTarget | LeftDoorsTargetIndex => {
+                f64::from(self.train.is_some_and(|t| t.doors.target()[0]))
+            }
+            RightDoorsTarget | RightDoorsTargetIndex => {
+                f64::from(self.train.is_some_and(|t| t.doors.target()[1]))
+            }
+            LeftDoorButton => f64::from(self.train.is_some_and(|t| t.doors.buttons[0])),
+            RightDoorButton => f64::from(self.train.is_some_and(|t| t.doors.buttons[1])),
             PlayerTrain => 1.,
             TimetableVisible => f64::from(self.timetable),
             Panel2Timetable => {
@@ -167,7 +195,21 @@ impl<'a> Inputs<'a> {
         {
             overrides = [table[0].or(overrides[0]), table[1].or(overrides[1])];
         }
+        let signals = view.world.signals();
+        // SignalSection.UpdateFrontForward skips invisible section entries.
+        let passed = r.sections.partition_point(|s| s.position.0 <= position);
+        let current = r.sections[..passed].iter().rposition(|s| !s.invisible);
+        let next_section = current.map_or(0, |i| i + 1);
+        let limit = current
+            .and_then(|i| signals.get(i))
+            .and_then(|s| r.settings.signal_speeds.get(&s.aspect_for(view.id)))
+            .copied()
+            .unwrap_or(f64::INFINITY);
         Self {
+            signals,
+            initial_aspect: view.world.initial_signal_aspect(),
+            aspect: signals.get(next_section).map_or(0, |s| s.aspect),
+            section_limit: if limit.is_finite() { limit } else { -1. },
             snapshot: false,
             train: Some(train),
             controls: view.controls,
@@ -186,13 +228,20 @@ impl<'a> Inputs<'a> {
             embedded_table: false,
             glass: None,
             wiper_speed: view.wiper_speed,
+            track_darkness: 0.,
             weather: weather(r, front_axle, view.ui.legacy_rain),
             overrides,
             speed: train.speed(),
             acceleration: train.acceleration(),
             cars: train.cars().len(),
+            destination: view
+                .world
+                .destination(view.id)
+                .unwrap_or(r.settings.destination),
             length: train.length(),
-            doors: train.doors.fraction(),
+            doors: train
+                .render(driver, view.alpha)
+                .map_or_else(|| train.doors.fraction(), |s| s.doors),
             distance: 0.,
         }
     }
@@ -221,6 +270,7 @@ impl<'a> Inputs<'a> {
         let dnb = (255. * (1. - f64::from(prev.1)))
             .round_ties_even()
             .min(self.cab) as u8;
+        inputs.track_darkness = 1. - prev.1.clamp(0., 1.);
         inputs.night = (self.night + f32::from(dnb) / 255.).min(1.);
         inputs
     }
@@ -331,6 +381,49 @@ fn lighting(route: &Route, z: f64, time: f64) -> (Lighting, f64) {
         },
         a.cab * (1. - t) + b.cab * t,
     )
+}
+
+#[test]
+fn animated_door_target_changes_before_the_leaf_reaches_its_stop() -> Result<()> {
+    use openbve_formats::{
+        route::Side,
+        script::{FunctionScriptProgram, ScriptState},
+    };
+    let mut t = Train::new(crate::demo_train()?, 0., 0.)?;
+    let expression =
+        FunctionScriptProgram::infix("If[leftdoorstarget == 1, leftdoors, 1 - leftdoors]")?;
+    for (opening, expected) in [(true, 0.25), (false, 0.75)] {
+        t.doors.buttons = [!opening, opening];
+        if opening {
+            t.open_doors(Side::Left);
+        } else {
+            t.doors.close(Side::Left);
+        }
+        let mut host = Inputs {
+            train: Some(&t),
+            cars: t.cars().len(),
+            doors: [0.25, 0.],
+            ..Default::default()
+        };
+        assert_eq!(
+            host.query(Variable::LeftDoorsTargetIndex, Some(-1)),
+            f64::from(opening)
+        );
+        assert_eq!(host.query(Variable::RightDoorsTarget, None), 0.);
+        assert_eq!(
+            host.query(Variable::LeftDoorButton, None),
+            f64::from(!opening)
+        );
+        assert_eq!(
+            host.query(Variable::RightDoorButton, None),
+            f64::from(opening)
+        );
+        assert_eq!(
+            expression.evaluate(&mut host, &mut ScriptState::default(), 0.),
+            expected
+        );
+    }
+    Ok(())
 }
 
 #[test]

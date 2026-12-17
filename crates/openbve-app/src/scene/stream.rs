@@ -17,6 +17,7 @@ use std::sync::{
 struct Request {
     center: f64,
     exterior: bool,
+    separate: bool,
 }
 
 /// Placements extend one viewing distance beyond the normal page margin.
@@ -27,6 +28,13 @@ pub struct PageCoverage {
 }
 
 impl PageCoverage {
+    // Rapid POI jumps or returning to the cab can leave both pages far
+    // ahead of the camera. Waiting for their overlap would block forever.
+    fn misses_both(&self, incoming: f64, camera: f64) -> bool {
+        (self.center - camera).abs() >= self.hold_distance()
+            && (incoming - camera).abs() >= self.hold_distance()
+    }
+
     fn hold_distance(&self) -> f64 {
         crate::assets::page_reserve(self.viewing)
     }
@@ -87,6 +95,7 @@ impl PageCoverage {
 }
 
 struct Prepared {
+    single_view: Option<bool>,
     cache: crate::assets::PageCache,
     atlas: MeshAtlas,
     textures: PreparedTextures,
@@ -193,19 +202,28 @@ fn prepare<D: AccelerationDevice>(
         );
         Ok(())
     };
-    let mut atlas = MeshAtlas::default();
     let mut assets = Assets::with_viewing(sources.viewing);
+    assets.set_legacy_lighting(sources.legacy_lighting);
     assets.reuse_sources(cache, sources.page_target);
     update(2)?;
+    // Train.OpenBve/Plugin.cs creates both car sections on load. Changing
+    // F1/F2 must not replace an in-flight route page or display a box car
+    // while the same route is decoded and uploaded for a second time.
+    let single_view = request.separate.then_some(request.exterior);
+    let mut atlas = assets.begin_page(
+        sources
+            .consist
+            .as_ref()
+            .filter(|_| single_view != Some(false)),
+    );
+    update(9)?;
     if let Some(path) = &sources.route {
         assets.load_route(&mut atlas, &route, path, request.center)?;
     }
     update(25)?;
-    if request.exterior {
-        if let Some(consist) = &sources.consist {
-            assets.load_cars(&mut atlas, consist);
-        }
-    } else if let Some(path) = &sources.train {
+    if single_view != Some(true)
+        && let Some(path) = &sources.train
+    {
         assets.load_cab(&mut atlas, path, sources.live_panel)?;
     }
     assets.load_timetables(&route, sources.train.as_deref())?;
@@ -231,7 +249,31 @@ fn prepare<D: AccelerationDevice>(
     let cache = assets.finish_sources();
     let count = images.len();
     let textures =
-        PreparedTextures::with_target(images, sources.page_target, sources.budget, &pinned)?;
+        match PreparedTextures::with_target(images, sources.page_target, sources.budget, &pinned) {
+            Err(
+                error @ (openbve_render::RenderError::MaterialBudget { .. }
+                | openbve_render::RenderError::Invalid("texture array dimensions")),
+            ) if !request.separate && sources.consist.is_some() => {
+                // A large add-on may exceed the layer count or require more
+                // than the adapter budget for a joint page. Keep the budget
+                // and pinned instrument resolution, retry only the active view.
+                eprintln!("Loading train views separately: {error}");
+                drop((atlas, assets, keys));
+                return prepare::<D>(
+                    sources,
+                    cache,
+                    route,
+                    train,
+                    Request {
+                        separate: true,
+                        ..request
+                    },
+                    progress,
+                    inline,
+                );
+            }
+            result => result?,
+        };
     update(50)?;
     textures.compile_for::<D>()?;
     update(55)?;
@@ -243,6 +285,7 @@ fn prepare<D: AccelerationDevice>(
         atlas.indices().len() / 3
     );
     Ok(Prepared {
+        single_view,
         cache,
         atlas,
         textures,
@@ -258,11 +301,16 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
     }
     pub fn preload(&mut self, train: &Train) -> Result<bool> {
         if self.resident.is_none() {
-            self.advance_stream(train, false, false)?;
+            self.advance_stream(train, false, false, None)?;
         }
         Ok(self.resident.is_some())
     }
-    pub(super) fn stream_frame(&mut self, train: &Train, exterior: bool) -> Result<()> {
+    pub(super) fn stream_frame(
+        &mut self,
+        train: &Train,
+        exterior: bool,
+        track_anchor: Option<f64>,
+    ) -> Result<()> {
         // Headless and direct test renders have no window preload events.
         let blocking = self.resident.is_none();
         let before = std::time::Instant::now();
@@ -282,7 +330,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         } else {
             "prepare"
         };
-        let result = self.advance_stream(train, exterior, blocking);
+        let result = self.advance_stream(train, exterior, blocking, track_anchor);
         if !blocking
             && before.elapsed().as_millis() >= 4
             && std::env::var_os("OPENBVE_PAGE_PROFILE").is_some()
@@ -294,8 +342,19 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         }
         result
     }
-    fn advance_stream(&mut self, train: &Train, exterior: bool, blocking: bool) -> Result<()> {
-        let z = train.position();
+    fn advance_stream(
+        &mut self,
+        train: &Train,
+        exterior: bool,
+        blocking: bool,
+        track_anchor: Option<f64>,
+    ) -> Result<()> {
+        let z = track_anchor.unwrap_or_else(|| train.position());
+        let speed = if track_anchor.is_some() {
+            0.
+        } else {
+            train.speed()
+        };
         let stream = &mut self.streaming;
         stream.pace.observe(z);
         if stream.old_materials.take().is_none()
@@ -309,15 +368,20 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         } else {
             let mut center = z;
             if let Some(active) = &self.resident {
-                let switched = self.sources.train.is_some() && active.exterior != exterior;
+                let switched = active.single_view.is_some_and(|view| view != exterior);
                 if !switched && !sky_changed(&self.route, active.center, z) {
                     if self.sources.route.is_none() {
+                        return Ok(());
+                    }
+                    if track_anchor.is_some()
+                        && (active.center - z).abs() < stride_margin(self.sources.viewing.metres())
+                    {
                         return Ok(());
                     }
                     let Some(next) = prefetch(
                         active.center,
                         z,
-                        train.speed(),
+                        speed,
                         stride_margin(self.sources.viewing.metres()),
                     ) else {
                         return Ok(());
@@ -329,7 +393,14 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
                     .sky_target(&self.route, z, next);
                 }
             }
-            let request = Request { center, exterior };
+            let request = Request {
+                center,
+                exterior,
+                separate: self
+                    .resident
+                    .as_ref()
+                    .is_some_and(|active| active.single_view.is_some()),
+            };
             if std::env::var_os("OPENBVE_PAGE_PROFILE").is_some() {
                 eprintln!("request center={center:.1} at {z:.1} m");
             }
@@ -389,7 +460,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             stream.queued = Some(Queued {
                 page: Resident {
                     center: request.center,
-                    exterior: request.exterior,
+                    single_view: work.single_view,
                     page,
                     assets: work.assets,
                     models: work.models,
@@ -471,10 +542,10 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         // During prefetch, continue drawing the previous complete page until
         // the train enters the overlap. Discard a stale result after a turn.
         if let Some(active) = &self.resident {
-            let stale = self.sources.train.is_some() && request.exterior != exterior;
+            let stale = queued.page.single_view.is_some_and(|view| view != exterior);
             let reverse = (request.center - z).abs()
                 > stride_margin(self.sources.viewing.metres()) * 1.1
-                && (request.center - z) * train.speed() < 0.
+                && ((request.center - z) * speed < 0. || track_anchor.is_some())
                 && (active.center - z).abs() < (request.center - z).abs();
             // A pending page can target a different sky after we pass a
             // short background section. Do not hold that page forever.
@@ -488,12 +559,12 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             // it until the crossing, even after passing the nominal margin.
             let missed_sky = incoming_differs
                 && (changed || (active.center - z).abs() >= coverage.hold_distance());
-            if stale || reverse || missed_sky {
+            if stale || reverse || missed_sky || coverage.misses_both(request.center, z) {
                 stream.request = None;
                 stream.queued = None;
                 return Ok(());
             }
-            if request.exterior == active.exterior
+            if active.single_view.is_none_or(|view| view == exterior)
                 && !changed
                 && ((request.center - z).abs() >= (active.center - z).abs() || incoming_differs)
             {
@@ -539,6 +610,11 @@ fn prefetch(center: f64, z: f64, speed: f64, margin: f64) -> Option<f64> {
     }
     if delta.abs() > margin {
         return Some(z);
+    }
+    // Avoid allocating another complete train/route page before departure.
+    // Tiny signed brake drift must not start a multi-GiB reverse prefetch.
+    if delta.abs() < 0.5 && speed.abs() < 0.1 {
+        return None;
     }
     if delta.abs() < 0.5 {
         return Some(center + if speed < 0. { -margin } else { margin });
@@ -636,8 +712,21 @@ mod tests {
         }
     }
     #[test]
+    fn returning_from_a_distant_camera_drops_obsolete_stream_requests() {
+        let page = PageCoverage {
+            center: 9000.,
+            viewing: 600.,
+        };
+        assert!(page.misses_both(12_000., 1_000.));
+        assert!(!page.misses_both(1_000., 1_000.));
+        assert!(!page.misses_both(12_000., 9_000.));
+    }
+
+    #[test]
     fn prefetch_tracks_direction_and_handles_teleports() {
-        assert_eq!(prefetch(1000., 1000., 0., PAGE_MARGIN), Some(1250.));
+        assert_eq!(prefetch(1000., 1000., 0., PAGE_MARGIN), None);
+        assert_eq!(prefetch(1000., 1000., -0.001, PAGE_MARGIN), None);
+        assert_eq!(prefetch(1000., 1000., 0.5, PAGE_MARGIN), Some(1250.));
         assert_eq!(prefetch(1000., 1100., 15., PAGE_MARGIN), Some(1375.));
         assert_eq!(prefetch(1000., 1100., -15., PAGE_MARGIN), Some(625.));
         assert_eq!(prefetch(1000., 900., -15., PAGE_MARGIN), Some(625.));

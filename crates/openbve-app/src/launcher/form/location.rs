@@ -219,7 +219,7 @@ impl Form {
         }
     }
     pub fn mouse_back(&mut self) {
-        if self.page == 0 {
+        if self.page == 0 && !self.about {
             let i = self
                 .lists
                 .iter()

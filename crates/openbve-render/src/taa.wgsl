@@ -8,8 +8,10 @@ fn resolve_pixel(xy:vec2u,i:u32)->vec4f {
     let size=vec2i(i32(data[1]),i32(data[2]));
     let mv=frame(5)+i*2;
     let motion=bitcast<vec2f>(vec2u(data[mv],data[mv+1]));
-    let delta=bitcast<vec2f>(vec2u(frame(12),frame(13)));
-    let prev=vec2f(xy)+motion+delta;
+    // The preceding resolved colour is already on the output pixel grid.
+    // Raster motion excludes projection jitter. Adding that jitter back
+    // resamples static lettering through a bilinear filter on every frame.
+    let prev=vec2f(xy)+motion;
     let expected=bitcast<f32>(data[frame(7)+i]);
     if expected<0. || any(prev<vec2f(0.)) || any(prev>vec2f(size)-1.) {return color;}
     var history=vec4f(0.);

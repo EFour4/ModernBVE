@@ -46,6 +46,13 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
     var reveal=1.;
     var winner=0u;
     var has_glass=overflow;
+    // Cab sheets are rendered over the world, never mixed into its WBOIT.
+    // Peel overlapping samples back-to-front. No fixed layer limit and no
+    // dependency on the order in which GPU workgroups appended bin keys.
+    var cab_over=vec4f(0.);
+    var cab_light=vec3f(0.);
+    var last_depth=-1.;
+    var last_order=0u;
     // At 1x the depth prepass already found the nearest visible opaque or
     // alpha-tested triangle. Replay its key plus only the late candidates.
     // Inline keys append, whereas newly spilled keys prepend to the list.
@@ -60,10 +67,15 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
         prior=packed&0x7fffffffu;
     }
     // First find the opaque winner, then accumulate all glass in front.
-    for(var layer=0u;layer<select(2u,1u,depth_only);layer++){
-        if layer==1u && !has_glass {break;}
+    for(var layer=0u; ;layer++){
+        if layer>0u && (depth_only || !has_glass) {break;}
+        var next_depth=2.;
+        var next_order=0u;
+        var next_color=vec4f(0.);
+        var next_light=vec3f(0.);
+        var layers=0u;
         var node=data[bin+1];
-        let skip=select(early_count,0u,layer==1u);
+        let skip=select(early_count,0u,layer>0u);
         // A winning key is possible only if the early count was nonzero.
         let replay=layer==0u && prior!=0u;
         for(var item=skip-select(0u,1u,replay);item<count;item++){
@@ -84,7 +96,7 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                 }
                 let glass=(key&0x80000000u)!=0u;
                 has_glass=has_glass || glass;
-                if glass!=(layer==1u) {continue;}
+                if layer>0u && !glass {continue;}
                 var order_key=key;
                 if (key&0x40000000u)==0u {
                     cached=key&0x3fffffffu;
@@ -96,12 +108,21 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                 end=start+1;
             }
             let record=frame(2)+5*id;
+            let cab=id>=frame(28);
+            if layer>1u && !cab {continue;}
             let material=frame(17)+10*id;
+            let surface=data[record+2];
+            let flags=data[material+2];
+            // OpenBVE/Graphics/NewRenderer.cs:233-244,354-363. Even a
+            // smooth alpha image can contain solid door frames and walls.
+            // Skip the extra sampling for wholly translucent draw types.
+            let can_occlude=(data[record+3]>>24u)==255u && (flags&8u)==0u && data[material+6]==0u;
+            if surface==2u && layer==0u && !can_occlude {continue;}
             let draw=data[6]+id*5;
             // A tile scans the full visible list only after exhausting
             // the global pool. No geometry is discarded.
             if overflow {
-                if (data[record+2]==2u)!=(layer==1u) {continue;}
+                if layer>0u && surface!=2u {continue;}
                 if data[draw+1]==0 && (depth_only || data[data[7]+id*5+1]==0) {continue;}
                 end=data[draw]/3;
             }
@@ -117,7 +138,7 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                     let i=frame(1)+data[draw+2]+t*3;
                     let vertices=frame(0);
                     let model=matrix(data[record]);
-                    let mvp=matrix(16)*model;
+                    let mvp=matrix(select(16u,data[0]+29,cab))*model;
                     a=mvp*vec4f(column(vertices+9*data[i]).xyz,1.);
                     b=mvp*vec4f(column(vertices+9*data[i+1]).xyz,1.);
                     c=mvp*vec4f(column(vertices+9*data[i+2]).xyz,1.);
@@ -139,10 +160,16 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                 let w=edges/total;
                 let clip=a+(b-a)*w.y+(c-a)*w.z;
                 if clip.w<=0. || clip.z<0. || clip.z>clip.w {continue;}
-                let depth=clip.z/clip.w;
+                var depth=clip.z/clip.w;
                 let order=(id<<8u)|t;
+                // Round off interpolation noise on co-planar cab quads.
+                // Reverse-Z ties go to the later object/face declaration.
+                if cab {
+                    depth=bitcast<f32>((bitcast<u32>(depth)+8u)&0xfffffff0u);
+                    if layer>0u && (depth<last_depth || (depth==last_depth && order<=last_order)) {continue;}
+                    if depth==result.depth && order<winner {continue;}
+                }
                 if depth<result.depth || (layer==0 && depth==result.depth && order<winner) {continue;}
-                let surface=data[record+2];
                 if depth_only && surface==0u {
                     result.depth=depth;
                     result.early_key=key;
@@ -164,7 +191,6 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                     vc=vertices+9*data[i+2];
                 }
                 let x=column(va).xyz;
-                let flags=data[material+2];
                 var color=unpack4x8unorm(data[record+3])*(
                     unpack4x8unorm(data[va+8])*w.x+
                     unpack4x8unorm(data[vb+8])*w.y+
@@ -181,7 +207,11 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                     let ty=dot(wy,vec3f(1.));
                     let dx=select(vec2f(0.),uv*(wx/tx)-tc,tx!=0.);
                     let dy=select(vec2f(0.),uv*(wy/ty)-tc,ty!=0.);
-                    let paint=sample_material(material,color,tc,dx,dy,surface==1u);
+                    // Retain fine printed strokes on nearby labels, including
+                    // the F2 passenger view. Fade the half-octave bias out
+                    // before distant geometry starts to shimmer.
+                    let footprint=select(mix(0.70710678,1.,smoothstep(2.,6.,clip.w)),1.,cab);
+                    let paint=sample_material(material,color,tc,dx*footprint,dy*footprint,surface==1u);
                     color=paint.diffuse;
                     emission=paint.emission;
                 } else if mip!=0 {
@@ -204,6 +234,13 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                     color.a*=glow_factor(material,first);
                 }
                 if surface==1u && color.a<=threshold {continue;}
+                // Avoid counting the same pixel again in WBOIT. Allow
+                // roundoff from barycentric colour interpolation, while
+                // keeping even 254/255 authored alpha translucent.
+                if surface==2u {
+                    let solid=can_occlude && color.a>=0.999999;
+                    if solid!=(layer==0u) {continue;}
+                }
                 if layer==0 {
                     result.color=vec4f(color.rgb,1.);
                     result.emission=emission;
@@ -212,7 +249,15 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                     winner=order;
                 } else {
                     if color.a<=0. {continue;}
-                    if (flags&8u)!=0 {
+                    if cab {
+                        layers+=1u;
+                        if depth<next_depth || (depth==next_depth && order<next_order) {
+                            next_depth=depth;
+                            next_order=order;
+                            next_color=select(color,vec4f(0.),(flags&8u)!=0u);
+                            next_light=emission*color.a;
+                        }
+                    } else if (flags&8u)!=0 {
                         additive+=emission*color.a;
                     } else {
                         let weight=color.a*(0.01+depth*depth*depth);
@@ -221,7 +266,18 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                         reveal*=1.-color.a;
                     }
                 }
-                if !depth_only && depth>=result.nearest {
+                // A lightly tinted pane contributes to WBOIT but must not
+                // replace the visible track's position, normal and velocity.
+                // Keep the nearest pane as a fallback when looking into sky.
+                if layer>0u && result.depth>0. && frame(16)!=0u &&
+                    (color.a<0.5 || (flags&8u)!=0u) {
+                    if cab && result.draw_id<frame(28) {continue;}
+                    if data[frame(16)+23]==2u {
+                        let finishes=data[frame(16)+24];
+                        if data[finishes+result.draw_id]!=1u && data[finishes+id]==1u {continue;}
+                    }
+                }
+                if !depth_only && (depth>result.nearest || (depth==result.nearest && id>=result.draw_id)) {
                     let y=column(vb).xyz;
                     let z=column(vc).xyz;
                     let local=x*w.x+y*w.y+z*w.z;
@@ -230,25 +286,41 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                         result.position=(model*vec4f(local,1.)).xyz;
                         let face=normalize(cross((model*vec4f(y-x,0.)).xyz,(model*vec4f(z-x,0.)).xyz));
                         let interpolated=column(va+3).xyz*w.x+column(vb+3).xyz*w.y+column(vc+3).xyz*w.z;
-                        var n=face;
+                        // default.vert:245,278 preserves the authored normal.
+                        // Some legacy doors deliberately face the light with
+                        // (0,1,0) across the entire wall. Flipping that vector
+                        // towards the eye per pixel cuts the wall at eye level.
+                        // Only orient the missing-normal geometric fallback.
+                        var n=select(face,-face,dot(face,result.position)>0.);
                         if dot(interpolated,interpolated)>0.00001 {
                             // The spline basis can scale along its longitudinal axis.
                             let axes=mat3x3f(model[0].xyz,model[1].xyz,model[2].xyz);
                             n=normalize(axes*(interpolated/vec3f(dot(axes[0],axes[0]),dot(axes[1],axes[1]),dot(axes[2],axes[2]))));
                         }
-                        result.normal=select(n,-n,dot(n,result.position)>0.);
+                        result.normal=n;
                         result.draw_id=id;
                     }
                     let old=matrix(32)*matrix(data[record+1])*vec4f(local,1.);
                     result.nearest=depth;
                     result.expected=-1.;
                     if old.w>0. {
-                        let delta=bitcast<vec2f>(vec2u(frame(12),frame(13)));
+                        let off=select(12u,45u,cab);
+                        let delta=bitcast<vec2f>(vec2u(frame(off),frame(off+1)));
                         result.motion=(old.xy/old.w-p)/scale-delta;
-                        result.expected=old.z/old.w;
+                        // Don't reproject yesterday's glyph onto a new
+                        // ATS state. Native samples use spatial AA only.
+                        if !cab {result.expected=old.z/old.w;}
                     }
                 }
             }
+        }
+        if layer>0u {
+            if layers==0u {break;}
+            last_order=next_order;
+            last_depth=next_depth;
+            cab_over=vec4f(next_color.rgb,1.)*next_color.a+cab_over*(1.-next_color.a);
+            cab_light=next_light+cab_light*(1.-next_color.a);
+            if layers==1u {break;}
         }
     }
     if accum.a>0. {
@@ -256,6 +328,9 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
         result.emission=result.emission*reveal+glass_emission/accum.a*(1.-reveal);
     }
     result.emission+=additive;
+    result.color=cab_over+result.color*(1.-cab_over.a);
+    result.emission=cab_light+result.emission*(1.-cab_over.a);
+    if cab_over.a>0. || any(cab_light>vec3f(0.)) {result.expected=-1.;}
     if has_glass {result.early_key|=0x80000000u;}
     if any(additive>vec3f(0.)) {result.color.a=1.;}
     return result;
@@ -308,8 +383,24 @@ fn pixel_main(xy:vec2u,depth_only:bool){
             data[g+j]=bitcast<u32>(nearest.position[j]);
             data[g+4+j]=bitcast<u32>(nearest.normal[j]);
         }
-        data[g+3]=nearest.draw_id;
-        data[g+7]=data[data[header+5]+nearest.draw_id];
+        var rough=data[data[header+5]+nearest.draw_id];
+        var finish=0u;
+        if nearest.draw_id>=frame(28) && nearest.nearest>0. {
+            finish=7u;
+            rough=bitcast<u32>(1.);
+        } else if data[header+23]==2u && nearest.nearest>0. {
+            finish=data[data[header+24]+nearest.draw_id];
+            let wet=bitcast<f32>(data[header+25])*smoothstep(0.45,0.95,nearest.normal.y);
+            // Reflect only the running face of rail profiles, not their sides.
+            if finish==2u {
+                rough=bitcast<u32>(mix(0.38,0.13,smoothstep(0.45,0.94,nearest.normal.y))-0.045*wet);
+            } else if finish==3u {rough=bitcast<u32>(0.12);}
+            else if finish==4u {rough=bitcast<u32>(mix(0.84,0.19,sqrt(wet)));}
+            else if finish==6u {rough=bitcast<u32>(0.28-0.12*wet);}
+            else if finish==1u || finish==5u {rough=bitcast<u32>(1.);}
+        }
+        data[g+3]=finish;
+        data[g+7]=rough;
     }
 }
 @compute @workgroup_size(8,8)

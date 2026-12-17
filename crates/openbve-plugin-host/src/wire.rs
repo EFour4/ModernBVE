@@ -197,7 +197,13 @@ fn decode_output(mut bytes: &[u8]) -> Result<Output, HostError> {
     };
     let count = int(&mut bytes)? as usize;
     let mut sound = [0; 256];
-    if count > MAX_BYTES / 4 || bytes.len() != (count + sound.len()) * 4 {
+    // Older workers end immediately after sound[255].
+    if count > MAX_BYTES / 4
+        || !matches!(
+            bytes.len().checked_sub((count + sound.len()) * 4),
+            Some(0 | 1)
+        )
+    {
         return Err(HostError::Protocol("invalid panel size"));
     }
     let mut panel = Vec::with_capacity(count);
@@ -208,6 +214,11 @@ fn decode_output(mut bytes: &[u8]) -> Result<Output, HostError> {
         *sample = int(&mut bytes)?;
     }
     Ok(Output {
+        disable_time_acceleration: match bytes {
+            [] | [0] => false,
+            [1] => true,
+            _ => return Err(HostError::Protocol("invalid time acceleration flag")),
+        },
         handles,
         panel,
         sound,
@@ -274,6 +285,18 @@ mod tests {
         let result = exchange(&mut input, &mut std::io::empty(), 1, Request::Event(event));
         assert!(matches!(result, Err(HostError::Protocol(_))));
         assert!(input.is_empty());
+    }
+
+    #[test]
+    fn plugin_can_inhibit_time_acceleration_without_changing_legacy_panel_layout()
+    -> Result<(), HostError> {
+        let mut bytes = vec![0; 28 + 256 * 4];
+        assert!(!decode_output(&bytes)?.disable_time_acceleration);
+        bytes.push(1);
+        assert!(decode_output(&bytes)?.disable_time_acceleration);
+        bytes.extend(0i32.to_le_bytes());
+        assert!(decode_output(&bytes).is_err());
+        Ok(())
     }
 
     #[test]

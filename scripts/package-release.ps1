@@ -7,8 +7,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$base = 'ModernBVE-v1.14.1.4rs-beta2-win64'
-$display = 'ModernBVE v1.14.1.4rs beta 2'
+$base = 'ModernBVE-v1.14.1.4rs-beta3-win64'
+$display = 'ModernBVE v1.14.1.4rs beta 3'
 $ref = (Resolve-Path -LiteralPath "$root\..\reference\OpenBVE-master").Path
 if (!$Api) { throw 'Supply -Api with the path to the full OpenBVE 1.14.1.4 OpenBveApi.dll.' }
 $Api = (Resolve-Path -LiteralPath $Api).Path
@@ -136,22 +136,19 @@ try {
     Copy-ReleaseFile "$root\crates\openbve-app\branding\ModernBVE.png" $assets
     $readme = [IO.File]::ReadAllText("$stage\README.md").Replace("crates/openbve-app/branding/", "assets/")
     [IO.File]::WriteAllText("$stage\README.md", $readme, $utf8)
-    New-ReleaseDirectory "$assets\Compatibility"
-    foreach ($sub in 'Languages','In-game','Controls','Menu','Compatibility\Windscreen') {
+    foreach ($sub in 'Languages','In-game','Controls','Menu','Compatibility') {
         $src = "$ref\assets\$sub"
         New-ReleaseDirectory "$assets\$sub"
         foreach ($file in Get-ChildItem -LiteralPath $src -Recurse -File) {
             if ($file.Name -match '^(logo(_[0-9]+)?|banner)\.png$') { continue }
-            if ($file.Extension -notin '.xlf','.png','.cfg','.controls','.wav') { continue }
+            if ($file.Extension -notin '.xlf','.png','.cfg','.controls','.wav' -and
+                !($sub -eq 'Compatibility' -and $file.Extension -in '.csv','.b3d','.xml','.bmp','.dat','.txt')) { continue }
             $path = "$assets\$sub\" + $file.FullName.Substring($src.Length+1)
             New-ReleaseDirectory (Split-Path -Parent $path)
             Copy-ReleaseFile $file.FullName $path
         }
     }
-    foreach ($file in Get-ChildItem -LiteralPath "$ref\assets\Compatibility" -Filter 'needle_*.png' -File) {
-        Copy-ReleaseFile $file.FullName "$assets\Compatibility"
-    }
-    foreach ($file in 'Languages\en-US.xlf','Languages\zh-HK.xlf','Languages\zh-TW.xlf','Languages\ja-JP.xlf','Controls\Default.controls','In-game\Default\interface.cfg','Menu\icon_folder.png') {
+    foreach ($file in 'Languages\en-US.xlf','Languages\zh-HK.xlf','Languages\zh-TW.xlf','Languages\ja-JP.xlf','Controls\Default.controls','In-game\Default\interface.cfg','Menu\icon_folder.png','Compatibility\Signals\Japanese.xml','Compatibility\Signals\Japanese\signal_post.csv','Compatibility\Signals\Graphics\light_red.png') {
         if (!(Test-Path -LiteralPath "$assets\$file" -PathType Leaf)) { throw "Missing UI file $file" }
     }
     Write-DependencyNotices

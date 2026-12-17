@@ -19,14 +19,28 @@ pub(crate) fn levels(
     image: RawImageRgba8,
     format: Compression,
 ) -> Result<Vec<RawImageRgba8>, TextureError> {
+    build_levels(image, format == Compression::Bc7)
+}
+
+/// Native RGBA8 texture arrays share the colour filter with BC7 inputs,
+/// but never pass through the block encoder.
+pub(crate) fn rgba_levels(image: RawImageRgba8) -> Result<Vec<RawImageRgba8>, TextureError> {
+    build_levels(image, true)
+}
+
+fn build_levels(image: RawImageRgba8, color: bool) -> Result<Vec<RawImageRgba8>, TextureError> {
     validate(&image)?;
     let mut levels = vec![image];
-    let color = format == Compression::Bc7;
     while let Some(last) = levels.last() {
         if last.width == 1 && last.height == 1 {
             break;
         }
-        levels.push(downsample(last, color));
+        levels.push(downsample(
+            last,
+            color,
+            (last.width / 2).max(1),
+            (last.height / 2).max(1),
+        ));
     }
     // Apply scaling only after generating the unscaled pyramid. Otherwise
     // clipping the intermediate levels biases every subsequent mip.
@@ -82,9 +96,27 @@ fn taps(dst: u32, src_size: u32, dst_size: u32) -> impl Iterator<Item = (u32, u6
     })
 }
 
-fn downsample(src: &RawImageRgba8, color: bool) -> RawImageRgba8 {
-    let width = (src.width / 2).max(1);
-    let height = (src.height / 2).max(1);
+/// Fit an image to a layer without discarding texels on an axis that
+/// already fits. Reuse the mip kernel for NPOT and keyed-alpha edges.
+pub(crate) fn fit_layer(
+    src: &RawImageRgba8,
+    width: u32,
+    height: u32,
+) -> Result<RawImageRgba8, TextureError> {
+    validate(src)?;
+    if width == 0 || height == 0 {
+        return Err(TextureError::Image);
+    }
+    let mut image = downsample(src, true, width.min(src.width), height.min(src.height));
+    if src.transparency == TransparencyClass::PartialCutout {
+        let pixels = src.rgba.as_chunks::<4>().0;
+        let covered = pixels.iter().filter(|p| p[3] >= 128).count() as u64;
+        scale_coverage(&mut image.rgba, covered, pixels.len() as u64);
+    }
+    Ok(image)
+}
+
+fn downsample(src: &RawImageRgba8, color: bool, width: u32, height: u32) -> RawImageRgba8 {
     let mut rgba = Vec::with_capacity((width * height * 4) as usize);
     // Exact mean for the common 2x2 case. Preserve even fully transparent
     // hidden RGB, and avoid 64-bit overlap/division for the 4 equal weights.

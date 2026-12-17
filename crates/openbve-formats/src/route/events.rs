@@ -378,7 +378,21 @@ impl Runtime {
                 }
                 let (model, section) = match k {
                     "relay" => (8, current + 1),
-                    "sigf" => (a, current.saturating_add(d)),
+                    "sigf" => {
+                        // Track.cs:563-575 distinguishes the nine built-in
+                        // heads from an invalid custom signal reference.
+                        if !s.signals.contains_key(&a) {
+                            if !(0..9).contains(&a) {
+                                self.warnings
+                                    .push(c.warning(&format!("signal object {a} not loaded")));
+                                return Ok(());
+                            }
+                            self.warnings.push(c.warning(&format!(
+                                "using compatibility signal {a} because no custom signal was loaded"
+                            )));
+                        }
+                        (a, current.saturating_add(d))
+                    }
                     _ => {
                         let code = if a == 0 && (ctx.rw || s.hacks) {
                             -2

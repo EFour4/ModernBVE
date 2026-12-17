@@ -121,7 +121,8 @@ fn diffuse_path(origin:vec3f,direction:vec3f,sun:vec3f,seed:u32,light:u32)->vec3
         let n=hit_normal(h.x,h.z,d);
         p+=d*bitcast<f32>(h.y)+n*0.0005;
         let m=frame(17)+10*h.x;
-        let emit=select(unpack4x8unorm(data[m+7]).rgb,vec3f(1.),(data[m+2]&4u)!=0u);
+        var emit=select(unpack4x8unorm(data[m+7]).rgb,vec3f(1.),(data[m+2]&4u)!=0u);
+        if data[light+23]==2u && data[data[light+24]+h.x]==5u {emit=vec3f(1.);}
         throughput*=pow(unpack4x8unorm(reflected(h)).rgb,vec3f(2.2));
         radiance+=throughput*emit;
         throughput*=vec3f(1.)-emit;
@@ -142,6 +143,7 @@ fn lighting(pixel:u32,dst:u32) {
     if data[frame(6)+pixel]==0u {return;}
     let light=frame(16);
     let g=data[light+1]+8*pixel;
+    if data[g+3]==7u {return;} // Interior uses its own lighting, no world rays.
     let rough=bitcast<f32>(data[g+7]);
     if (data[frame(4)+pixel]&0xffffffu)==0u && rough>=0.45 {return;}
     let path=data[light+22]!=0u;
@@ -188,6 +190,18 @@ fn lighting(pixel:u32,dst:u32) {
         if dot(lobe,n)>0. {
             let h=trace(vec4f(p,0.0001),vec4f(lobe,150.),0u);
             glossy=reflected(h);
+            if data[light+23]==2u && h.x<data[3] {
+                let mat=frame(17)+10*h.x;
+                let normal=hit_normal(h.x,h.z,lobe);
+                let hit=p+lobe*bitcast<f32>(h.y)+0.0005*normal;
+                var lit=saturate(dot(normal,sun));
+                if lit>0. && shadow(hit,sun)!=miss {lit=0.;}
+                let fill=unpack4x8unorm(data[light+20]).rgb*0.66;
+                var lamp=unpack4x8unorm(data[mat+7]).rgb;
+                if (data[mat+2]&4u)!=0u || data[data[light+24]+h.x]==5u {lamp=vec3f(1.);}
+                let shade=saturate(sqrt(fill*fill+lit*pow(unpack4x8unorm(data[light+21]).rgb,vec3f(2.2)))+lamp);
+                glossy=pack4x8unorm(vec4f(unpack4x8unorm(glossy).rgb*shade,0.));
+            }
             distance_bits=h.y;
         }
     }
