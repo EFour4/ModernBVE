@@ -4,7 +4,7 @@ cbuffer Layout : register(b0) {
     uint2 inputSize;
     uint2 displaySize;
     uint colorBase, depthBase, motionBase, outputBase;
-    uint rayReconstruction;
+    uint rayReconstruction, sdrHudless;
 };
 RWByteAddressBuffer storage : register(u0);
 RWTexture2D<float4> color : register(u1);
@@ -15,6 +15,7 @@ RWTexture2D<float4> diffuseGuide : register(u5);
 RWTexture2D<float4> specularGuide : register(u6);
 RWTexture2D<float4> normalGuide : register(u7);
 RWTexture2D<float> distanceGuide : register(u8);
+RWTexture2D<float4> hudless : register(u9);
 uint word(uint i) {return storage.Load(4*i);}
 float3 decode(float3 c) {
     return select(c<=0.04045,c/12.92,pow((c+0.055)/1.055,2.4));
@@ -54,6 +55,7 @@ void pack(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= displaySize)) return;
     float3 rgb=saturate(outputImage[id.xy].rgb);
     if(rayReconstruction) rgb=select(rgb<=0.0031308,rgb*12.92,1.055*pow(rgb,1./2.4)-0.055);
+    if(sdrHudless) hudless[id.xy]=float4(rgb,1.);
     uint3 c=uint3(0.5+255.0*saturate(rgb));
     storage.Store(4*(outputBase+id.y*displaySize.x+id.x),0xff000000|c.x|(c.y<<8)|(c.z<<16));
 }

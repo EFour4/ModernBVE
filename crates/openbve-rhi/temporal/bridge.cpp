@@ -26,7 +26,8 @@ struct Context {
     ComPtr<ID3D12DescriptorHeap> descriptors;
     ComPtr<ID3D12RootSignature> root;
     ComPtr<ID3D12PipelineState> extract,compose;
-    ComPtr<ID3D12Resource> images[8];
+    ComPtr<ID3D12Resource> images[9];
+    bool sdrHudless=false;
     bool rr() const { return mode==5 || mode==6; }
     Clock::time_point last=Clock::now();
     uint64_t serial=0;
@@ -35,12 +36,12 @@ struct Context {
 
     void setup(ID3D12Device* d) {
         device=d;
-        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,9,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,10,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
         checkHr(d->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&descriptors)));
-        D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,9,0,0,0};
+        D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,10,0,0,0};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants={0,0,9};
+        params[0].Constants={0,0,10};
         params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable={1,&range};
         D3D12_ROOT_SIGNATURE_DESC desc{2,params};
@@ -66,17 +67,17 @@ struct Context {
         auto rgb=rr()?DXGI_FORMAT_R16G16B16A16_FLOAT:DXGI_FORMAT_R8G8B8A8_UNORM;
         DXGI_FORMAT formats[]={rgb,DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_R16G16_FLOAT,rgb,
             DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R16G16B16A16_FLOAT,
-            DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R32_FLOAT};
-        for(int i=0;i<8;i++){
+            DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_R8G8B8A8_UNORM};
+        for(int i=0;i<9;i++){
             cpu.ptr+=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
-            if(i>=4 && !rr()){
+            if((i>=4 && !rr()) || (i==8 && !sdrHudless)){
                 D3D12_UNORDERED_ACCESS_VIEW_DESC nullView{};
                 nullView.Format=formats[i];
                 nullView.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
                 device->CreateUnorderedAccessView(nullptr,nullptr,&nullView,cpu);
                 continue;
             }
-            auto dims=i==3?f.display:f.input;
+            auto dims=(i==3 || i==8)?f.display:f.input;
             desc.Width=dims[0];
             desc.Height=dims[1];
             desc.Format=formats[i];
@@ -109,6 +110,7 @@ struct Context {
             list->SetComputeRootSignature(root.Get());
             list->SetComputeRoot32BitConstants(0,8,&f,0);
             list->SetComputeRoot32BitConstant(0,rr()?1u:0u,8);
+            list->SetComputeRoot32BitConstant(0,sdrHudless?1u:0u,9);
             list->SetComputeRootDescriptorTable(1,h->GetGPUDescriptorHandleForHeapStart());
             list->SetPipelineState(p);
             list->Dispatch((size[0]+7)/8,(size[1]+7)/8,1);
@@ -130,7 +132,12 @@ struct Context {
         D3D12_RESOURCE_BARRIER order{};
         order.Type=D3D12_RESOURCE_BARRIER_TYPE_UAV;
         list->ResourceBarrier(1,&order);
+        if(sdrHudless) barrier(list,images[8].Get(),readState,writeState);
         convert(compose.Get(),f.display);
+        if(sdrHudless) {
+            barrier(list,images[8].Get(),writeState,readState);
+            vendor->tagHudless(list,f,images[8].Get());
+        }
         barrier(list,buffer,writeState,D3D12_RESOURCE_STATE_COMMON);
     }
 };
@@ -146,6 +153,7 @@ API int temporalOpen(Context** out,uint32_t mode,uint32_t gen,const wchar_t* pat
     return invoke([&] {
         auto c=std::make_unique<Context>();
         c->mode=mode;
+        c->sdrHudless=c->rr() && gen==1;
         if(mode==1 || mode==2 || c->rr() || gen==1) c->vendor=std::make_unique<Nvidia>();
         else c->vendor=std::make_unique<Amd>();
         c->vendor->init(mode,gen!=0,path);

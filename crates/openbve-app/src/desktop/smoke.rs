@@ -153,8 +153,16 @@ fn exercise_mode<D: AccelerationDevice + PresentDevice>(
         sizes.extend([(1600, 900, Some(60.)); 4]);
     }
     let mut interpolated = false;
+    if temporal.generation == openbve_rhi::Generation::Dlss {
+        // DLSS-G suspends interpolation in background windows. Request
+        // focus only in this explicitly enabled foreground hardware test.
+        window.focus_window();
+    }
     for (w, h, fps) in sizes {
-        let _ = window.request_inner_size(PhysicalSize::new(w, h));
+        let requested = PhysicalSize::new(w, h);
+        if window.inner_size() != requested {
+            let _ = window.request_inner_size(requested);
+        }
         let actual = window.inner_size();
         engine.advance(1. / 60.)?;
         let view = engine.view(Output::Window {
@@ -170,7 +178,11 @@ fn exercise_mode<D: AccelerationDevice + PresentDevice>(
         interpolated |= device.vendor_presents() > 1;
     }
     if temporal.generation == openbve_rhi::Generation::Dlss {
-        ensure!(interpolated, "DLSS-G presented no additional frames");
+        ensure!(
+            interpolated,
+            "DLSS-G presented no additional frames (test window focused: {})",
+            window.has_focus()
+        );
     }
     Ok(())
 }

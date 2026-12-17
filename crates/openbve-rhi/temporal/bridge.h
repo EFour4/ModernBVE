@@ -42,6 +42,7 @@ struct Vendor {
     virtual void dispatch(ID3D12GraphicsCommandList* list, const Frame& f,
         Images images, float milliseconds, uint64_t frameIndex) = 0;
     virtual void beginFrame() {}
+    virtual void tagHudless(ID3D12GraphicsCommandList*, const Frame&, ID3D12Resource*) {}
     virtual void beginRender() {}
     virtual void beforePresent() {}
     virtual void afterPresent() {}

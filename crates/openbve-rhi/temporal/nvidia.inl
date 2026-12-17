@@ -255,13 +255,22 @@ struct Nvidia final : Vendor {
                 evaluated=true;
             }
         }
-        if (fg) {
-            sl::ResourceTag present[] = {
-                {mode ? &output : &color, sl::kBufferTypeHUDLessColor, live, &dest},
-                {nullptr, sl::kBufferTypeBackbuffer, live, &dest},
-            };
-            check(slSetTagForFrame(*token, viewport, present, 2, list), "DLSS-G resource tags");
-        }
+        if (fg && !rr()) tagHudless(list,f,mode ? images.output : images.color);
+    }
+
+    // Frame generation expects the same transfer function and format as
+    // the swapchain. RR's linear FP16 output is converted in pack first.
+    void tagHudless(ID3D12GraphicsCommandList* list, const Frame& f, ID3D12Resource* image) override {
+        constexpr auto live = sl::ResourceLifecycle::eValidUntilPresent;
+        sl::Extent dest{0,0,f.display[0],f.display[1]};
+        auto state = mode && !rr() ? D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+                                   : D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        sl::Resource scene(sl::ResourceType::eTex2d, image, state);
+        sl::ResourceTag present[] = {
+            {&scene, sl::kBufferTypeHUDLessColor, live, &dest},
+            {nullptr, sl::kBufferTypeBackbuffer, live, &dest},
+        };
+        check(slSetTagForFrame(*token, viewport, present, 2, list), "DLSS-G resource tags");
     }
 
     void beforePresent() override {

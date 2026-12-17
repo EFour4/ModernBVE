@@ -487,3 +487,4 @@ Workspace fmt check, all-target/all-feature check, strict Clippy and tests exite
 - Windows format, check, strict Clippy and workspace tests passed (418 passed, 0 failed, 0 ignored). Linux x64 and Apple Silicon cross-target Clippy passed. Unix gameplay remains untested.
 - RTX 5070 Ti DX12 validation exercised DLSS Quality Ray Reconstruction and resizing. TMLDN SP1900 ver2022 test reached 5,348 m with SelTrac at 0x6C900000, the 2,200 m PA cue and no reported scenery waits. See docs/beta2 and RELEASE_NOTES.md for captures and limits.
 - Windows portable package passed version and DX12 offscreen smoke tests.
+- DLSS-G uses the same SDR colour conversion as the displayed scene after Ray Reconstruction. The focused DX12 validation test and maximised TML run both recorded 240 presentations per 120 rendered frames.

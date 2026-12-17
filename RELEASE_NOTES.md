@@ -34,6 +34,8 @@ Choose **dlaa-rr** for native-resolution reconstruction on supported RTX cards. 
 
 *F10 during accelerated driving. The displayed FPS is an instantaneous reading.*
 
+**Frame generation tip** — keep the game window in focus. In a separate RTX 5070 Ti test with DLSS-G on, NVIDIA reported 240 presentations for 120 rendered frames in the foreground and only 120 in the background. The extra presentations do not advance train physics.
+
 ## Install and test
 
 Download the archive for your system and verify its matching SHA-256 file. Extract into a writable directory outside your content folders. Bring your own routes and trains.
