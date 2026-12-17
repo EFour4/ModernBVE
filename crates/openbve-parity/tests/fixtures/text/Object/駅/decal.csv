@@ -1,0 +1,8 @@
+; 東京の鉄道駅と電車を表示します。
+CreateMeshBuilder
+AddVertex,0,0,0
+AddVertex,1,0,0
+AddVertex,0,1,0
+AddFace,0,1,2
+LoadTexture,..\../tRaIn/車庫\藍色.bmp,..\../tRaIn/車庫\藍色.bmp
+SetDecalTransparentColor,0,0,255

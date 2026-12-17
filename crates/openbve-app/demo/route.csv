@@ -1,0 +1,9 @@
+With Track
+0,.Limit 54,.Section 0;2;4
+50,.Tr 3;1;91
+100,.Sta Harbour;;;0;R
+180,.Stop 1;5;5
+300,.Curve 500;60
+500,.Section 0;4,.Curve 0
+2000,.Sta Terminus;;;0;R
+2050,.Stop 1

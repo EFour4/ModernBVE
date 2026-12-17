@@ -1,0 +1,36 @@
+name: Windows
+on: [push, pull_request, workflow_dispatch]
+
+permissions:
+  contents: read
+
+jobs:
+  workspace:
+    runs-on: windows-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: ModernBVE
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ModernBVE
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          repository: leezer3/OpenBVE
+          ref: '1.14.1.4'
+          path: reference/OpenBVE-master
+          persist-credentials: false
+          sparse-checkout: |
+            assets
+            source
+      - name: Rust toolchain
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy
+          rustup default stable
+      - run: cargo fmt --all -- --check
+      - run: cargo check --workspace --all-targets --all-features
+      - run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+      - run: cargo test --workspace

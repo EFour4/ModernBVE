@@ -1,0 +1,6 @@
+[Include]
+Position = 1,2,3
+parts\Child.ANIMATED
+..\text\Train\車庫\decal.csv
+[State_Change_Sound]
+File_Names = click.wav,,CLICK.wav

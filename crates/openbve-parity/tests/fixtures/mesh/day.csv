@@ -1,0 +1,5 @@
+CreateMeshBuilder
+Cube,1,2,3
+LoadTexture,..\tExt/Train\車庫/藍色.bmp,missing.bmp
+LoadLightMap,..\tExt/Train\車庫/藍色.bmp
+SetDecalTransparentColor,0,0,255

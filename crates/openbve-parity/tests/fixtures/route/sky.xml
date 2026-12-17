@@ -1,0 +1,4 @@
+<openBVE>
+ <Background><Time>20.00</Time><Texture>night.png</Texture><Mode>FadeOut</Mode><FogDistance>500</FogDistance></Background>
+ <Background><Time>8.00</Time><Texture>day.png</Texture><Repetitions>4</Repetitions></Background>
+</openBVE>

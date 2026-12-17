@@ -1,0 +1,475 @@
+# OpenBVE-RS migration state
+
+## Phase 1 · Step 1 · Workspace foundation
+
+**Complete on 2026-12-17.** Step 2 results and the next checkpoint follow the Step 1 record.
+
+## Reference inventory
+
+The read-only snapshot is at `../reference/OpenBVE-master/source/` relative to this ledger.
+The root `AGENTS.md` now points to this snapshot. The adjacent archive
+`OpenBVE-master.zip` has SHA-256 `d989ce07db7942d04bfafbcf832d2e4a7aff37b23f7acc710f70b985c9c38b98`.
+
+The source tree contains 1,216 C# files. The following are inspected entry points,
+relative to that tree. Step 1 covered workspace structure only, with zero golden fixtures.
+
+| Area | Inspected files |
+| --- | --- |
+| Math and track | `OpenBveApi/Math/Vectors/Vector3.cs`, `OpenBveApi/Routes/Track.TrackFollower.cs` |
+| Route formats | `Plugins/Route.CsvRw/CsvRwRouteParser.cs` |
+| Rendering | `LibRender2/BaseRenderer.cs`, `LibRender2/Shadows/FrustumUtils.cs` |
+| Train simulation | `TrainManager/TrainManager.cs` |
+| Audio | `SoundManager/Sounds.Update.cs` |
+| Plugin isolation | `Plugins/Win32PluginProxy/Win32PluginProxy.cs` |
+| Startup | `OpenBVE/System/Program.cs`, `OpenBVE/System/Program/CommandLine.cs` |
+
+For Phase 5, the inspected C# command line splits options on `=`. Cover both
+the reference forms `/route=...` and `/train=...` and the requested colon forms.
+
+## Verified invariants
+
+- Cargo metadata lists eight libraries and the `openbve-app` binary. All nine
+  manifests inherit the Rust 2024 edition and workspace lint policy.
+- Every current target outside `openbve-rhi` and `openbve-plugin-host` forbids
+  unsafe code. The workspace denies unsafe operations in unsafe functions,
+  undocumented unsafe blocks, `unwrap`, `expect`, `panic!`, `todo!`, and `unimplemented!`.
+- The desktop target requires 64-bit pointers. It supports `--version` only.
+  Two executable smoke tests cover build identification and rejection of mixed
+  version and launch arguments. Simulator startup is pending Phase 5.
+
+## Verification history
+
+Phase 1, Step 1 passed on `x86_64-pc-windows-msvc` with Rust and Cargo 1.98.1.
+Run the following from `openbve-rs/` after each sub-step and stop on any failure.
+
+| Command | Exit | Result |
+| --- | --- | --- |
+| `cargo fmt --all` | 0 | Formatted |
+| `cargo fmt --all -- --check` | 0 | Clean |
+| `cargo check --workspace --all-targets --all-features` | 0 | All nine packages checked |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | 0 | Zero warnings |
+| `cargo test --workspace` | 0 | 2 passed, 0 failed, 0 ignored |
+
+## Phase 1 · Step 2 · Geometry and numerical parity
+
+**Complete on 2026-12-17.** The workspace gate passed on x86_64 Windows MSVC
+with Rust 1.98.1. The new math library uses `glam` and `thiserror` only.
+Both crates and all new integration test targets forbid unsafe code.
+
+### C# coverage
+
+Paths below are relative to `../reference/OpenBVE-master/source/`. Each row
+identifies the behavior covered, without implying a whole-file translation.
+
+| Source files | Implemented behavior |
+| --- | --- |
+| `OpenBveApi/Math/Vectors/Vector2.cs`, `OpenBveApi/Math/Vectors/Vector3.cs` | Planar rotation, normalization, GetVector3, Rotate, RotatePlane, Cross and basis transforms |
+| `OpenBveApi/World/Orientation3.cs`, `OpenBveApi/World/Transformations.cs`, `OpenBVE/Game/World.cs` | Legacy default basis and track/camera yaw, negative local pitch, negative local roll |
+| `OpenBveApi/Routes/Track.Direction.cs`, `OpenBveApi/Routes/Track.TrackElement.cs` | Travel direction, poses, geometry and rail properties |
+| `OpenBveApi/Routes/Track.cs` | Gauge, GetInaccuracies, ComputeCantTangents and geometric SmoothTurns including length, yaw and grade correction |
+| `OpenBveApi/Routes/Track.TrackFollower.cs` | UpdateAbsolute world coordinates, signed partial arcs, Hermite cant, noise blending, adhesion, weather and pitch |
+| `Plugins/Route.CsvRw/CsvRwRouteParser.RouteData.cs`, `Plugins/Route.CsvRw/Structures/Route/Rail.cs` | Geometry defaults and independent incoming/outgoing rail offsets |
+| `Plugins/Route.CsvRw/Namespaces/Track/Track.cs`, `Plugins/Route.CsvRw/Namespaces/NonTrack/Options.cs`, `Plugins/Route.CsvRw/Namespaces/NonTrack/Route.cs` | Signed/unsigned primary cant, turn presence, resolved pitch, radius, adhesion and gauge conventions |
+| `Plugins/Route.CsvRw/CsvRwRouteParser.ApplyRouteData.cs` | Primary blocks, horizontal half-angle chords, secondary rail placement, point cant conversion and subdivision policy |
+| `TrainManager/Car/CarBase.cs` | Roll spring, angular mean of axle cants, gauge pivot, lift and roll from UpdateTopplingCantAndSpring |
+
+Inspected for conventions only were `OpenBveApi/Math/Matrix4.cs` (Matrix4D),
+`OpenBveApi/Math/Quaternion.cs`, `OpenBveApi/Math/Vectors/Vector4.cs`,
+`OpenBveApi/Objects/Mesh.cs`, `LibRender2/BaseRenderer.cs` and
+`LibRender2/Shadows/FrustumUtils.cs`. The new graphics math uses LH +Z forward
+and zero-to-one clip depth. No legacy OpenGL projection or general quaternion
+API was ported.
+
+### Donor and geometry decisions
+
+- Inspected `openbve-route-studio/`. The optional local seed was absent. Adapted
+  `bve-core/src/{alignment,track}.rs`, `bve-core/tests/spline_geometry.rs`
+  and `bve-editor/src/{camera,renderer,geom,bvh}.rs` for block integration,
+  basis construction, camera subtraction, bounds, slabs and tests.
+  Attribution is in `LICENSE-Studio-MIT`. Cargo has no editor, UI or wgpu dependency.
+- `Orientation3.Default` uses the literal `Vector3.Up` (−Y). The track basis uses
+  +Y. Cant is separate from the unrolled centerline. The low rail stays anchored
+  when the gauge pivot is applied. Roll spring state advances on simulation ticks.
+- Binary search selects the outgoing block at a boundary. The stateless follower
+  always reports the selected joint's raw cant and radius, avoiding stale values
+  from a prior call. First and last elements extrapolate as in the reference.
+  Secondary rails use contiguous spans. Mesh interpolation uses the actual chord
+  while the follower advances by nominal metres along its unit direction.
+- CSV/RW uses straight and circular geometry, including its original chord
+  rounding and approximate turn fitting. An explicit zero Turn enables subdivision.
+  Standalone cubic Hermite and planar clothoid evaluation does not replace the
+  reference path. Varying-curvature queries above 1,024 integration steps return
+  a typed error. The reference warns for CurveTransition and PitchTransition.
+
+### Golden fixtures and verified invariants
+
+The 37 numerical tests in `crates/openbve-parity/tests/` passed in debug and
+release. They include C# comparisons and independent analytic tests.
+
+| Suite | Passed | Evidence |
+| --- | ---: | --- |
+| `frames.rs` | 8 | Rotation signs, orthonormal basis, 1 km indexing, model/view transforms and 15,000 samples from 0.1–500 m at 150 km with errors below 0.05 mm |
+| `track.rs` | 8 | 45 C# rows, 4 km S-curve, +120/−90 per mille, 160 joints per gauge below 1e-9 m centerline discontinuity, secondary chords, turns and 60 km precision |
+| `cant.rs` | 9 | Sign rules, point conversion, tangent limiting, inaccuracy, spring response and low-rail pivot for 1.435 m and 1.067 m gauges |
+| `culling.rs` | 7 | Standard-Z and default Reverse-Z for perspective and orthographic lenses, all six planes, transformed views, boxes, spheres and ray slabs |
+| `spline.rs` | 5 | Analytic cubic derivatives, Fresnel samples, inflections, circular and straight limits and invalid inputs |
+
+From the workspace root, run
+`pwsh -NoProfile -File "./crates/openbve-parity/tests/fixtures/generate-track.ps1"`
+to regenerate `track.txt`. The script compiles selected numeric C# bodies from
+this snapshot against resolved block inputs. It omits host events and the object
+viewer branch. Two runs produced identical SHA-256
+`cdcae76c945eca2731565038b8f93ef75f039952a90267e7c34e7173f241b050`.
+Cargo tests read the checked-in text using a manifest-relative path and require
+no C# toolchain. Tolerances are 1e-9 m for positions, 1e-11 for axes and 1e-13 m
+for cant. The S-curve joint bound applies to unsmoothed blocks. Smoothed turns
+are checked against C# samples and retain its discrete approximation.
+
+### Step 2 verification
+
+Disabled Cargo incremental compilation for the verification runs because the
+Windows cache reported a hard-link fallback. No lints were suppressed.
+
+| Command | Exit | Result |
+| --- | --- | --- |
+| `cargo fmt --all` | 0 | Formatted |
+| `cargo fmt --all -- --check` | 0 | Clean |
+| `cargo check --workspace --all-targets --all-features` | 0 | All nine packages |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | 0 | Zero warnings |
+| `cargo test --workspace` | 0 | 39 passed, 0 failed, 0 ignored, including 2 app smoke tests |
+| `cargo test --release -p openbve-parity` | 0 | 37 passed |
+| `cargo doc -p openbve-math --no-deps` | 0 | Rustdoc warnings denied |
+
+## Phase 1 · Step 3A · Asset and object formats
+
+**P1_3A verified on 2026-12-17.** The workspace now has 58 asset tests,
+37 numerical parity tests and two application smoke tests. The cases below
+define the verified scope. The compatibility notes record remaining differences.
+
+### Implementation and donor reuse
+
+- `.cargo/config.toml` disables incremental compilation for this workspace.
+  Both crates forbid unsafe code. The format dependency tree contains no
+  graphics backend or editor UI. The public types live in `openbve-formats/src/common.rs`.
+- Inspected `openbve-route-studio/crates/`, including `bve-mesh-ops`. Adapted
+  `bve-core/src/{assets,encoding}.rs` and `bve-formats/src/{text,texture,mesh,csv_b3d,animated,function}.rs`
+  for encoding probes, component lookup, image dispatch, mesh storage, tokenization,
+  declaration parsing and expression scanning. Adapted the CSV/B3D, animated
+  and function tests. Kept the simulator's face-corner normals, winding,
+  material lifetimes, conditional evaluation and query catalogue. No mesh
+  optimization runs at parse time. Attribution is in `LICENSE-Studio-MIT`
+  and `LICENSE-OpenBVE-BSD`.
+- The disk mesh readers resolve material filenames against the declaring asset.
+  In-memory parsers and animated declarations preserve authored references.
+  `load_animated` expands nested includes, resolves states and sound paths,
+  and rejects cycles or more than 32 levels of nested files.
+  Callers can use `AssetVfs` with a shared package root to bound traversal.
+  The unscoped combine helpers return the last candidate even if absent,
+  following the C# fallback rule.
+
+### Reference map
+
+The following paths are relative to `../reference/OpenBVE-master/source/`.
+The module documentation and tables below identify the
+reference routines and data definitions used for this checkpoint. Host and
+renderer classes are cited for their asset semantics only.
+
+| Area | C# sources |
+| --- | --- |
+| Paths, text and numeric fields | `OpenBveApi/System/{Path,Path.Loksim3D,Text,TextEncoding}.cs`, `OpenBveApi/Math/Math.cs` |
+| Standard textures and ACE | `Plugins/Texture.BmpGifJpegPngTiff/{Plugin.Parser,BMP/BmpDecoder,GIF/GifDecoder,PNG/PngDecoder}.cs`, `Plugins/Texture.Ace/Plugin.Parser.cs`, `OpenBVE/System/Options.cs` |
+| Transparency, colors and wrap | `OpenBveApi/Textures/{Textures,Textures.Functions,Textures.OpenGLWrapMode,Textures.TransparencyType}.cs`, `OpenBveApi/Graphics/Colors.{Color24,Color32}.cs` |
+| Mesh and materials | `OpenBveApi/Objects/{Mesh,MeshFace,MeshMaterial,MeshMaterial.Flags,Glow,Helpers/Material,Helpers/MeshBuilder,ObjectTypes/StaticObject}.cs`, `OpenBveApi/Math/{Matrix4,Vectors/Vector3}.cs` |
+| CSV and B3D | `Plugins/Formats.OpenBve/{CSVB3D/CSVB3DFile,Enums/CSVB3D/CSVB3DKey,Enums/CSVB3D/CSVB3DSection}.cs`, `Plugins/Object.CsvB3d/{Plugin.NewParser,Primitives/Cube,Primitives/Cylinder}.cs` |
+| DirectX | `Plugins/Object.DirectX/{Plugin,Parsers/NewXParser,Helpers/Block,Helpers/MsZip,Helpers/Templates,Helpers/TokenID,Helpers/VertexElement}.cs` |
+| LokSim3D | `Plugins/Object.LokSim/{Plugin,Functions,ObjectParser,GroupParser}.cs` |
+| Animated assets | `Plugins/Object.Animated/{Plugin.Parser,Enums/AnimatedKey,Enums/AnimatedSection}.cs`, `Plugins/Formats.OpenBve/{CFG/ConfigFile,Block}.cs`, `OpenBveApi/Objects/ObjectTypes/AnimatedObject/{AnimatedObject,AnimatedWorldObject,AnimatedWorldObject.StateSound}.cs` |
+| Compiler, interpreter and damping | `OpenBveApi/FunctionScripts/{FunctionScript,FunctionScript.Notation,Instructions}.cs`, `OpenBVE/Game/ObjectManager/AnimatedObjects/FunctionScripts.cs`, `OpenBveApi/{Objects/Damping,Math/Extensions,Interface/Time,System/Hosts/HostInterface}.cs` |
+| Enum aliases and palette defaults | `Plugins/Formats.OpenBve/EnumCache.cs`, `OpenBveApi/Graphics/Colors.ColorPalettes.cs` |
+| Moving objects and sounds | `OpenBveApi/Objects/ObjectTypes/{AnimatedObject/TrackFollowingObject,WorldSound}.cs`, `OpenBveApi/Routes/Track.TrackFollower.cs` |
+
+### Verified invariants
+
+| Suite | Tests | Evidence |
+| --- | ---: | --- |
+| `encoding_vfs` | 6 | BOMs, legacy codecs, original offsets, malformed input, CP932 and CP950 sibling references, ordinal case, parent traversal and fallbacks |
+| `assets` | 2 | Disk objects through VFS, material texture lookup, color keys and masks |
+| `textures` | 14 | Native RGBA8, exact keys before filtering, 1/2/4/8/24/32-bit BMP, missing and short palettes, PNG, GIF frames, JPEG, TIFF, masks, raw and compressed ACE RGB, mask, alpha and DXT1 |
+| `mesh` | 15 | VB6 prefixes, CSV/B3D aliases, blend and wrap recovery, transforms, procedural geometry, normals, UVs, 70,003 vertices with indices 70000–70002 |
+| `mesh_x` | 4 | XOF 0302/0303, 32/64-bit floats and txt/bin/tzip/bzip in 16 combinations, dictionary decompression, nested frames, normals, UVs, colors, materials, DeclData and malformed streams |
+| `loksim` | 3 | Per-face pixel UVs, first-pixel key, double-sided flags, nested group transforms, visibility, billboard and cycle handling |
+| `animated` | 6 | Axis functions, damping, refresh, UV wrapping, state changes, initial state zero, absolute axle and relative sound movement |
+| `animated_assets` | 2 | Nested object offsets, sound ownership, case-insensitive state paths, missing slots, forced texture repeat and cycle rejection |
+| `script` | 6 | 384 C# numerical samples within 1e-12, 172 compiler query spellings, three additional interpreter bindings, indexed plugin state, doors, seeded binary Plus evaluation order, previous value and stack validation |
+
+### Reproducible fixtures
+
+Under `crates/openbve-parity/tests/fixtures/`, reran `text/generate.ps1`,
+`mesh/generate-mesh.ps1`, `texture/generate-texture.ps1` and `script/generate.ps1`
+in separate PowerShell 7 processes. The generators compile selected C# bodies
+with isolated dependencies. The emitted bytes matched on regeneration.
+DirectX, LokSim and animated declaration expectations are derived by hand
+from the cited source. Tests use `CARGO_MANIFEST_DIR` or inline input and
+require no installed C# runtime. `.gitattributes` preserves fixture bytes.
+
+| Artifact | SHA-256 |
+| --- | --- |
+| `SHA256SUMS` covering 22 Step 3A fixture files | `296686666c39d18e1e4f9a0aec0408001e68a15c8cf89018a25a1123c56bb66e` |
+| `mesh/mesh.txt` | `c9702b93355ed1fa63ae2aa371171e341d38f35a04678329a8c33f471c3bd2c9` |
+| `mesh/prefixes.txt` | `b2129af6edb42722de854f10617559e5dfa26c35504f822abcb9af2f96b235a8` |
+| `script/queries.txt` | `de48be3b411b5cfda47e1246a3e60a3dc8763dcd05677b8cd4d77dcac4781b49` |
+| `script/traces.txt` | `96c6d13b768c8aa7f1bb646179237229adda57c405e331481905cab09ecf674a` |
+| `texture/pixels.txt` | `b1f1398da0810c0707c6b3ef58b6962dc8a02559eaf357eff11d5549a2f37c1e` |
+
+### Compatibility notes
+
+- Automatic detection uses chardetng, strict UTF-8 validation and filename
+  exceptions. Short or ambiguous inputs can differ from Ude. Supply an
+  explicit encoding to bypass guessing. Malformed input returns a typed error.
+- The image crate handles standard codecs. Optional palette approximation,
+  GDI-specific behavior and optional BveTsHacks file exceptions are outside
+  this path. An entirely transparent image is a cutout with
+  `is_fully_transparent()` true. For RGB plus an RGBA mask the Rust reader
+  uses the expanded opaque source alpha where C# reads past its source buffer.
+- CSV/B3D text overlays stay as metadata. The reference GetNextBool rejects
+  crossfade and shadow inputs. Warnings and metadata retain those directives.
+  LokSim package and user search folders are caller-supplied.
+- The host provides runtime query values. External C# script paths are
+  preserved with diagnostics and execution returns an unsupported-feature error.
+  The VM supports a shared seeded host stream. Fixed random functions sample
+  once per script state on first use. Extra aliases include asin, acos,
+  atan2, radius, cant and sectionaspectnumber.
+- Invalid assets can fail earlier than in the legacy loader. Limits include
+  512 MiB texture buffers, one million cylinder sides and 96 script nesting
+  levels. The fixture suite does not establish compatibility with every
+  community object or optional compatibility setting.
+
+### Step 3A verification
+
+Ran `cargo fmt --all` before the gate. All commands exited 0 without warnings.
+
+| Command | Result |
+| --- | --- |
+| `cargo fmt --all -- --check` | Clean |
+| `cargo check --workspace --all-targets --all-features` | All nine crates |
+| `cargo clippy --workspace --all-targets --all-features -- -D warnings` | Clean |
+| `cargo test --workspace` | 97 passed, 0 failed, 0 ignored |
+| `cargo test --release -p openbve-parity` | 95 passed, 0 failed, 0 ignored |
+| `cargo doc -p openbve-formats --no-deps` | Clean with `RUSTDOCFLAGS=-D warnings` |
+
+## Phase 1 · Step 3B · CSV/RW routes and train formats
+
+**Complete on 2026-12-17.** Added `openbve_formats::{route,train,cab}` and 48 parity tests.
+Studio `bve-core/src/route.rs` and `tests/legacy_routes.rs` supplied rail and signal logic and cases
+under `LICENSE-Studio-MIT`. Studio traffic previews lacked the simulator train and cab loaders.
+
+| Rust surface | C# sources relative to the snapshot |
+| --- | --- |
+| Route expansion and normalized commands | `Plugins/Route.CsvRw/CsvRwRouteParser.{Preprocess,PreprocessOptions,Functions}.cs`, `Structures/Expression.cs`, `OpenBveApi/Math/Math.cs` |
+| Settings, scenery, stations, railway events | `Plugins/Route.CsvRw/Namespaces/{NonTrack,Track}/`, `Structures/`, `XML/{StationXml,MarkerScript,DynamicLight,DynamicBackground}.cs` |
+| Block inheritance, rail spans, event deltas | `CsvRwRouteParser.{RouteData,ApplyRouteData}.cs`, `OpenBveApi/Routes/Track.cs` SmoothTurns, `RouteManager2/Events/Transponder.Types.cs` |
+| Consist and train.dat | `Plugins/Train.OpenBve/Train/BVE/{TrainDatParser,TrainDatparser.Formats,ExtensionsCfgParser}.cs`, `TrainManager/Power/BVE/BVEAccelerationCurve.cs` |
+| Cab, sounds, ATS | `Plugins/Train.OpenBve/Panel/{PanelCfgParser,Panel2CfgParser}.cs`, `Sound/SoundCfg.{Base,Bve2,Bve4,Ats}.cs`, `Plugins/Formats.OpenBve/{CFG/ConfigFile,Block}.cs`, `TrainManager/SafetySystems/Plugin/Plugin.Functions.cs` |
+
+Reproduce compiled C# traces with `crates/openbve-parity/tests/fixtures/{preprocess,route,train}/generate.ps1`.
+They exercise preprocessing, geometry switch cases and both acceleration formulas. Other cases use source-derived expectations.
+The new tests cover expansion/XML (8), runtime routes (16), train/consist (12) and cab/sound/ATS (12).
+Routes preserve source commands and diagnostics. The math builder consumes resolved blocks and separate secondary spans.
+Assets remain host-loadable references. Optional per-route patches, Hmmsim extensions and external XML sub-blocks have limited coverage.
+Limits include 64 include levels, 500,000 blocks, 2 million subdivided elements and 65,536 cars.
+Ran fmt and fmt check, all-target/all-feature workspace check and Clippy with warnings denied, and workspace tests.
+All exited 0. **145 passed, 0 failed, 0 ignored.** Formats rustdoc passed with warnings denied.
+
+## Phase 2 · A · RHI, render graph, shaders and Direct3D 11
+
+**Complete on 2026-12-17.** `openbve-rhi` provides safe device, queue, encoder, buffer, texture and pipeline traits.
+The ordered graph tracks whole resources, rejects conflicting roles and orders repeated writes.
+DX11 unbinds views on transitions, retains recorded resources and rejects foreign devices. RT is unsupported.
+
+| RHI behavior | C# reference under `LibRender2/` |
+| --- | --- |
+| Indexed instance counts and element offsets | `BaseRenderer.cs` 2270–2306, `openGL/IndexBufferObject.cs` 132–155 |
+| Depth equality and cascade write-to-read transitions | `BaseRenderer.cs` 468–469, `Shadows/CascadedShadowMap.cs` 126–142 |
+| Per-stage compilation and error logs | `Shaders/AbstractShader.cs` 101–133 |
+
+Studio `bve-editor/src/renderer.rs` 1836–1841, 2113–2117 guided Reverse-Z (D32, clear 0, GreaterEqual).
+Naga translates validated WGSL to SPIR-V, SM5 and SM6.6 HLSL. FXC compiles SM5, DXC validates DXIL.
+Windows tests resolve DXC through `DXC`, PATH or the x64 Windows SDK. Pin `DXC` for repeatable builds.
+The initial graphics layout uses vertex/instance IDs and RGBA8+D32. Compute binds one writable raw buffer at u0.
+Hardware FL 11_1 and WARP passed headless compute, GPU-written indirect batches and exact color/depth readback.
+Forced FL 11_0 WARP also executed SM5. Added 11 unit and 5 integration tests in `openbve-rhi`.
+Workspace fmt, fmt check, all-target/all-feature check and Clippy (-D warnings), and tests exited 0.
+**161 passed, 0 failed, 0 ignored.**
+
+## Phase 2 · B · Vulkan 1.3 and Direct3D 12
+
+**Complete on 2026-12-17.** Both headless backends use gpu-allocator and synchronous queue completion.
+DX12 uses fences, a shader-visible heap, SM6.6 direct indexing and ExecuteIndirect with GPU-expanded
+root constants for WGSL vertex and instance offsets. WARP and forced SM5 offsets passed.
+Vulkan uses ash, timeline semaphores, dynamic rendering, descriptor indexing and DrawIndexedIndirectCount.
+CountedEncoder reads a GPU-written count. AccelerationDevice builds indexed BLAS and retains them in TLAS.
+
+| Shared offscreen behavior | C# reference under LibRender2 |
+| --- | --- |
+| u32 index offsets and instance counts | openGL/IndexBufferObject.cs 153–155, BaseRenderer.cs 2270–2306 |
+| Equal-depth replacement | BaseRenderer.cs 468–469, 623 |
+
+Studio bve-editor/src/renderer.rs 1839 and 2116 guided the D32 Reverse-Z clear and comparison.
+Native DXR 1.1 and Vulkan KHR queries tested hit distance, IDs, masks and misses after dropping source handles.
+DX11 and DX12 hardware and WARP, plus Vulkan on the RTX 5070 Ti, passed shared compute and RGBA8/D32 readback.
+Verified missing-ICD skip separately. No Vulkan CPU ICD or validation layer was installed.
+RHI has 17 unit and 8 integration tests. Workspace fmt, fmt check, all-target/all-feature check,
+Clippy with warnings denied and workspace tests exited 0. **170 passed, 0 failed, 0 ignored.**
+
+## P3 · GPU-driven renderer
+
+**Complete on 2026-12-17.** `openbve-render::Renderer` submits a tiled WGSL compute rasterizer.
+The RHI copies persistent geometry, spline transforms and resident BC blocks into reusable frame storage.
+Two visibility passes consume previous and current reverse-Z pyramids. No CPU visibility readback is needed.
+
+| Behavior | Reference relative to OpenBVE-master/source |
+| --- | --- |
+| u32 draws, eye-relative transforms and inclusive depth | LibRender2/BaseRenderer.cs 468–469, 1602, 2153–2155, 2270–2306 and openGL/IndexBufferObject.cs 153–155 |
+| Track frames and repeat placement | Plugins/Route.CsvRw/CsvRwRouteParser.ApplyRouteData.cs 785–788, 836, 876 and Structures/Route/Pole.cs 20–56 |
+| Frustum and glass depth policy | LibRender2/Shadows/FrustumUtils.cs 14–35 and OpenBVE/Graphics/NewRenderer.cs 234–249 |
+| Keyed mip colors and coverage | OpenBveApi/Textures/Textures.Functions.cs 559–578, LibRender2/Textures/TextureManager.cs 792–814, BaseRenderer.cs 1325–1337 and ../assets/Shaders/default.frag 292–300 |
+
+Studio sources under LICENSE-Studio-MIT include bve-editor/src/{meshdata,culling,renderer}.rs,
+bve-mesh-ops/src/loft.rs and bve-fidelity/src/upscaler.rs for motion conventions.
+Callers choose material, LOD, resident mip and repeat intervals. Safe collapses yield up to three LODs.
+Meshlets hold up to 64 vertices and 126 triangles. BC7 mode 6, BC5 and BC4 are sampled in WGSL.
+Four-sample alpha coverage, weighted blended glass and 16-phase jittered TAA are modern renderer choices.
+Tests cover geometry (9), texture streaming (6), visibility (5) and integrated frames (3).
+DX11 WARP, DX12 and Vulkan verified late visibility recovery, glass order, tile overflow and reduced
+subpixel wire variation at 150 km. Full-route performance remains unmeasured.
+Workspace fmt, fmt check, all-target/all-feature check, Clippy with warnings denied and tests exited 0.
+**193 passed, 0 failed, 0 ignored.**
+
+## P4 · Hybrid lighting and raster fallback
+
+**Complete on 2026-12-17.** `openbve_render::lighting::LitRenderer` shades resolved surfaces before TAA.
+The app initializes the selected graph with `--rt auto|on|off`. Unsupported tiers always use raster.
+DXR 1.1 and Vulkan KHR use asynchronous compact copies after synchronous BLAS size queries.
+RoutePage shares fixed meshlets. Moving geometry uses pooled refits and a camera-relative TLAS each frame.
+Inline passes trace central and disk sun rays, RTAO, one diffuse bounce with sun visibility and gated gloss.
+SVGF uses motion, depth, normals, luminance moments and two à trous passes. RT treats cutouts as opaque.
+Raster uses four stabilized cascades, GTAO, SSR and radial tunnel irradiance probes.
+
+| Behavior | Reference under OpenBVE-master |
+| --- | --- |
+| Sun, two-sided casters and alpha | source/LibRender2/Shadows/Shadows.cs 123–145, 258–283 and assets/Shaders/shadow_depth.frag 39–53 |
+| Splits, stable bounds and snapping | source/LibRender2/Shadows/FrustumUtils.cs 44–57, 79–96 and CascadedShadowCaster.cs 15–23, 110–169 |
+| Shadow filtering | assets/Shaders/default.frag 126–183 |
+
+Studio bve-editor/src/bvh.rs 121–145 guided refit policy and bve-fidelity/src/upscaler.rs 20–27 guided motion.
+Added 2 RHI, 9 render and 2 CLI tests. Golden buffers cover 150 km coordinates, 1 cm wires, penumbra,
+moving doors, SVGF rejection and variance reduction on Vulkan and DX12, plus DX11 WARP fallback.
+DX12 GPU validation reported no errors. Vulkan passed readback without an installed Khronos validation layer.
+Workspace fmt, fmt check, all-target/all-feature check and Clippy with warnings denied passed.
+**206 passed, 0 failed, 0 ignored.**
+
+## P5_A · Deterministic rail physics and spatial audio
+
+**Complete on 2026-12-17.** `openbve_sim::World` advances primary-track traffic at 120 Hz with interpolated car poses.
+Train uses a rigid consist, per-car pneumatic equipment, charged main reservoirs and deterministic AI feedback.
+BVE notch curves are standard. Optional measured VVFI envelopes, extra curve drag and tunnel factors require caller data.
+
+| Behavior | Reference under OpenBVE-master/source |
+| --- | --- |
+| Integration, slip, roll | TrainManager/Train/TrainBase.Physics.cs 254–290, Car/CarBase.cs 911–1113 and 1185–1537, Car/Axle/BVEAxle.cs 23–40, Car/Systems/ReadhesionDevice.cs 32–104 |
+| Motor and atmosphere | TrainManager/Motor/BVE4/BVEMotorCar.cs 21–45, Power/BVE/BVEAccelerationCurve.cs, RouteManager2/Climate/Atmosphere.cs 20–116 |
+| Brakes and delays | Plugins/Train.OpenBve/Train/BVE/TrainDatParser.cs 1251–1330, TrainManager/Handles/{Power,Brake}, Brake/CarBrake.cs 90–120, Brake/AirBrake/{AutomaticAirBrake,ElectricCommandBrake,ElectromagneticStraightAirBrake}.cs, Train/BrakeSystem.cs 13–96 and 204–223 |
+| Stops, interlocks and AI | RouteManager2/Stations/RouteStation.cs 48–118, TrainManager/Train/{Station,Doors}.cs, OpenBVE/Game/AI/AI.SimpleHuman.cs 474–609 and 779–899 |
+| Signals and beacons | RouteManager2/CurrentRoute.cs 161–400, SignalManager/Section.cs 146–221, Events/Transponder.cs 39–76, TrainManager/SafetySystems/Plugin/Plugin.cs 664–695 |
+| Sound | TrainManager/Car/Systems/{RunSounds,FlangeSounds}.cs, Train/TrainBase.Physics.cs 191–231, Motor/BVE4/MotorSound.cs 59–155, OpenBVE/Audio/Sounds.Update.cs 48–170 |
+| Decoding | Plugins/Sound.{RiffWave,Vorbis}/Plugin.Parser.cs, Plugins/Sound.Flac/Decoder.cs, OpenBveApi/Sounds/Sounds.cs 126–301 |
+
+Headless stereo mixer accepts car/listener state and WAV PCM/float/MS ADPCM, FLAC or Ogg Vorbis sound banks.
+Same-clip motor interpolation and damped tunnel reverb are extensions. Studio had no matching train dynamics.
+`openbve-parity/tests/fixtures/physics/generate.ps1` compiles C# methods for one empty 40 t motor car, 134 samples.
+Stops from 9 m/s measured 42.969428 m automatic, 46.852587 m straight air and 50.116107 m electric service.
+From 25 m/s, regenerative braking took 222.240789 m and emergency took 228.451150 m.
+Added 22 simulation, 11 audio and 8 differential tests. Workspace fmt, fmt check, all-target/all-feature check,
+Clippy with warnings denied and tests exited 0. **247 passed, 0 failed, 0 ignored.**
+
+## P5_B · Plugin bridge and desktop simulator
+
+**Complete on 2026-12-17.** A 64-bit winit app drives the 120 Hz world, lighting renderer and stereo mixer.
+Windows uses XInput, GDI readback presentation and WASAPI. Headless defaults to AI at 60 rendered frames/s.
+Build the x86 worker with `crates/openbve-plugin-host/worker/build.ps1 -Output target/debug`.
+Two bounded 16-slot queues feed sequence-checked pipes. Timeout or crash terminates the session and trips emergency braking.
+
+| Behavior | Reference under OpenBVE-master/source |
+| --- | --- |
+| Native ABI and clock | Plugins/AtsPluginProxy/AtsPluginProxy/AtsPluginProxy.cpp 9–59, 210–240 and Plugins/Win32PluginProxy/Win32PluginProxy.cs 117–155, 221–276, 359–406 |
+| IRuntime | TrainManager/SafetySystems/Plugin/{NetPlugin.cs 92–121, 302–321, Plugin.Functions.cs 113–147, Plugin.cs 136–185, 222–259, 608–695}, TrainManager/Train/TrainBase.cs 518–538 |
+| CLI, controls and cameras | OpenBVE/System/{Program/CommandLine.cs 20–36, Input/ProcessControls.Digital.cs 28–63, 575–640, 1091–1117, GameWindow.cs 1074–1103, Program.cs 397–399} |
+| Objects and sound | Plugins/Route.CsvRw/Structures/Route/FreeObject.cs 37–42, TrainManager/Car/Systems/FlangeSounds.cs 31–51, TrainManager/SafetySystems/Plugin/ProxyPlugin.cs 197–248 |
+
+Added 13 app and 11 host tests including unmodified Plugins/OpenBveAts/{Plugin.cs 45–65, Train.cs 217–235}.
+DX11 raster, DX12 inline and Vulkan raster reached Harbour at 180.102053 m, zero speed, right doors open,
+5,400 plugin ticks, one beacon and 2,160,000 stereo frames each. Native ATS also blocked AI traction.
+Procedural track and platforms supplement static primary-rail objects and car bodies. No instrument or texture pass.
+See app and worker READMEs for controls, managed context and callback limits. Physical devices were not exercised.
+Workspace fmt, fmt check, all-target/all-feature check, strict Clippy and tests exited 0. **271 passed, 0 failed, 0 ignored.**
+
+## Phase 6, Step 1 · Hardware presentation and materials
+
+**2026-12-17, overnight-auto, based on 528742d.** Winit presents renderer storage and HUD directly to
+DXGI flip-discard or Vulkan Win32 MAILBOX/FIFO. DX12 fences after Present to retire backbuffer use.
+DX12 uses DXC SM 6.6 only. DX11 retains SM 5. Hardware preference, GPU validation, frame dumps and controls are in the app README.
+
+| Behavior | OpenBVE reference, relative to source unless noted |
+| --- | --- |
+| Decals, mips, wrap | OpenBveApi/Textures/Textures.Functions.cs 559–578, OpenBveApi/Objects/Mesh.cs 89–126, LibRender2/Textures/TextureManager.cs 792–814 |
+| Winding, night, emission, alpha | LibRender2/BaseRenderer.cs 1602–1610 and 1647–1814, ../assets/Shaders/default.vert 110–122 and default.frag 260–300 |
+| Placement and sky | Plugins/Route.CsvRw/CsvRwRouteParser.ApplyRouteData.cs 115–151, 275–305, 663–967 and Structures/Route/FreeObject.cs 37–55 |
+| Cab, panel and texture scripts | Plugins/Train.OpenBve/Plugin.cs 587–614, TrainManager/Car/CarBase.cs 713–754, OpenBveApi/Objects/ObjectTypes/AnimatedObject/AnimatedObject.cs 383–410, 688–698, OpenBVE/Game/ObjectManager/AnimatedObjects/FunctionScripts.cs 936–1018, 1230–1240 |
+
+RTX 5070 Ti, Vulkan 621.40 and DXGI 32.0.16.2140. Vulkan 1.3 and DX12 inline rays, DX11 raster.
+All three passed physical RGBA/ACE readback, winit resize, HUD and shutdown with validation. Vulkan used a process-local Khronos layer manifest.
+Two-frame graphics captures per backend at Lo Wu 4543 m (EAL2024 TGMT-EX) and Tuen Mun 999.5 m (TMLDN 20144), plugins disabled.
+The original EAL and TML paths ran 600 callbacks each under sandbox restrictions. SHA-256, write times and attributes matched on all 4,522 checked files.
+The app gives ATS a private train copy. Native unload mirrors Win32PluginProxy.cs 175–188 and AtsPluginProxy.cpp 186–205.
+Forced relocation in the sandbox exposed duplicate SelTrac relocation entries and caused error 1114 before ATS Load.
+Under ordinary Windows settings, workspace copies of TGMT-EX, TML and KCRWR on the demo route loaded SelTrac at 0x6C900000.
+All three completed 600 callbacks and shut down cleanly. Beacon, ATP and ATO behavior on full routes remains unverified.
+Limitations include synchronous page refresh, 1 GiB grouped texture budget, opaque inline cutout shadows, and two unsupported TranslateYDamping keys on the R-Train.
+Workspace fmt check, all-target/all-feature check, strict Clippy and tests exited 0. **303 passed, 0 failed, 0 ignored.**
+
+## Phase 6, Step 2 — Classic launcher and active train trials (checkpoint complete)
+
+- Branch `overnight-auto`, safety checkpoint `87be148`. No arguments opens the classic light launcher. Route, train, headless and dump switches bypass it. Local settings stay in `Settings/`.
+- Layout, editor and controls follow `OpenBVE/UserInterface/formMain.*`, `System/Options.cs`, `System/Input/{Controls,ProcessControls.*}.cs`, `OpenBveApi/Interface/Translations` and `RouteManager2/Illustrations/RouteMap.cs`.
+- HUD, loading and menu map to `OpenBVE/Graphics/HUD/HUD.cs`, `Graphics/Renderers/Overlays.*`, `Game/Menu/Menu.SingleMenu.cs` and `LibRender2/Loading/Loading.cs`.
+- Embedded 2D and animated 3D timetables, weather and wiper sweeps follow `Plugins/Train.OpenBve/Panel/Panel2CfgParser.cs`, `OpenBVE/Game/Timetable.cs` and `TrainManager/Car/Windscreen/`. R-Train translation damping follows `Object.Animated/Plugin.Parser.cs` and `OpenBveApi/Objects/Damping.cs`.
+- Options editor checks cover the reference serializer's scalar fields. Injected XInput tests cover capture, axes, buttons, hats, dead zones and disconnect. Physical controller and pixel-exact WinForms comparisons remain unverified. Some legacy settings and specialist commands (uncoupling, independent locomotive brakes, switch menu) lack runtime equivalents.
+- Jump, scoring and callbacks follow `TrainBase.TrainMovement.cs`, `OpenBVE/Game/Score`, `TrainManager/SafetySystems/Plugin` and `Plugins/Win32PluginProxy`.
+- Per-car speeds, motor mass compensation, slack and braking checked against `TrainDatParser`, `TrainBase.UpdateSpeeds`, `CarBase.UpdateSpeed`, `BVEMotorCar`, `ElectricCommandBrake` and `ConstantSpeedDevice`. Compiled C# 4M4T P2 start and service stop on 30‰ in `crates/openbve-parity/tests/fixtures/physics/consist.txt`.
+- `consist.md` records baseline pressures, handles and beacon offsets. First miss was 8.826 m short at ETS. DetailManager fed SelTrac its own brake output via 12 identical entries. The private session retains OS_Ats1 and loads SelTrac once. No forced traction or altered stop windows.
+- The x86 worker links at 0x00400000, reserves the preferred base when available and acknowledges unload before bounded process cleanup. TML `kcrwr_seltrac.dll preferred=0x6C900000 actual=0x6C900000 reserved=True`. EAL bridge also loaded it at 0x6C900000.
+- Separate 120 Hz trials (`OPENBVE_LEGACY_TEST=1 OPENBVE_LEGACY_EXTENDED=1`) in `target/phase6/ats-check/{EAL,TML,TML2022}-telemetry.log` ran without rendering every frame. RTX 5070 Ti UI captures used Vulkan 621.40 and DXGI 32.0.16.2140.
+- EAL2024 TGMT-EX R-Train ATO 15/15, 374,818 calls, 334 moving beacons, 374,817 panel changes, 241 sound changes, terminal 42,100.120 m.
+- TMLDN 20144 SP1900 ATO 27/27, 545,813 calls, 303 moving beacons, 48,127 panel changes, 272 sound changes, terminal 57,150.106 m. Crossed 41,833.024 m at 22.411 m/s P2 B0, minimum run speed 0 m/s.
+- DX12 RT uses reusable staging, batched BLAS work and fence polling. 5,331 MiB texture budget with pinned cab textures. `TML-sequenced.log` recorded 8 swaps through 2,949.6 m, 225.4 m peak offset inside 250 m overlap, p99 2.192 ms and max 14.500 ms (previous 19.537 / 134.979 ms). No validation errors or unload timeout. Rapid switch/cancel and worker teardown tests passed.
+- Vulkan and DX12 inline cutout tests passed 49,152 rays each. Both `*-cutout.png` SHA-256 values are `8613D758FC16CBBB69CBCD1AE490C2CEB4C2BCF033DFD3644931CEB526D5916B`.
+- 20 PNGs in `target/phase6-step2/` cover EAL-map, TML-gradient, EAL-timetable and TML-jump across Vulkan and DX12 RT on/off and DX11 raster. Each zh-HK chart matches across the five configurations. Swapchain, CJK, scissor, instrument and resize tests passed.
+- UserData SHA-256 and UTC write timestamps matched all 109,069 files before and after trials. No additions or deletions. See `target/phase6-step2/integrity-{pre,post}.log`.
+- `cargo fmt --all -- --check`, `cargo check --workspace --all-targets --all-features`, `cargo clippy --workspace --all-targets --all-features -- -D warnings` and `cargo test --workspace` passed without compiler warnings. **356 passed, 0 failed, 0 ignored**. Managed fixtures used workspace-local TEMP and TMP.
+
+### Cab and native DPI checkpoint (`78e36c3`, 366 tests)
+- Compared isolated OpenBVE 1.14.1.4 and Rust maximized at Lo Wu. Rust DX12 used 2560×1369 physical pixels. Launcher and HUD follow Windows DPI with a 75–300% override. Notification references include GameWindow.cs, Overlays.GameMessages.cs and TrainManager/Train/Station.cs.
+- FunctionScripts.cs speedometer queries use per-car perceived speed. Standalone captures reset temporal history and force cab update with settled damping per CarBase.UpdateCarSectionElement. Interactive animation retains its refresh interval and damping.
+- RTX 5070 Ti DX12 validation, private EAL2024 TGMT-EX at tick 11937. TGMT and TMS showed 18 km/h at 18.001 perceived. Plugin target 0 km/h, distance 1520 m, authority 1580 m and dock state 2 matched submitted objects and UVs. Full EAL regression 15/15 stops, 334 beacons.
+- TMLDN 20144 SP1900 EMU ver2022 used the supplied two-module manifest. SelTrac preferred and actual 0x6C900000. Semi-automatic boarding now prevents the test driver from reopening doors. 27/27 stops, 303 beacons, 545693 callbacks, 22.413 m/s at 41833 m, minimum 0 m/s. Original SP1900 regression also 27/27.
+- At tick 18206 the SelTrac speedometer and TIMS showed 18 km/h with the target needle at 70 km/h. See `target/phase6/ats-check/hmi-trials/{tgmt-synced,rtrain-tms,sp-synced,sp-tims}.{png,log}` and `TML2022-telemetry.log` in the parent directory.
+- All four workspace checks passed without compiler warnings, 366 passed, 0 failed or ignored. Native swapchains and 20 UI captures passed. Logs in `target/classic-observation/final-*.log`. All 109,069 original UserData SHA-256 hashes and UTC write timestamps matched, with no new or missing files (`target/phase6-step2/integrity-ui-post.log`).
+- Startup audit (`OPENBVE_LOAD_LOG=1`, `target/content-audit/diagnostics.csv`). Route.CsvRw/CsvRwRouteParser.cs skips the lone period at NSL2023.csv:1564. PreprocessSortByTrackPosition and ParseSignalCommand leave 22 bare TMLDN labels such as `40050;;KAT` inert. Both cases now match C# without moving beacons.
+- DX12 release loads with active plugins gave zero route, CSV/B3D or animated-object warnings. Each train still lacks `sound\Flange1.wav` at sound.cfg lines 78/52/56 (R-Train/original SP1900/ver2022). Train.OpenBve/SoundCfg.Bve4.cs and Formats.OpenBve/Block.GetIndexedPath also report it. Neither SP1900's Flange01.wav nor the R-Train's flange0.wav is the configured file.
+- Two route parity tests brought the workspace to **368 passed, 0 failed, 0 ignored**. Formatting, check, Clippy, x86 worker with full API dependencies and optimized app build passed. All three ATO reruns produced byte-identical telemetry to the 366-test checkpoint.
+
+## ModernBVE v1.14.1.4rs beta 1
+
+- Tag `v1.14.1.4rs-beta.1`, Cargo `1.14.1-rs.4.beta.1`. Public history starts at a sanitized snapshot. Earlier milestone hashes refer to private development history. No community packages, developer settings, automation logs or private paths are shipped.
+- Executable-relative UI assets, Settings, x86 worker/API and DXC validator/compiler pair. Use `MODERNBVE_CONTENT` for nonstandard read-only content roots. Run `scripts/package-release.ps1 -Api <OpenBveApi.dll>` to stage the x64 ZIP and checksum.
+- Local workspace format, check, Clippy and tests passed with **369 passed, 0 failed, 0 ignored**. External-directory DX12 smoke passed with SDK fallback disabled. Extracted ZIP on RTX 5070 Ti rendered a DX11 launcher map and DX12 inline RT HUD with TGMT active on a private EAL copy.

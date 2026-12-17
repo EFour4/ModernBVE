@@ -1,0 +1,340 @@
+mod scale;
+use ab_glyph::{Font, FontArc, ScaleFont, point};
+use anyhow::{Context, Result};
+use openbve_render::ui::{Batch, Rect, Sprite};
+use openbve_rhi::{BufferKind, CommandEncoder, Device, Queue, Shader};
+pub use scale::{Scale, ScaleChoice};
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+};
+
+pub fn install_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_owned))
+        .unwrap_or_default()
+}
+
+fn assets_in(dir: &Path) -> PathBuf {
+    let bundled = dir.join("assets");
+    if bundled.is_dir() {
+        return bundled;
+    }
+    // Cargo puts test binaries one level deeper in target/<profile>/deps.
+    let profile = if dir.ends_with("deps") {
+        dir.parent().unwrap_or(dir)
+    } else {
+        dir
+    };
+    if let Some(target) = profile.parent().filter(|p| p.ends_with("target"))
+        && let Some(repo) = target.parent()
+        && repo.join("Cargo.toml").is_file()
+    {
+        return repo.join("../reference/OpenBVE-master/assets");
+    }
+    #[cfg(any(test, debug_assertions))]
+    if !bundled.is_dir() {
+        return Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../../reference/OpenBVE-master/assets");
+    }
+    bundled
+}
+
+pub fn asset() -> PathBuf {
+    assets_in(&install_dir())
+}
+
+pub fn settings() -> PathBuf {
+    install_dir().join("Settings")
+}
+
+#[test]
+fn portable_layout_uses_the_executable_directory() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let dir = temp.path().join("Portable install");
+    let assets = dir.join("assets");
+    let worker = dir.join("worker");
+    std::fs::create_dir_all(&assets)?;
+    std::fs::create_dir(&worker)?;
+    let exe = dir.join("ModernBVE.exe");
+    let name = "openbve-plugin-worker.exe";
+    std::fs::write(worker.join(name), [])?;
+    std::fs::write(worker.join("OpenBveApi.dll"), [])?;
+    assert_eq!(assets_in(&dir), assets);
+    assert_eq!(
+        openbve_plugin_host::worker_for(&exe),
+        Some(worker.join(name))
+    );
+    std::fs::write(dir.join(name), [])?;
+    assert_eq!(
+        openbve_plugin_host::worker_for(&exe),
+        Some(worker.join(name))
+    );
+    std::fs::write(dir.join("OpenBveApi.dll"), [])?;
+    assert_eq!(openbve_plugin_host::worker_for(&exe), Some(dir.join(name)));
+    Ok(())
+}
+pub use openbve_rhi::desktop::controller_state as gamepad;
+pub fn options() -> Result<openbve_formats::interface::Options> {
+    let p = settings().join("options.cfg");
+    if p.is_file() {
+        Ok(openbve_formats::interface::Options::read(&p)?)
+    } else {
+        Ok(Default::default())
+    }
+}
+pub fn controls() -> Result<openbve_formats::interface::Controls> {
+    let mut p = settings().join("Default.controls");
+    if !p.is_file() {
+        p = asset().join("Controls/Default.controls");
+    }
+    Ok(openbve_formats::interface::Controls::read(&p)?)
+}
+#[derive(Clone, Copy)]
+struct Glyph {
+    sprite: Sprite,
+    bearing: [i32; 2],
+    advance: f32,
+}
+pub struct Ui {
+    pub scale: Scale,
+    pub batch: Batch,
+    pub pixels: Vec<u32>,
+    fonts: Vec<FontArc>,
+    glyphs: HashMap<(char, i32, bool), Glyph>,
+    images: HashMap<PathBuf, Option<Sprite>>,
+    bitmaps: HashMap<u64, Sprite>,
+}
+fn tint(c: u32, alpha: u8) -> u32 {
+    (c << 8 | u32::from(alpha)).swap_bytes()
+}
+impl Ui {
+    pub fn new() -> Result<Self> {
+        let dir = PathBuf::from(std::env::var_os("WINDIR").unwrap_or_else(|| r"C:\Windows".into()))
+            .join("Fonts");
+        let fonts: Vec<_> = [
+            "segoeui.ttf",
+            "segoeuib.ttf",
+            "msjh.ttc",
+            "YuGothM.ttc",
+            "meiryo.ttc",
+            "msgothic.ttc",
+            "msyh.ttc",
+            "seguisym.ttf",
+        ]
+        .into_iter()
+        .filter_map(|f| FontArc::try_from_vec(std::fs::read(dir.join(f)).ok()?).ok())
+        .collect();
+        anyhow::ensure!(!fonts.is_empty(), "No usable UI fonts at {}", dir.display());
+        Ok(Self {
+            scale: Scale::ONE,
+            batch: Default::default(),
+            pixels: vec![],
+            fonts,
+            glyphs: HashMap::new(),
+            images: HashMap::new(),
+            bitmaps: HashMap::new(),
+        })
+    }
+    pub fn begin(&mut self, size: [u32; 2]) {
+        self.scale = Scale::ONE;
+        self.batch.begin(size);
+    }
+    pub fn push(&mut self, r: Rect) {
+        self.batch.push(self.scale.rect(r))
+    }
+    pub fn pop(&mut self) {
+        self.batch.pop()
+    }
+    pub fn sprite(&mut self, r: Rect, s: Sprite, color: u32) {
+        self.batch.sprite(self.scale.rect(r), s, color)
+    }
+    pub fn fill(&mut self, r: Rect, c: u32, a: u8) {
+        self.sprite(r, Sprite::default(), tint(c, a))
+    }
+    pub fn rect(&mut self, r: Rect, c: u32) {
+        self.fill(r, c, 255)
+    }
+    pub fn border(&mut self, [x, y, w, h]: Rect, c: u32) {
+        for r in [
+            [x, y, w, 1],
+            [x, y + h - 1, w, 1],
+            [x, y, 1, h],
+            [x + w - 1, y, 1, h],
+        ] {
+            self.rect(r, c)
+        }
+    }
+    pub fn line(&mut self, a: [i32; 2], b: [i32; 2], c: u32) {
+        let (x, y) = if (a[0] - b[0]).abs() > (a[1] - b[1]).abs() {
+            (0, 1)
+        } else {
+            (1, 0)
+        };
+        self.batch.triangles(
+            &[a, b, [a[0] + x, a[1] + y], [b[0] + x, b[1] + y]]
+                .map(|p| p.map(|v| self.scale.physical(v))),
+            &[0, 1, 2, 1, 3, 2],
+            tint(c, 255),
+        )
+    }
+    fn glyph(&mut self, ch: char, size: i32, bold: bool) -> Glyph {
+        let units = self.scale.physical(size * 64);
+        let size = units as f32 / 64.;
+        let key = (ch, units, bold);
+        if let Some(g) = self.glyphs.get(&key) {
+            return *g;
+        }
+        let font = self
+            .fonts
+            .iter()
+            .skip(usize::from(bold))
+            .find(|f| f.glyph_id(ch).0 != 0)
+            .unwrap_or(&self.fonts[0]);
+        let scale = font.pt_to_px_scale(size * 0.75).unwrap_or(size.into());
+        let f = font.as_scaled(scale);
+        let mut glyph = f.scaled_glyph(ch);
+        glyph.position = point(0., f.ascent().round());
+        let mut g = Glyph {
+            sprite: Sprite::default(),
+            bearing: [0, 0],
+            advance: f.h_advance(glyph.id),
+        };
+        if let Some(out) = f.outline_glyph(glyph) {
+            let bounds = out.px_bounds();
+            let sprite = Sprite {
+                start: self.pixels.len() as u32,
+                width: bounds.width() as u32,
+                height: bounds.height() as u32,
+            };
+            self.pixels
+                .resize((sprite.start + sprite.width * sprite.height) as usize, 0);
+            out.draw(|x, y, v| {
+                self.pixels[(sprite.start + y * sprite.width + x) as usize] =
+                    0xffffff | (((v * 255.).round() as u32) << 24)
+            });
+            g.sprite = sprite;
+            g.bearing = [bounds.min.x as i32, bounds.min.y as i32];
+        }
+        self.glyphs.insert(key, g);
+        g
+    }
+    pub fn width(&mut self, s: &str, size: i32, bold: bool) -> i32 {
+        (s.chars()
+            .map(|c| self.glyph(c, size, bold).advance)
+            .sum::<f32>()
+            / self.scale.factor())
+        .round() as i32
+    }
+    pub fn text(&mut self, x: i32, y: i32, s: &str, size: i32, bold: bool, color: u32) -> i32 {
+        self.faded_text([x, y], s, size, bold, color, 255)
+    }
+    pub fn faded_text(
+        &mut self,
+        [x, y]: [i32; 2],
+        s: &str,
+        size: i32,
+        bold: bool,
+        color: u32,
+        alpha: u8,
+    ) -> i32 {
+        let [x, y] = [x, y].map(|n| self.scale.physical(n));
+        let mut off = 0f32;
+        for c in s.chars() {
+            let g = self.glyph(c, size, bold);
+            self.batch.sprite(
+                [
+                    x + off.round() as i32 + g.bearing[0],
+                    y + g.bearing[1],
+                    g.sprite.width as i32,
+                    g.sprite.height as i32,
+                ],
+                g.sprite,
+                tint(color, alpha),
+            );
+            off += g.advance;
+        }
+        (off / self.scale.factor()).round() as i32
+    }
+    pub fn bitmap(&mut self, path: &Path) -> Option<Sprite> {
+        if let Some(s) = self.images.get(path) {
+            return *s;
+        }
+        let s = image::open(path)
+            .ok()
+            .map(|img| self.store(&img.into_rgba8()));
+        self.images.insert(path.to_owned(), s);
+        s
+    }
+    fn store(&mut self, img: &image::RgbaImage) -> Sprite {
+        let s = Sprite {
+            start: self.pixels.len() as u32,
+            width: img.width(),
+            height: img.height(),
+        };
+        self.pixels
+            .extend(img.pixels().map(|p| u32::from_le_bytes(p.0)));
+        s
+    }
+    pub fn image(&mut self, path: &Path, r: Rect) {
+        if let Some(s) = self.bitmap(path) {
+            self.sprite(r, s, u32::MAX);
+        }
+    }
+    pub fn rgba(&mut self, img: &image::RgbaImage, r: Rect) {
+        use std::hash::{Hash, Hasher};
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        img.dimensions().hash(&mut hasher);
+        hasher.write(img.as_raw());
+        let key = hasher.finish();
+        let sprite = if let Some(s) = self.bitmaps.get(&key) {
+            *s
+        } else {
+            let s = self.store(img);
+            self.bitmaps.insert(key, s);
+            s
+        };
+        self.sprite(r, sprite, u32::MAX);
+    }
+}
+
+/// Run the swapchain compositor as a compute entry point for PNG verification.
+pub fn capture<D: Device>(
+    device: &D,
+    buffer: &D::Buffer,
+    [w, h]: [u32; 2],
+    offset: u32,
+) -> Result<Vec<u32>> {
+    let src = format!(
+        "{}\n@compute @workgroup_size(8,8) fn capture(@builtin(global_invocation_id) id:vec3u) {{if id.x<{w}u && id.y<{h}u {{data[id.y*{w}u+id.x]=compose(id.xy);}}}}",
+        include_str!("desktop/compose.wgsl").replace("storage,read", "storage,read_write")
+    );
+    let pipe = device.create_compute_pipeline(Shader::new(&src, "capture"))?;
+    let mut enc = device.create_encoder();
+    use openbve_rhi::Buffer;
+    let words = buffer.size_bytes() / 4;
+    let target = device.create_buffer(BufferKind::Storage, &vec![0; (w * h + words) as usize])?;
+    enc.copy_words(buffer, 0, &target, w * h, words - 1)?;
+    let tail = device.create_buffer(BufferKind::Storage, &[offset + w * h])?;
+    enc.copy_words(&tail, 0, &target, w * h + words - 1, 1)?;
+    enc.dispatch(&pipe, &target, [w.div_ceil(8), h.div_ceil(8), 1])?;
+    device.queue().submit(enc)?;
+    let data = device.queue().read_buffer(&target)?;
+    Ok(data
+        .get(..(w * h) as usize)
+        .context("short image")?
+        .to_vec())
+}
+
+#[test]
+fn no_fallback_boxes_in_test_languages() -> Result<()> {
+    let ui = Ui::new()?;
+    for c in "Route 東鐵線香港 日本語 駅".chars() {
+        anyhow::ensure!(
+            ui.fonts.iter().any(|f| f.glyph_id(c).0 != 0),
+            "missing glyph for {c}"
+        );
+    }
+    Ok(())
+}

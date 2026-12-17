@@ -1,0 +1,11 @@
+ModernBVE
+Copyright (c) 2026 ModernBVE contributors
+
+Original ModernBVE contributions remain under their authors' copyright.
+This notice does not change the terms of third-party works.
+
+OpenBVE source adaptations and notices are documented in LICENSE-OpenBVE-BSD.
+The openbve-route-studio adaptations retain LICENSE-Studio-MIT.
+OpenBVE resources and assemblies remain the work of their respective authors.
+The binary distribution includes notices for its dependencies in licenses/.
+No community train, route or ATS plugin is licensed by this file.

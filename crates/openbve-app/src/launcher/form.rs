@@ -1,0 +1,549 @@
+//! Classic launcher. Geometry, colours and anchors follow
+//! OpenBVE/UserInterface/formMain.Designer.cs:633–735, 1069–1133,
+//! 1243–1263, 1593–1638, 3685–3799, 4263–4279 and 4481–4867.
+use super::Action;
+use crate::ui::{Ui, asset, gamepad, settings};
+use anyhow::{Context, Result};
+use openbve_formats::interface::{Controls, Illustrations, Language, Options};
+use std::{
+    fs,
+    path::{Path, PathBuf},
+};
+use winit::keyboard::KeyCode;
+mod browser;
+mod controls;
+mod pages;
+mod start;
+#[cfg(test)]
+mod tests;
+use browser::{Browser, ENCODINGS, RECENT};
+use controls::{EditAction, Editor};
+use pages::Setting;
+
+type Rect = [i32; 4];
+const WHITE: u32 = 0xffffff;
+const INK: u32 = 0x000000;
+const EDGE: u32 = 0xa0a0a0;
+const FACE: u32 = 0xf0f0f0;
+const SELECT: u32 = 0x0078d7;
+const BAR: u32 = 0x6b8299;
+const ROW: i32 = 17;
+const MODES: [&str; 3] = ["Normal", "Arcade", "Developer"];
+const SECTIONS: [(&str, &str, u32, u32); 5] = [
+    ("start", "Start new game", 0x3689b3, 0xe5e5ff),
+    ("review", "Review last game", 0xb33636, 0xfff3f3),
+    ("controls", "Customize controls", 0xb38936, 0xfff7e6),
+    ("options", "Options", 0x7a993d, 0xf3fff3),
+    ("packages", "Packages", 0xa9a9a9, 0xdcdcdc),
+];
+
+fn legacy() -> PathBuf {
+    std::env::var_os("MODERNBVE_CONTENT")
+        .filter(|root| !root.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("APPDATA")
+                .map(|p| PathBuf::from(p).join("openBVE/LegacyContent"))
+                .filter(|p| p.is_dir())
+        })
+        .unwrap_or_else(|| crate::ui::install_dir().join("LegacyContent"))
+}
+fn menu(name: &str) -> PathBuf {
+    asset().join("Menu").join(format!("{name}.png"))
+}
+fn contains([x, y, w, h]: Rect, [a, b]: [i32; 2]) -> bool {
+    a >= x && a < x + w && b >= y && b < y + h
+}
+fn tr<'a>(lang: &'a Language, key: &str, fallback: &'a str) -> &'a str {
+    lang.get(key).filter(|s| !s.is_empty()).unwrap_or(fallback)
+}
+fn label(ui: &mut Ui, rect: Rect, text: &str, bold: bool, color: u32) {
+    let [x, y, w, h] = rect;
+    ui.push(rect);
+    let size = if ui.width(text, 12, bold) > w { 11 } else { 12 };
+    ui.text(x, y + (h - size) / 2, text, size, bold, color);
+    ui.pop();
+}
+fn bar(ui: &mut Ui, [x, y, w, h]: Rect, text: &str) {
+    ui.rect([x, y, w, h], BAR);
+    label(ui, [x + 4, y, w - 8, h], text, false, WHITE);
+}
+fn bevel(ui: &mut Ui, [x, y, w, h]: Rect, light: u32, dark: u32) {
+    ui.rect([x, y, w - 1, 1], light);
+    ui.rect([x, y + 1, 1, h - 2], light);
+    ui.rect([x + w - 1, y, 1, h], dark);
+    ui.rect([x, y + h - 1, w - 1, 1], dark);
+}
+fn sunken(ui: &mut Ui, r: Rect) {
+    let [x, y, w, h] = r;
+    ui.rect(r, WHITE);
+    bevel(ui, r, EDGE, WHITE);
+    bevel(ui, [x + 1, y + 1, w - 2, h - 2], 0x696969, FACE);
+}
+fn column_headers(ui: &mut Ui, r: Rect) {
+    let [x, y, w, _] = r;
+    sunken(ui, r);
+    let header = [x + 2, y + 2, w - 4, 22];
+    ui.rect(header, FACE);
+    bevel(ui, header, WHITE, EDGE);
+}
+fn column_end(ui: &mut Ui, x: i32, y: i32) {
+    ui.rect([x, y + 3, 1, 19], EDGE);
+    ui.rect([x + 1, y + 3, 1, 19], WHITE);
+}
+fn group(ui: &mut Ui, [x, y, w, h]: Rect, title: &str, bg: u32) {
+    ui.border([x + 1, y + 8, w - 1, h - 8], WHITE);
+    ui.border([x, y + 7, w - 1, h - 8], EDGE);
+    let width = (ui.width(title, 12, false) + 8).min(w - 18);
+    ui.rect([x + 8, y, width, 16], bg);
+    label(ui, [x + 12, y, width - 4, 16], title, false, INK);
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Hit {
+    Page(usize),
+    Close,
+    Start,
+    Mode,
+    UseDefault,
+    Browser(usize, usize),
+    Encoding(usize, usize),
+    Item(usize, usize),
+    Detail(usize, usize),
+    Up(usize),
+    Root(usize),
+    Scroll(usize, i32),
+    Map,
+    Zoom(i32),
+    Edit(EditAction),
+    Setting(usize),
+    OptionsTab(usize),
+    Choice(usize),
+}
+struct Widgets {
+    active_page: usize,
+    hits: Vec<(Rect, Hit)>,
+    pointer: [i32; 2],
+}
+impl Widgets {
+    fn hit(&mut self, r: Rect, id: Hit) {
+        self.hits.push((r, id));
+    }
+    fn hovered(&self) -> Option<Hit> {
+        self.hits
+            .iter()
+            .rev()
+            .find(|(r, _)| contains(*r, self.pointer))
+            .map(|(_, id)| *id)
+    }
+    fn button(&mut self, ui: &mut Ui, r: Rect, id: Hit, text: &str, enabled: bool) {
+        let [x, y, w, h] = r;
+        let hot = enabled && contains(r, self.pointer);
+        let selected = matches!(id,Hit::Page(i) if i==self.active_page);
+        let fill = match id {
+            Hit::Page(_) if selected => WHITE,
+            _ if hot => 0xe5f1fb,
+            Hit::Page(_) => 0xd3d3d3,
+            _ => FACE,
+        };
+        ui.rect(r, fill);
+        if selected {
+            bevel(ui, r, 0x696969, WHITE);
+        } else {
+            bevel(ui, r, WHITE, 0x696969);
+            bevel(ui, [x + 1, y + 1, w - 2, h - 2], fill, EDGE);
+        }
+        if hot || id == Hit::Start && enabled {
+            ui.border(r, SELECT);
+        }
+        let pad = ((w - ui.width(text, 12, false)) / 2).max(2);
+        label(
+            ui,
+            [x + pad, y, w - pad, h],
+            text,
+            false,
+            if enabled { INK } else { 0x888888 },
+        );
+        if enabled {
+            self.hit(r, id);
+        }
+    }
+    fn tabs(
+        &mut self,
+        ui: &mut Ui,
+        [x, y, w, h]: Rect,
+        tabs: &[&str],
+        current: usize,
+        action: impl Fn(usize) -> Hit,
+    ) {
+        ui.rect([x, y + 22, w, h - 22], WHITE);
+        bevel(ui, [x, y + 22, w, h - 22], WHITE, EDGE);
+        let compact = tabs
+            .iter()
+            .map(|s| ui.width(s, 12, false) + 12)
+            .sum::<i32>()
+            > w;
+        let (font, padding) = if compact { (11, 6) } else { (12, 12) };
+        let total = tabs
+            .iter()
+            .map(|s| ui.width(s, font, false) + padding)
+            .sum::<i32>()
+            .max(w);
+        let mut left = x;
+        for (i, s) in tabs.iter().enumerate() {
+            let width = ((ui.width(s, font, false) + padding) * w / total)
+                .max(18)
+                .min(x + w - left);
+            let r = if current == i {
+                [left, y, width, 23]
+            } else {
+                [left, y + 2, width, 21]
+            };
+            let hot = contains(r, self.pointer);
+            ui.rect(
+                r,
+                if current == i {
+                    WHITE
+                } else if hot {
+                    0xdbeeff
+                } else {
+                    FACE
+                },
+            );
+            bevel(ui, r, WHITE, EDGE);
+            if current == i {
+                ui.rect([left + 1, y + 22, width - 2, 1], WHITE);
+            }
+            ui.push(r);
+            ui.text(
+                left + padding / 2,
+                r[1] + (r[3] - font) / 2 - 1,
+                s,
+                font,
+                false,
+                INK,
+            );
+            ui.pop();
+            self.hit(r, action(i));
+            left += width;
+        }
+    }
+}
+
+pub struct Form {
+    pub options: Options,
+    pub controls: Controls,
+    pub action: Option<Action>,
+    lang: Language,
+    page: usize,
+    panes: [Browser; 2],
+    widgets: Widgets,
+    lists: [Rect; 2],
+    details: [Rect; 2],
+    default_train: bool,
+    zoom: f32,
+    pan: [f32; 2],
+    dragging: bool,
+    editor: Editor,
+    review: Vec<Vec<String>>,
+    review_scroll: usize,
+    fields: Vec<Setting>,
+    options_tab: usize,
+    popup: Option<Hit>,
+    status: String,
+}
+
+impl Form {
+    pub fn new(options: Options, controls: Controls) -> Result<Self> {
+        let fields = pages::fields();
+        let code = options.get("language", "code").unwrap_or("en-US");
+        let lang = pages::language(code).or_else(|_| pages::language("en-US"))?;
+        let review = fs::read_to_string(settings().join("review.tsv"))
+            .unwrap_or_default()
+            .lines()
+            .map(|s| s.split('\t').map(String::from).collect())
+            .collect();
+        Ok(Self {
+            panes: [Browser::new(&options, 0)?, Browser::new(&options, 1)?],
+            options,
+            controls,
+            lang,
+            page: 0,
+            action: None,
+            widgets: Widgets {
+                active_page: 0,
+                hits: vec![],
+                pointer: [-1, -1],
+            },
+            lists: [[0; 4]; 2],
+            details: [[0; 4]; 2],
+            default_train: true,
+            zoom: 1.,
+            pan: [0.; 2],
+            dragging: false,
+            review,
+            review_scroll: 0,
+            editor: Editor::default(),
+            fields,
+            options_tab: 0,
+            popup: None,
+            status: String::new(),
+        })
+    }
+    pub fn customize(&mut self) {
+        self.page = 2;
+    }
+    pub fn preview(&mut self, route: &Path, train: &Path, gradient: bool) -> Result<()> {
+        self.panes[0].capture(route, false)?;
+        self.panes[1].capture(train, true)?;
+        self.default_train = self.panes[0]
+            .detail
+            .as_ref()
+            .and_then(|d| d.default_train.as_deref())
+            == Some(train);
+        self.panes[0].detail_tab = if gradient { 3 } else { 2 };
+        Ok(())
+    }
+    pub fn draw(&mut self, ui: &mut Ui, w: i32, h: i32) -> Result<()> {
+        if self.panes[0].poll() && self.default_train {
+            self.suggest();
+        }
+        self.panes[1].poll();
+        let (key, fallback, accent, bg) = SECTIONS[self.page];
+        self.widgets.hits.clear();
+        ui.rect([0, 0, w, h], WHITE);
+        ui.rect([0, 0, 158, h], 0xc0c0c0);
+        ui.image(&menu("logo"), [16, 16, 128, 128]);
+        // formMain.cs:103-121 and UpdatePanelColor convert the designer
+        // radio controls to centred buttons on the active title colour.
+        ui.rect([0, 160, 158, 176], WHITE);
+        ui.rect([0, 162, 158, 172], accent);
+        self.widgets.active_page = self.page;
+        for (i, (name, english, _, _)) in SECTIONS.iter().enumerate() {
+            let r = [8, 176 + i as i32 * 32, 144, 26];
+            let title = tr(&self.lang, &format!("panel.{name}"), english);
+            self.widgets.button(
+                ui,
+                r,
+                Hit::Page(i),
+                title,
+                i != 1 || !self.review.is_empty(),
+            );
+        }
+        self.widgets.button(
+            ui,
+            [8, h - 32, 144, 26],
+            Hit::Close,
+            tr(&self.lang, "panel.close", "Close"),
+            true,
+        );
+        ui.rect([0, h - 150, 158, 102], WHITE);
+        ui.rect([0, h - 142, 158, 92], 0x808080);
+        label(
+            ui,
+            [10, h - 137, 145, 18],
+            crate::MODERNBVE_VERSION_DISPLAY,
+            false,
+            WHITE,
+        );
+        ui.rect([160, 0, w - 160, 32], accent);
+        ui.text(
+            168,
+            8,
+            tr(&self.lang, &format!("{key}.title"), fallback),
+            14,
+            false,
+            WHITE,
+        );
+        let brand = crate::MODERNBVE_VERSION_DISPLAY;
+        let x = w - 12 - ui.width(brand, 12, false);
+        if x > 168 + ui.width(tr(&self.lang, &format!("{key}.title"), fallback), 14, false) {
+            ui.text(x, 9, brand, 12, false, WHITE);
+        }
+        ui.rect([160, 34, w - 160, h - 34], bg);
+        match self.page {
+            0 => self.start(ui, w, h),
+            1 => self.review_page(ui, w, h),
+            2 => self.controls_page(ui, w, h),
+            3 => self.options_page(ui, w, h),
+            _ => self.packages_page(ui, w, h),
+        }
+        if !self.status.is_empty() {
+            ui.rect([6, 347, 148, 186], 0xe8e8e8);
+            start::paragraph(ui, [12, 352, 136, 174], &self.status, 0);
+        }
+        Ok(())
+    }
+
+    pub fn move_to(&mut self, x: i32, y: i32) {
+        if self.dragging {
+            self.pan[0] += (x - self.widgets.pointer[0]) as f32;
+            self.pan[1] += (y - self.widgets.pointer[1]) as f32;
+        }
+        self.widgets.pointer = [x, y];
+    }
+    pub fn release(&mut self) {
+        self.dragging = false;
+    }
+    pub fn click(&mut self, x: i32, y: i32, double: bool) {
+        self.move_to(x, y);
+        self.status.clear();
+        if let Err(e) = self.activate(double) {
+            self.status = format!("{e:#}");
+        }
+    }
+    fn activate(&mut self, double: bool) -> Result<()> {
+        let hit = self.widgets.hovered();
+        if self.popup.is_some() && !matches!(hit, Some(Hit::Choice(_))) {
+            self.popup = None;
+            return Ok(());
+        }
+        let Some(hit) = hit else {
+            return Ok(());
+        };
+        match hit {
+            Hit::OptionsTab(index) => self.options_tab = index,
+            Hit::Close => self.action = Some(Action::Close),
+            Hit::Page(i) => {
+                self.page = i;
+                self.editor.cancel();
+                self.popup = None;
+            }
+            Hit::Start => self.launch()?,
+            Hit::Mode | Hit::Browser(_, 2) | Hit::Setting(_) => self.popup = Some(hit),
+            Hit::Encoding(i, n) => {
+                self.popup = Some(Hit::Browser(i, 2));
+                self.choose(n)?;
+            }
+            Hit::Browser(i, n) => {
+                self.panes[i].tab = n;
+                self.panes[i].offset = 0;
+            }
+            Hit::Item(i, index) => {
+                let p = &mut self.panes[i];
+                if let Some(item) = p.items().get(index).cloned() {
+                    if item.folder {
+                        if !double {
+                            p.navigate(item.path);
+                        }
+                    } else {
+                        if i == 1 {
+                            self.default_train = false;
+                        } else {
+                            self.reset_map();
+                        }
+                        self.panes[i].select_saved(item.path, &self.options, i == 1);
+                    }
+                }
+            }
+            Hit::Root(i) => {
+                let p = &mut self.panes[i];
+                p.navigate(p.root.clone());
+            }
+            Hit::Up(i) => {
+                let p = &mut self.panes[i];
+                if p.dir != p.root
+                    && let Some(up) = p.dir.parent()
+                {
+                    p.navigate(up.to_owned());
+                }
+            }
+            Hit::Detail(i, n) => {
+                self.panes[i].detail_tab = n;
+                self.panes[i].scroll = 0;
+                self.reset_map();
+            }
+            Hit::Scroll(i, n) => self.scroll_list(i, n),
+            Hit::UseDefault => {
+                self.default_train = !self.default_train;
+                if self.default_train {
+                    self.suggest();
+                }
+            }
+            Hit::Map => {
+                if double {
+                    self.reset_map();
+                } else {
+                    self.dragging = true;
+                }
+            }
+            Hit::Zoom(n) => {
+                if n == 0 {
+                    self.reset_map();
+                } else {
+                    self.zoom_by(n, false);
+                }
+            }
+            Hit::Edit(action) => self.edit(action, double)?,
+            Hit::Choice(n) => self.choose(n)?,
+        }
+        Ok(())
+    }
+
+    pub fn wheel(&mut self, lines: i32) {
+        let delta = lines.clamp(-10, 10);
+        match self.page {
+            0 => {
+                for i in 0..2 {
+                    if contains(self.lists[i], self.widgets.pointer) {
+                        self.scroll_list(i, -delta * 3);
+                    }
+                    if contains(self.details[i], self.widgets.pointer) {
+                        if i == 0 && matches!(self.panes[i].detail_tab, 2 | 3) {
+                            self.zoom_by(delta, true);
+                        } else if let Some(data) = &self.panes[i].detail {
+                            let max = data.text.chars().count() / 10 + data.text.lines().count();
+                            self.panes[i].scroll = self.panes[i]
+                                .scroll
+                                .saturating_add_signed((-3 * delta) as isize)
+                                .min(max);
+                        }
+                    }
+                }
+            }
+            1 => {
+                self.review_scroll = self
+                    .review_scroll
+                    .saturating_add_signed((-3 * delta) as isize)
+                    .min(self.review.len().saturating_sub(2))
+            }
+            2 => self.editor.scroll(-3 * delta, self.controls.bindings.len()),
+            _ => {}
+        }
+    }
+    pub fn key(&mut self, code: KeyCode, text: &str, modifiers: i32) {
+        if self.page == 2 && self.editor_key(code, text, modifiers) {
+            return;
+        }
+        if code == KeyCode::Escape {
+            if self.popup.take().is_none() {
+                self.action = Some(Action::Close);
+            }
+        } else if self.page == 0
+            && code == KeyCode::Enter
+            && let Err(e) = self.launch()
+        {
+            self.status = e.to_string();
+        }
+    }
+    fn launch(&mut self) -> Result<()> {
+        let mut next = self.options.clone();
+        let mut selection = |i: usize| -> Result<PathBuf> {
+            let pane = &self.panes[i];
+            anyhow::ensure!(pane.detail.is_some(), "Select a valid route and train.");
+            let path = pane.selected.as_ref().context("Missing selection")?;
+            next.remember(RECENT[i], path)?;
+            next.set_encoding(i == 1, path, ENCODINGS[pane.encoding].1)?;
+            next.set("encoding", if i == 0 { "route" } else { "train" }, "Auto")?;
+            next.set(
+                "folders",
+                if i == 0 { "route" } else { "train" },
+                &pane.dir.to_string_lossy(),
+            )?;
+            Ok(path.clone())
+        };
+        self.action = Some(Action::Start(selection(0)?, selection(1)?));
+        self.options = next;
+        Ok(())
+    }
+}

@@ -1,0 +1,4 @@
+<GRUPPENOBJECT>
+<Object><Props Name="nested.l3dgrp" Rotation="90;0;0" Position="1;2;3"/></Object>
+<Object><Props Name="./PANEL.L3DOBJ" Position="-4;0;0" ShowOn="Tür1-offen or Spitzenlicht1-an"/></Object>
+</GRUPPENOBJECT>

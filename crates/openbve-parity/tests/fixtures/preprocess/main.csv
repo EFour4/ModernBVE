@@ -1,0 +1,7 @@
+With Track
+$Sub(31) = $ChrUni(26481)$Chr(20140)
+$If(0), $Include(missing.csv), $ElseIf(1)
+$Include(skipped.csv;1;Parts\selected.csv:10;2)
+$Else(),.Pitch 500,$EndIf()
+10,.Sta $Sub(31)$ChrAscii(44)North;;, .Pitch $Rnd(0;9)$Rnd(0;9)
+$Chr(59).Pitch 999

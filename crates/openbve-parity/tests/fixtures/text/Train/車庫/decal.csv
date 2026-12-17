@@ -1,0 +1,8 @@
+; 香港鐵路車站繁體中文列車模型
+CreateMeshBuilder
+AddVertex,0,0,0
+AddVertex,1,0,0
+AddVertex,0,1,0
+AddFace,0,1,2
+LoadTexture,.\藍色.bmp,.\藍色.bmp
+SetDecalTransparentColor,0,0,255

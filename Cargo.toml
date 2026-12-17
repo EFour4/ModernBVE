@@ -1,0 +1,57 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/openbve-math",
+    "crates/openbve-formats",
+    "crates/openbve-rhi",
+    "crates/openbve-render",
+    "crates/openbve-sim",
+    "crates/openbve-audio",
+    "crates/openbve-plugin-host",
+    "crates/openbve-parity",
+    "crates/openbve-app",
+]
+
+[workspace.package]
+version = "1.14.1-rs.4.beta.1"
+edition = "2024"
+publish = false
+
+[workspace.dependencies]
+anyhow = "1"
+chardetng = "0.1.17"
+encoding_rs = "0.8"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
+glam = "0.34.3"
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff"] }
+roxmltree = "0.21"
+thiserror = "2"
+openbve-formats = { path = "crates/openbve-formats" }
+openbve-math = { path = "crates/openbve-math" }
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+
+[workspace.lints.clippy]
+expect_used = "deny"
+panic = "deny"
+todo = "deny"
+undocumented_unsafe_blocks = "deny"
+unimplemented = "deny"
+unwrap_used = "deny"
+
+# Real routes require millions of texel filtering and mesh processing
+# operations before the first frame, even during interactive debugging.
+[profile.dev.package.openbve-render]
+opt-level = 2
+
+# The page worker must decompress cab and route assets inside a moving
+# train's lookahead even when the main application is being debugged.
+[profile.dev.package.openbve-formats]
+opt-level = 2
+[profile.dev.package.image]
+opt-level = 2
+[profile.dev.package.png]
+opt-level = 2
+[profile.dev.package.miniz_oxide]
+opt-level = 2

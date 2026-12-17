@@ -1,0 +1,19 @@
+[package]
+name = "openbve-render"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+glam.workspace = true
+thiserror.workspace = true
+openbve-formats.workspace = true
+openbve-math.workspace = true
+openbve-rhi = { path = "../openbve-rhi" }
+
+[dev-dependencies]
+anyhow.workspace = true
+image.workspace = true
+
+[lints]
+workspace = true

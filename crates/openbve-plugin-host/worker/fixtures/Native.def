@@ -1,0 +1,17 @@
+EXPORTS
+    GetPluginVersion
+    Load
+    SetVehicleSpec
+    Initialize
+    SetPower
+    SetBrake
+    SetReverser
+    KeyDown
+    KeyUp
+    HornBlow
+    DoorOpen
+    DoorClose
+    SetSignal
+    SetBeaconData
+    Elapse
+    Dispose

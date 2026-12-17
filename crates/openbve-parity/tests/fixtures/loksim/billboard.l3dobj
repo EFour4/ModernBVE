@@ -1,0 +1,7 @@
+<OBJECT>
+<Props AutoRotate="TRUE" TransparentTyp="1" Drawrueckseiten="FALSE"/>
+<Point><Props Vekt="0;0;0"/></Point>
+<Point><Props Vekt="1;0;0"/></Point>
+<Point><Props Vekt="0;1;0"/></Point>
+<Flaeche><Props Points="0;1;2"/></Flaeche>
+</OBJECT>

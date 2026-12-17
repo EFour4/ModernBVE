@@ -1,0 +1,4 @@
+10|nested.csv|1|2|.Pitch 1
+10|main.csv|6|2|.Sta 東京,North;;
+10|main.csv|6|3|.Pitch 51
+11|selected.csv|1|2|.Curve 200;-20

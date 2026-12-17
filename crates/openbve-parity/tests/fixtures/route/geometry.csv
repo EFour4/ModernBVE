@@ -1,0 +1,3 @@
+0,Track.Pitch 15,Track.Curve -400;-120,Track.Accuracy 8,Track.Turn 0,Track.Adhesion 70
+25,Track.Pitch -20,Track.Curve 0;-100,Track.Accuracy -1,Track.Turn 0.25,Track.Adhesion -2
+50,Track.Pitch 0,Track.Curve 375;-12,Track.Accuracy 2.5,Track.Turn 0,Track.Adhesion 0

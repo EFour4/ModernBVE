@@ -1,0 +1,27 @@
+[package]
+name = "openbve-app"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "ModernBVE"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+image.workspace = true
+openbve-formats.workspace = true
+openbve-math.workspace = true
+glam.workspace = true
+openbve-sim = { path = "../openbve-sim" }
+openbve-audio = { path = "../openbve-audio" }
+openbve-plugin-host = { path = "../openbve-plugin-host" }
+winit = "0.30"
+openbve-render = { path = "../openbve-render" }
+openbve-rhi = { path = "../openbve-rhi" }
+tempfile = "3.27"
+ab_glyph = "0.2"
+
+[lints]
+workspace = true

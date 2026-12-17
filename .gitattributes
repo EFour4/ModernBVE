@@ -1,0 +1,3 @@
+# Preserve the byte offsets, legacy encodings and checksums of golden fixtures.
+crates/openbve-parity/tests/fixtures/** -text
+crates/openbve-parity/tests/fixtures/**/*.ps1 text eol=lf

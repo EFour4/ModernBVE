@@ -1,0 +1,5 @@
+[MeshBuilder]
+Vertex -1,0,0
+Vertex 1,0,0
+Vertex 1,1,0
+Face 0,1,2

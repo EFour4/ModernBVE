@@ -1,0 +1,5 @@
+<openBVE>
+ <Brightness><Time>18.30</Time><LightDirection>1,2,3</LightDirection><CabLighting>130</CabLighting></Brightness>
+ <Brightness><Time>6.00</Time><SphericalLightDirection>90,0</SphericalLightDirection><AmbientLight>#010203</AmbientLight><DirectionalLight>100,110,120</DirectionalLight></Brightness>
+ <Brightness><Time>6.00</Time><CabLighting>99</CabLighting></Brightness>
+</openBVE>

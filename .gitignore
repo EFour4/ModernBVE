@@ -1,0 +1,8 @@
+/target/
+/logs/
+/Settings/
+/.codex/
+/dist/
+*.log
+run-overnight*.ps1
+AUTONOMOUS_ROADMAP.md

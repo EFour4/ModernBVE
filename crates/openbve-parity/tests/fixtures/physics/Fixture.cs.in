@@ -1,0 +1,311 @@
+// Standalone host for TrainManager members inserted by generate.ps1.
+// One empty BVE motor car matching train.dat and a mixed consist. No cargo, safety
+// controllers, re-adhesion device, geometry updates, sound or random state.
+using System;
+using System.Globalization;
+using System.IO;
+using TrainManager.BrakeSystems;
+using TrainManager.Power;
+using TrainManager.Handles;
+
+enum SimulationState { Running, MinimalisticSimulation }
+static class TrainManagerBase {
+    public static class currentHost {
+        public static double InGameTime;
+        public static SimulationState SimulationState => SimulationState.Running;
+    }
+    public static class CurrentOptions {
+        public static bool AdhesionHack => false;
+        public static bool Derailments => false;
+    }
+    public static class CurrentRoute {
+        public static class Atmosphere {
+            public const double AccelerationDueToGravity = 9.80665;
+            public static double GetAirDensity(double y) => 1.225;
+        }
+    }
+}
+
+class Axis { public double Y; }
+class Axle {
+    public Car baseCar;
+    const double coefficientOfFriction = 0.31, coefficientOfRollingResistance = 0.002, aerodynamicDragCoefficient = 1.4;
+    public bool CurrentWheelSlip;
+    public Axle Follower => this;
+    public double Position => 0;
+    public double TrackPosition;
+    public Axis WorldDirection = new Axis(), WorldUp = new Axis(), WorldPosition = new Axis();
+    public double AdhesionMultiplier;
+    public Axle(Car car, double slope, double adhesion) {
+        baseCar = car;
+        WorldDirection.Y = slope;
+        WorldUp.Y = Math.Sqrt(1 - slope * slope);
+        AdhesionMultiplier = adhesion;
+    }
+    /*Resistance*/
+    /*MotorLimit*/
+    /*BrakeLimit*/
+}
+
+class Motor {
+    public Car BaseCar;
+    public bool ProvidesPower = true;
+    public void Update(double dt) {}
+    public double MaximumCurrentAcceleration, CurrentAcceleration = 0;
+    public AccelerationCurve[] AccelerationCurves = {
+        new BveAccelerationCurve(3.6*Car.Kmh, 7.2*Car.Kmh, 36*Car.Kmh, 72*Car.Kmh, 2)
+    };
+    /*Target*/
+}
+
+class Sound { public void Stop() {} }
+class Tank {
+    public double CurrentPressure, NormalPressure, EmergencyRate, EmergencyMaximumPressure,
+        ServiceMaximumPressure, ReleaseRate, EmergencyChargeRate, ServiceChargeRate,
+        BrakePipeCoefficient, BrakeCylinderCoefficient, SoundPlayedForPressure,
+        EqualizingReservoirCoefficient, MaximumPressure, ChargeRate, ServiceRate;
+}
+class AbstractHandle {
+    public int Actual, Safety, MaximumNotch = 1;
+    public virtual void Update(double timeElapsed) { Actual = Safety; }
+}
+class AirHandle : AbstractHandle {
+    // Start from a settled release handle without a pending transition.
+    AirBrakeHandleState DelayedValue = AirBrakeHandleState.Invalid;
+    double DelayedTime;
+    /*AutomaticHandle*/
+}
+class Switch { public bool Actual; }
+abstract class Brake {
+    public Car Car;
+    public double JerkUp = 1.6, JerkDown = 1.7;
+    public double BrakeControlSpeed = 36 * Car.Kmh;
+    protected const double Tolerance = 5000;
+    protected BrakeType BrakeType = BrakeType.Main;
+    protected EletropneumaticBrakeType electropneumaticBrakeType = EletropneumaticBrakeType.DelayFillingControl;
+    int MotorBrakeNotch = int.MaxValue, lastHandlePosition = 0;
+    protected double motorDeceleration = Math.Sqrt(7.2 * Car.Kmh * (4.5 * Car.Kmh));
+    double motorDecelerationDelayUp = 0, motorDecelerationDelayDown = 0;
+    double motorDecelerationDelayTimer, lastMotorDeceleration = 0;
+    protected Sound airSound, AirZero = new Sound(), AirHigh = new Sound(), Air = new Sound();
+    AccelerationCurve[] DecelerationCurves = { new BveDecelerationCurve(4.5 * Car.Kmh) };
+    // TrainDatParser.cs:1298-1329. Start released with a full main reservoir.
+    protected Tank MainReservoir = new Tank {
+        CurrentPressure = 790000, BrakePipeCoefficient = 0.075, EqualizingReservoirCoefficient = 0.01
+    };
+    protected Tank EqualizingReservoir = new Tank {
+        EmergencyRate = 250000, NormalPressure = 1.005 * 510000, CurrentPressure = 1.005 * 510000,
+        ServiceRate = 50000, ChargeRate = 200000
+    };
+    protected Tank AuxiliaryReservoir = new Tank {
+        BrakeCylinderCoefficient = 0.1, BrakePipeCoefficient = 0.5, ChargeRate = 200000,
+        CurrentPressure = 0.975 * 510000, MaximumPressure = 0.975 * 510000
+    };
+    protected Tank BrakePipe = new Tank {
+        NormalPressure = 510000, CurrentPressure = 510000, ChargeRate = 10000000,
+        ServiceRate = 1500000, EmergencyRate = 5000000
+    };
+    protected Tank StraightAirPipe = new Tank {
+        ServiceRate = 300000, EmergencyRate = 400000, ReleaseRate = 200000
+    };
+    public Tank BrakeCylinder = new Tank {
+        ServiceMaximumPressure = 400000, EmergencyMaximumPressure = 450000,
+        EmergencyChargeRate = 270000, ServiceChargeRate = 0.3 * 270000, ReleaseRate = 180000
+    };
+    /*Rate*/
+    /*Deceleration*/
+    /*Regenerative*/
+    public abstract void Update(double dt, double speed, AbstractHandle handle, out double deceleration);
+}
+class ElectricBrake : Brake {
+    public ElectricBrake(int cars = 1) { MainReservoir.BrakePipeCoefficient /= cars; }
+    /*Pneumatic*/
+}
+class StraightBrake : Brake {
+    /*Straight*/
+}
+class AutomaticBrake : Brake {
+    public AutomaticBrake() {
+        MainReservoir.BrakePipeCoefficient = 0.25;
+        BrakeCylinder.ServiceChargeRate = BrakeCylinder.EmergencyChargeRate;
+    }
+    /*Automatic*/
+}
+
+// Unused branches of CarBase.UpdateSpeed and DecelerationAtServiceMaximumPressure.
+abstract class MSTSDecelerationCurve : AccelerationCurve {}
+class TrainBase { public static double CoefficientOfGroundFriction => throw new NotSupportedException(); }
+class Device { public void Update(double dt) => throw new NotSupportedException(); }
+class BveReAdhesionDevice : Device { public double MaximumAccelerationOutput => throw new NotSupportedException(); }
+enum SandersState { Active }
+class Sanders : Device {
+    public SandersState State => throw new NotSupportedException();
+    public double MaximumSpeed => throw new NotSupportedException();
+}
+enum SafetySystem { ConstantSpeedDevice }
+class CarConstSpeed {
+    public Car baseCar;
+    double CurrentAccelerationOutput, NextUpdateTime;
+    const double UpdateInterval = 0.5;
+    /*ConstantSpeed*/
+}
+class SafetySystems {
+    public CarConstSpeed Device;
+    public bool TryGetTypedValue(SafetySystem key, out CarConstSpeed value) { value = Device; return value != null; }
+}
+
+class Car {
+    public SafetySystems SafetySystems = new SafetySystems();
+    public bool CurrentConstSpeed;
+    public const double Kmh = 0.277777777777778;
+    public Car baseTrain => this;
+    public Car Specs => this;
+    public Car Handles => this;
+    public Switch HoldBrake = new Switch(), EmergencyBrake = new Switch();
+    public AbstractHandle Power = new AbstractHandle(), Reverser = new AbstractHandle { Actual = 1 };
+    public int NumberOfCars = 1, Index = 0;
+    public bool Derailed => false;
+    public Device ReAdhesionDevice => null;
+    public double CurrentMass => EmptyMass;
+    public double EmptyMass = 40000, Acceleration;
+    public double Length => 20;
+    public Car Coupler => this;
+    public double MinimumDistanceBetweenCars => 0.27;
+    public double MaximumDistanceBetweenCars => 0.33;
+    public void UpdateTrackFollowers(double delta, bool updateWorld, bool addInaccuracy) {
+        FrontAxle.TrackPosition += delta;
+        RearAxle.TrackPosition += delta;
+    }
+    public double ExposedFrontalArea => 7.8;
+    public double UnexposedFrontalArea => 2.4;
+    public double JerkPowerUp => 1.2;
+    public double JerkPowerDown => 1.3;
+    public double CurrentSpeed, PerceivedSpeed;
+    public Motor TractionModel;
+    public Axle FrontAxle, RearAxle;
+    public Brake CarBrake;
+
+    /*Jerk*/
+    /*Speed*/
+
+    static void Trace(StreamWriter output, string name, double speed, int duration,
+                      int power = 0, int brake = 0, bool emergency = false,
+                      double slope = 0, double frontAdhesion = 1) {
+        const double dt = 1.0 / 120;
+        Car car = new Car { CurrentSpeed = speed, PerceivedSpeed = speed };
+        if (name == "constant") car.SafetySystems.Device = new CarConstSpeed { baseCar = car };
+        car.TractionModel = new Motor { BaseCar = car };
+        car.FrontAxle = new Axle(car, slope, frontAdhesion);
+        car.RearAxle = new Axle(car, slope, 1);
+        car.Power.Actual = power;
+        car.EmergencyBrake.Actual = emergency;
+        Brake air = car.CarBrake = name == "automatic" ? new AutomaticBrake() :
+            name == "straight" ? new StraightBrake() : new ElectricBrake();
+        air.Car = car;
+        AbstractHandle handle = air is AutomaticBrake ? new AirHandle() : new AbstractHandle();
+        handle.Safety = brake;
+        double distance = 0;
+        for (int tick = 1; tick <= duration; tick++) {
+            // TrainBase.Physics.cs:254 moves before the new speed is calculated.
+            distance += car.CurrentSpeed * dt;
+            TrainManagerBase.currentHost.InGameTime = tick * dt;
+            handle.Update(dt);
+            // Train/BrakeSystem.cs:204-220, single main brake, forward reverser.
+            air.Update(dt, car.CurrentSpeed, handle, out double pneumatic);
+            double motor = !(air is AutomaticBrake) && Math.Abs(car.CurrentSpeed) >= air.BrakeControlSpeed && !emergency
+                ? air.CurrentMotorDeceleration(dt, handle) : 0;
+            car.CurrentConstSpeed = name == "constant" && tick > 120 && tick <= 420;
+            car.UpdateSpeed(dt, motor, pneumatic, out double next);
+            car.Acceleration = (next - car.CurrentSpeed) / dt;
+            car.CurrentSpeed = next;
+            bool stopped = brake > 0 && next == 0;
+            if (tick == 1 || tick == 12 || tick % 120 == 0 || stopped)
+                output.WriteLine("{0} {1} {2:R} {3:R} {4:R} {5:R} {6:R} {7} {8}",
+                    name, tick, distance, next, car.TractionModel.CurrentAcceleration,
+                    car.PerceivedSpeed, air.BrakeCylinder.CurrentPressure,
+                    car.FrontAxle.CurrentWheelSlip, car.RearAxle.CurrentWheelSlip);
+            if (stopped) return;
+        }
+        if (brake > 0) throw new Exception("Train failed to stop");
+    }
+    static void Main(string[] args) {
+        CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
+        new Mixed().Run(args[1]);
+        using (var output = new StreamWriter(args[0], false, new System.Text.UTF8Encoding(false))) {
+            output.NewLine = "\n";
+            Trace(output, "power", 0, 4800, power: 1);
+            Trace(output, "constant", 3, 480, power: 1);
+            Trace(output, "slip", 5, 240, power: 1, frontAdhesion: 0.1);
+            Trace(output, "grade", 16, 1200, slope: 0.014);
+            Trace(output, "service", 9, 3600, brake: 1);
+            Trace(output, "regen", 25, 6000, brake: 1);
+            Trace(output, "emergency", 25, 6000, brake: 1, emergency: true);
+            Trace(output, "automatic", 9, 3600, brake: 2);
+            Trace(output, "straight", 9, 3600, brake: 1);
+        }
+    }
+}
+
+// TrainBase.UpdateSpeeds includes coupler slack and the per-contact-group
+// momentum solve. As in the single-car fixture, fixed track, no random state.
+class Mixed {
+    Car[] Cars = new Car[8];
+    Mixed Specs => this;
+    double CurrentSpeed, CurrentAverageAcceleration;
+    bool IsPlayerTrain => true;
+    double CriticalCollisionSpeedDifference => throw new NotSupportedException();
+    void Derail(int i, double dt) => throw new NotSupportedException();
+    AbstractHandle service = new AbstractHandle();
+    void UpdateBrakeSystem(double dt, out double[] pneumatic, out double[] motor) {
+        pneumatic = new double[Cars.Length];
+        motor = new double[Cars.Length];
+        for (int i = 0; i < Cars.Length; i++) {
+            Car car = Cars[i];
+            Brake air = car.CarBrake;
+            air.Update(dt, car.CurrentSpeed, service, out pneumatic[i]);
+            if (Math.Abs(car.CurrentSpeed) >= air.BrakeControlSpeed)
+                motor[i] = air.CurrentMotorDeceleration(dt, service);
+        }
+    }
+    /*Consist*/
+
+    public void Run(string path) {
+        const double dt = 1.0 / 120;
+        double slope = 0.03 / Math.Sqrt(1.0 + 0.03 * 0.03);
+        for (int i = 0; i < Cars.Length; i++) {
+            bool motor = i % 2 == 1;
+            Car car = Cars[i] = new Car { Index = i, NumberOfCars = 8, EmptyMass = motor ? 40000 : 30000 };
+            car.TractionModel = new Motor { BaseCar = car, ProvidesPower = motor };
+            // BVETrailerCar has zero TargetAcceleration. TrainDatParser.cs
+            // clones the whole-train curves with a per-motor multiplier.
+            double scale = motor ? 1 + 4 * 30000.0 / (4 * 40000.0) : 0;
+            car.TractionModel.AccelerationCurves = new AccelerationCurve[] {
+                new BveAccelerationCurve(1.8*Car.Kmh, 3.6*Car.Kmh, 36*Car.Kmh, 72*Car.Kmh, 2).Clone(scale),
+                new BveAccelerationCurve(3.6*Car.Kmh, 7.2*Car.Kmh, 36*Car.Kmh, 72*Car.Kmh, 2).Clone(scale)
+            };
+            car.FrontAxle = new Axle(car, slope, 1);
+            car.RearAxle = new Axle(car, slope, 1);
+            car.UpdateTrackFollowers(990 - i * 20.3, false, false);
+            car.CarBrake = new ElectricBrake(8) { Car = car, BrakeControlSpeed = Car.Kmh };
+        }
+        using (var output = new StreamWriter(path, false, new System.Text.UTF8Encoding(false))) {
+            output.NewLine = "\n";
+            for (int tick = 1; tick < 7200; tick++) {
+                service.Actual = tick > 1800 ? 1 : 0;
+                foreach (Car car in Cars) {
+                    car.UpdateTrackFollowers(car.CurrentSpeed * dt, false, false);
+                    car.Power.Actual = tick == 1 || tick == 1801 ? 1 : tick <= 1800 ? 2 : 0;
+                }
+                UpdateSpeeds(dt);
+                bool stopped = tick > 1800 && Array.TrueForAll(Cars, c => c.CurrentSpeed == 0);
+                if (tick == 1 || tick == 12 || tick % 120 == 0 || stopped)
+                    output.WriteLine("{0} {1:R} {2:R} {3:R} {4:R} {5:R} {6:R} {7:R}",
+                        tick, Cars[0].FrontAxle.TrackPosition + 10, CurrentSpeed, CurrentAverageAcceleration,
+                        Cars[0].PerceivedSpeed, Cars[1].TractionModel.CurrentAcceleration,
+                        Cars[0].CarBrake.BrakeCylinder.CurrentPressure, Cars[1].CarBrake.BrakeCylinder.CurrentPressure);
+                if (stopped) return;
+            }
+        }
+        throw new Exception("Mixed consist did not stop");
+    }
+}

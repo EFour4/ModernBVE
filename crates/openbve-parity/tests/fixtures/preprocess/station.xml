@@ -1,0 +1,27 @@
+<openBVE>
+  <Station>
+    <Name>Request &amp; Go</Name>
+    <ArrivalTime>9.2030</ArrivalTime>
+    <DepartureTime>9.21</DepartureTime>
+    <Doors>R</Doors>
+    <ForcedRedSignal>1</ForcedRedSignal>
+    <PassAlarm>true</PassAlarm>
+    <System>ATC</System>
+    <StopDuration>5</StopDuration>
+    <PassengerRatio>150</PassengerRatio>
+    <ReOpenDoor>25</ReOpenDoor>
+    <TimetableIndex>-1</TimetableIndex>
+    <DepartureSound><Filename>bell.wav</Filename><Radius>72</Radius></DepartureSound>
+    <RequestStop>
+      <Distance>-80</Distance>
+      <AIBehaviour>FullSpeed</AIBehaviour>
+      <PlayerOnly>True</PlayerOnly>
+      <EarlyTime>9.19</EarlyTime>
+      <LateTime>9.22</LateTime>
+      <MaxCars>8</MaxCars>
+      <Probability><Early>90</Early><Late>35</Late></Probability>
+      <StopMessage><Text>Brake</Text></StopMessage>
+      <PassMessage><Early>Fast</Early><OnTime>Go</OnTime></PassMessage>
+    </RequestStop>
+  </Station>
+</openBVE>

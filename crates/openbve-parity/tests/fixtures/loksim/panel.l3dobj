@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<OBJECT>
+<Props Texture="../text/Train/車庫/藍色.BMP" Transparent="TRUE" TransparentTyp="2" Drawrueckseiten="" FileInfo="LokSim test"/>
+<Point><Props Vekt="0;0;0" Normal="0;0;2"/></Point>
+<Point><Props Vekt="1;0;0" Normal="0;0;2"/></Point>
+<Point><Props Vekt="0;2;0" Normal="0;0;2"/></Point>
+<Point><Props Vekt="1;2;0" Normal="0;0;2"/></Point>
+<Flaeche><Props Points="0;1;2" Texture="0,0;1,0;0,1"/></Flaeche>
+<Flaeche><Props Points="1;3;2" Texture="0.5,0;1,1;0,1"/></Flaeche>
+</OBJECT>

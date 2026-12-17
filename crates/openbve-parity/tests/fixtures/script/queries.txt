@@ -1,0 +1,172 @@
+time	TimeSecondsSinceMidnight
+hour	TimeHourDigit
+minute	TimeMinuteDigit
+second	TimeSecondDigit
+cameradistance	CameraDistance
+cameraxdistance	CameraXDistance
+cameraydistance	CameraYDistance
+camerazdistance	CameraZDistance
+billboardx	BillboardX
+billboardy	BillboardY
+cameramode	CameraView
+cameracar	CameraCar
+playertrain	PlayerTrain
+cars	TrainCars
+destination	TrainDestination
+length	TrainLength
+speed	TrainSpeed
+2 speedindex	TrainSpeedOfCar
+speedometer	TrainSpeedometer
+2 speedometerindex	TrainSpeedometerOfCar
+acceleration	TrainAcceleration
+2 accelerationindex	TrainAccelerationOfCar
+accelerationmotor	TrainAccelerationMotor
+2 accelerationmotorindex	TrainAccelerationMotorOfCar
+decelerationmotor	TrainMotorDeceleration
+2 decelerationmotorindex	TrainMotorDecelerationOfCar
+distance	TrainDistance
+playerdistance	PlayerTrainDistance
+2 distanceindex	TrainDistanceToCar
+playertrackdistance	PlayerTrackDistance
+trackdistance	TrainTrackDistance
+frontaxlecurveradius	FrontAxleCurveRadius
+2 frontaxlecurveradiusindex	FrontAxleCurveRadiusOfCar
+rearaxlecurveradius	RearAxleCurveRadius
+2 rearaxlecurveradiusindex	RearAxleCurveRadiusOfCar
+curveradius	CurveRadius
+2 curveradiusindex	CurveRadiusOfCar
+curvecant	CurveCant
+2 curvecantindex	CurveCantOfCar
+pitch	Pitch
+2 pitchindex	PitchOfCar
+odometer	Odometer
+2 odometerindex	OdometerOfCar
+2 trackdistanceindex	TrainTrackDistanceToCar
+doors	Doors
+2 doorsindex	DoorsIndex
+leftdoors	LeftDoors
+2 leftdoorsindex	LeftDoorsIndex
+rightdoors	RightDoors
+2 rightdoorsindex	RightDoorsIndex
+leftdoorstarget	LeftDoorsTarget
+2 leftdoorstargetindex	LeftDoorsTargetIndex
+rightdoorstarget	RightDoorsTarget
+2 rightdoorstargetindex	RightDoorsTargetIndex
+doorbuttonl	LeftDoorButton
+leftdoorbutton	LeftDoorButton
+doorbuttonr	RightDoorButton
+rightdoorbutton	RightDoorButton
+pilotlamp	PilotLamp
+passalarm	PassAlarm
+stationadjustalarm	StationAdjustAlarm
+headlights	Headlights
+reversernotch	ReverserNotch
+powernotch	PowerNotch
+powernotches	PowerNotches
+brakenotch	BrakeNotch
+locobrakenotch	LocoBrakeNotch
+brakenotches	BrakeNotches
+brakenotchlinear	BrakeNotchLinear
+brakenotcheslinear	BrakeNotchesLinear
+emergencybrake	EmergencyBrake
+horn	Klaxon
+klaxon	Klaxon
+primaryhorn	PrimaryKlaxon
+primaryklaxon	PrimaryKlaxon
+secondaryhorn	SecondaryKlaxon
+secondaryklaxon	SecondaryKlaxon
+musichorn	MusicKlaxon
+musicklaxon	MusicKlaxon
+hasairbrake	HasAirBrake
+holdbrake	HoldBrake
+hasholdbrake	HasHoldBrake
+constspeed	ConstSpeed
+hasconstspeed	HasConstSpeed
+mainreservoir	BrakeMainReservoir
+2 mainreservoirindex	BrakeMainReservoirOfCar
+equalizingreservoir	BrakeEqualizingReservoir
+2 equalizingreservoirindex	BrakeEqualizingReservoirOfCar
+brakepipe	BrakeBrakePipe
+2 brakepipeindex	BrakeBrakePipeOfCar
+brakecylinder	BrakeBrakeCylinder
+2 brakecylinderindex	BrakeBrakeCylinderOfCar
+straightairpipe	BrakeStraightAirPipe
+2 straightairpipeindex	BrakeStraightAirPipeOfCar
+hasplugin	SafetyPluginAvailable
+2 pluginstate	SafetyPluginState
+2 ats	SafetyPluginState
+timetable	TimetableVisible
+panel2timetable	Panel2Timetable
+distancenextstation	DistanceNextStation
+distancelaststation	DistanceLastStation
+stopsnextstation	StopsNextStation
+2 distancestationindex	DistanceStation
+2 stopsstationindex	StopsStation
+terminalstation	TerminalStation
+nextstation	NextStation
+nextstationstop	NextStationStop
+routelimit	RouteLimit
+section	SectionAspectNumber
+sectionlimit	SectionLimit
+currentstate	CurrentObjectState
+2 raindrop	RainDrop
+2 snowflake	SnowFlake
+wiperposition	WiperPosition
+wiperstate	WiperState
+2 brightnessindex	BrightnessOfCar
+carnumber	TrainCarNumber
+wheelradius	WheelRadius
+2 wheelradiusindex	WheelRadiusOfCar
+wheelslip	WheelSlip
+2 wheelslipindex	WheelSlipCar
+sanders	Sanders
+sandlevel	SandLevel
+sandshots	SandShots
+dsd	DSD
+driversupervisiondevice	DSD
+ambienttemperature	AmbientTemperature
+frontcoupler	FrontCoupler
+2 frontcouplerindex	FrontCouplerIndex
+enginerunning	EngineRunning
+2 enginerunningindex	EngineRunningCar
+enginerpm	EngineRPM
+2 enginerpmindex	EngineRPMCar
+2 enginepowerindex	EnginePowerCar
+fuellevel	FuelLevel
+2 fuellevelindex	FuelLevelCar
+amps	Amps
+2 ampsindex	AmpsCar
+pantographstate	PantographState
+2 pantographstateindex	PantographStateOfCar
+overheadvolts	OverheadVolts
+2 overheadvoltsindex	OverheadVoltsTarget
+thirdrailvolts	ThirdRailVolts
+2 thirdrailvoltsindex	ThirdRailVoltsTarget
+fourthrailvolts	FourthRailVolts
+2 fourthrailvoltsindex	FourthRailVoltsTarget
+overheadheight	OverheadHeight
+2 overheadheightindex	OverheadHeightTarget
+thirdrailheight	ThirdRailHeight
+2 thirdrailheightindex	ThirdRailHeightTarget
+fourthrailheight	FourthRailHeight
+2 fourthrailheightindex	FourthRailHeightTarget
+overheadac	OverheadAC
+thirdrailac	ThirdRailAC
+fourthrailac	FourthRailAC
+overheadamps	OverheadAmps
+2 overheadampsindex	OverheadAmpsTarget
+thirdrailamps	ThirdRailAmps
+2 thirdrailampsindex	ThirdRailAmpsTarget
+fourthrailamps	FourthRailAmps
+2 fourthrailampsindex	FourthRailAmpsTarget
+2 cylindercocksstateindex	CylinderCocksStateOfCar
+2 blowerssstateindex	BlowersStateOfCar
+2 tenderwaterindex	TenderWaterOfCar
+2 boilerpressureindex	BoilerPressureOfCar
+railnumber	TrackNumber
+tracknumber	TrackNumber
+2 railnumberindex	TrackNumberIndex
+2 tracknumberindex	TrackNumberIndex
+totalstates	TotalStates
+carmass	TrainCarMass
+2 carmassindex	TrainCarMassIndex

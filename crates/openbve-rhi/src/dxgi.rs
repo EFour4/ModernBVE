@@ -1,0 +1,339 @@
+//! Shared Direct3D adapter policy and windowed flip-discard presentation.
+use crate::{AdapterInfo, Buffer, BufferKind, Result, RhiError, WindowHandle};
+use windows::{
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, HWND, WAIT_OBJECT_0, WAIT_TIMEOUT},
+        Graphics::Dxgi::{Common::*, *},
+        System::Threading::WaitForSingleObject,
+    },
+    core::{IUnknown, Interface},
+};
+
+pub(crate) fn factory() -> Result<IDXGIFactory4> {
+    // SAFETY: the runtime creates a reference-counted factory with the requested IID.
+    Ok(unsafe { CreateDXGIFactory2(Default::default())? })
+}
+
+/// Try every physical adapter in OS high-performance order before considering WARP.
+pub(crate) fn hardware<T>(
+    factory: &IDXGIFactory4,
+    preference: crate::AdapterPreference,
+    mut open: impl FnMut(&IDXGIAdapter1) -> Result<T>,
+) -> Result<T> {
+    let preferred = factory.cast::<IDXGIFactory6>().ok();
+    let mut failure = RhiError::Unavailable("no physical DXGI adapter".into());
+    let mut physical_index = 0;
+    for ordinal in 0..u32::MAX {
+        // SAFETY: the factory validates the ordinal and returns a new COM reference.
+        let result = unsafe {
+            if let Some(factory) = &preferred {
+                factory.EnumAdapterByGpuPreference::<IDXGIAdapter1>(
+                    ordinal,
+                    DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                )
+            } else {
+                factory.EnumAdapters1(ordinal)
+            }
+        };
+        let adapter = match result {
+            Ok(a) => a,
+            Err(e) if e.code() == DXGI_ERROR_NOT_FOUND => break,
+            Err(e) => return Err(e.into()),
+        };
+        // SAFETY: adapter is live. Reject software and remote-display adapters.
+        let flags = unsafe { adapter.GetDesc1()? }.Flags;
+        if flags & (DXGI_ADAPTER_FLAG_SOFTWARE | DXGI_ADAPTER_FLAG_REMOTE).0 as u32 != 0 {
+            continue;
+        }
+        if let crate::AdapterPreference::HardwareIndex(index) = preference {
+            if index == physical_index {
+                return open(&adapter);
+            }
+            physical_index += 1;
+            continue;
+        }
+        match open(&adapter) {
+            Ok(device) => return Ok(device),
+            Err(e) => failure = e,
+        }
+    }
+    Err(failure)
+}
+
+pub(crate) fn info(adapter: &IDXGIAdapter1, validation: bool) -> Result<AdapterInfo> {
+    // SAFETY: DXGI writes the complete description and packed UMD file version.
+    let (desc, version) = unsafe {
+        (
+            adapter.GetDesc1()?,
+            adapter.CheckInterfaceSupport(&IDXGIDevice::IID),
+        )
+    };
+    let end = desc
+        .Description
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(desc.Description.len());
+    let driver = match version {
+        Ok(v) => format!(
+            "{}.{}.{}.{}",
+            (v >> 48) as u16,
+            (v >> 32) as u16,
+            (v >> 16) as u16,
+            v as u16
+        ),
+        Err(_) => "unreported by DXGI".into(),
+    };
+    Ok(AdapterInfo {
+        name: String::from_utf16_lossy(&desc.Description[..end]),
+        driver,
+        vram_bytes: desc.DedicatedVideoMemory as u64,
+        validation,
+    })
+}
+
+pub(crate) struct Chain {
+    pub raw: IDXGISwapChain3,
+    latency: HANDLE,
+    flags: DXGI_SWAP_CHAIN_FLAG,
+    tearing: bool,
+    extent: [u32; 2],
+    _window: WindowHandle,
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        // SAFETY: DXGI transfers the waitable handle to this unique owner.
+        unsafe {
+            let _ = CloseHandle(self.latency);
+        }
+    }
+}
+
+impl Chain {
+    pub fn new(device_or_queue: &IUnknown, window: WindowHandle) -> Result<Self> {
+        let factory = factory()?;
+        let hwnd = HWND(window.hwnd.get() as *mut _);
+        let mut allow = 0i32;
+        // SAFETY: CheckFeatureSupport expects a Win32 BOOL for ALLOW_TEARING.
+        let tearing = factory.cast::<IDXGIFactory5>().is_ok_and(|f| unsafe {
+            f.CheckFeatureSupport(
+                DXGI_FEATURE_PRESENT_ALLOW_TEARING,
+                (&raw mut allow).cast(),
+                size_of_val(&allow) as u32,
+            )
+            .is_ok()
+                && allow != 0
+        });
+        let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
+        if tearing {
+            flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
+        }
+        let desc = DXGI_SWAP_CHAIN_DESC1 {
+            Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
+            BufferCount: 3,
+            Scaling: DXGI_SCALING_STRETCH,
+            SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
+            AlphaMode: DXGI_ALPHA_MODE_IGNORE,
+            Flags: flags.0 as u32,
+            ..Default::default()
+        };
+        // SAFETY: DXGI validates the HWND and chooses its initial client size.
+        // D3D11 supplies the device, D3D12 the direct queue. Stay windowed for VRR.
+        unsafe {
+            let raw: IDXGISwapChain3 = factory
+                .CreateSwapChainForHwnd(device_or_queue, hwnd, &desc, None, None)?
+                .cast()?;
+            factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
+            raw.SetMaximumFrameLatency(1)?;
+            let desc = raw.GetDesc1()?;
+            let latency = raw.GetFrameLatencyWaitableObject();
+            if latency.is_invalid() {
+                return Err(RhiError::Driver("DXGI frame latency handle"));
+            }
+            Ok(Self {
+                raw,
+                latency,
+                flags,
+                tearing,
+                _window: window,
+                extent: [desc.Width, desc.Height],
+            })
+        }
+    }
+
+    pub fn begin(&mut self, buffer: &impl Buffer, extent: [u32; 2]) -> Result<bool> {
+        let [width, height] = extent;
+        if extent.contains(&0) {
+            return Ok(false);
+        }
+        crate::validate::texture(width, height)?;
+        if buffer.kind() != BufferKind::Storage {
+            return Err(RhiError::Invalid("expected presentation storage"));
+        }
+        // SAFETY: callers release all backbuffer views before returning from present,
+        // with D3D12 fence-complete. Preserve flags across resize. Bound the wait
+        // so an occluded window can service messages even when no frame is due.
+        unsafe {
+            if self.extent != extent {
+                self.raw
+                    .ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, self.flags)?;
+                self.extent = extent;
+            }
+            match WaitForSingleObject(self.latency, 100) {
+                WAIT_OBJECT_0 => Ok(true),
+                WAIT_TIMEOUT => Ok(false),
+                _ => Err(RhiError::Driver("DXGI frame latency wait failed")),
+            }
+        }
+    }
+
+    pub fn flip(&self) -> Result<()> {
+        let (interval, flags) = if self.tearing {
+            (0, DXGI_PRESENT_ALLOW_TEARING)
+        } else {
+            (1, DXGI_PRESENT::default())
+        };
+        // SAFETY: the current backbuffer is unbound and in PRESENT state.
+        unsafe {
+            self.raw.Present(interval, flags).ok()?;
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        AdapterPreference, CommandEncoder, Device, Queue, Shader, TextureArray, dx11::Dx11Device,
+        dx12::Dx12Device,
+    };
+
+    // Deliberately non-aligned rows and two differently colored layers.
+    // Distinguish mip offsets from base level offsets and check all samplers.
+    fn check_mip_upload(device: impl Device) -> Result<()> {
+        eprintln!("Direct3D material test {:?}", device.adapter_info());
+        let rgba = [
+            [255, 0, 0, 255].repeat(15),
+            [0, 255, 0, 255].repeat(2),
+            vec![0, 0, 255, 255],
+            [0, 255, 255, 255].repeat(15),
+            [255, 0, 255, 255].repeat(2),
+            vec![255, 255, 0, 255],
+        ]
+        .concat();
+        let images = TextureArray {
+            width: 5,
+            height: 3,
+            layers: 2,
+            mip_levels: 3,
+            rgba,
+        };
+        let source = "
+            @group(0) @binding(0) var<storage, read_write> output:array<u32>;
+            @group(0) @binding(1) var image:texture_2d_array<f32>;
+            @group(0) @binding(2) var cc:sampler;
+            @group(0) @binding(3) var wc:sampler;
+            @group(0) @binding(4) var cw:sampler;
+            @group(0) @binding(5) var ww:sampler;
+            @compute @workgroup_size(1) fn sample_mips() {
+                output[0] = pack4x8unorm(textureSampleLevel(image,cc,vec2f(0.5),0,1.));
+                output[1] = pack4x8unorm(textureSampleLevel(image,wc,vec2f(0.5),0,2.));
+                output[2] = pack4x8unorm(textureSampleLevel(image,cw,vec2f(0.5),1,0.));
+                output[3] = pack4x8unorm(textureSampleLevel(image,ww,vec2f(0.5),1,2.));
+            }";
+        let pipeline =
+            device.create_sampled_pipeline(Shader::new(source, "sample_mips"), &images)?;
+        let storage = device.create_buffer(BufferKind::Storage, &[0; 4])?;
+        let mut encoder = device.create_encoder();
+        encoder.dispatch(&pipeline, &storage, [1; 3])?;
+        drop(pipeline);
+        device.queue().submit(encoder)?;
+        assert_eq!(
+            device.queue().read_buffer(&storage)?,
+            [0xff00ff00, 0xffff0000, 0xffffff00, 0xff00ffff]
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn presentation_shader_compiles_for_both_backends() -> Result<()> {
+        use crate::shader::{self, Stage};
+        let dxc = shader::find_dxc().ok_or(RhiError::Compile("DXC unavailable".into()))?;
+        for (stage, entry) in [(Stage::Vertex, "fullscreen"), (Stage::Fragment, "blit")] {
+            let source = if stage == Stage::Vertex {
+                shader::FULLSCREEN
+            } else {
+                shader::TEST_BLIT
+            };
+            let shader = shader::translate(source, stage, entry)?;
+            if stage == Stage::Fragment {
+                for hlsl in [&shader.sm5, &shader.sm6] {
+                    assert!(hlsl.source.contains("register(t0)"));
+                }
+            }
+            let dxil = shader.compile_dxil(&dxc)?;
+            assert!(dxil.windows(4).any(|chunk| chunk == b"DXIL"));
+            shader::compile_sm5(shader, stage)?;
+        }
+        Ok(())
+    }
+
+    fn check_buckets(device: impl Device) -> Result<()> {
+        let mut declarations = String::from(
+            "
+            @group(0) @binding(0) var<storage, read_write> output:array<u32>;
+            @group(0) @binding(2) var cc:sampler;
+            @group(0) @binding(3) var wc:sampler;
+            @group(0) @binding(4) var cw:sampler;
+            @group(0) @binding(5) var ww:sampler;",
+        );
+        let mut body = String::from("@compute @workgroup_size(1) fn buckets() {");
+        let mut arrays = Vec::new();
+        let mut expected = Vec::new();
+        for (i, binding) in [1, 6, 7, 8, 9, 10, 11, 12].into_iter().enumerate() {
+            let color = [20 * i as u8, 128, 0, 255];
+            arrays.push(TextureArray {
+                width: i as u32 + 1,
+                height: 1,
+                layers: 1,
+                mip_levels: 1,
+                rgba: color.repeat(i + 1),
+            });
+            expected.push(u32::from_le_bytes(color));
+            let sampler = ["cc", "wc", "cw", "ww"][i % 4];
+            declarations.push_str(&format!(
+                "@group(0) @binding({binding}) var tex{i}:texture_2d_array<f32>;"
+            ));
+            body.push_str(&format!(
+                "output[{i}] = pack4x8unorm(textureSampleLevel(tex{i},{sampler},vec2f(0.5),0,0.));"
+            ));
+        }
+        let source = declarations + &body + "}";
+        let pipeline = device.create_material_pipeline(Shader::new(&source, "buckets"), &arrays)?;
+        let storage = device.create_buffer(BufferKind::Storage, &[0; 8])?;
+        let mut encoder = device.create_encoder();
+        encoder.dispatch(&pipeline, &storage, [1; 3])?;
+        drop(pipeline);
+        device.queue().submit(encoder)?;
+        assert_eq!(device.queue().read_buffer(&storage)?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn eight_material_arrays_use_distinct_descriptors() -> Result<()> {
+        check_buckets(Dx11Device::new_with_validation(AdapterPreference::Auto)?)?;
+        check_buckets(Dx12Device::new_with_validation(AdapterPreference::Auto)?)
+    }
+
+    #[test]
+    fn odd_mips_and_retained_array_views() -> Result<()> {
+        check_mip_upload(Dx11Device::new_with_validation(AdapterPreference::Auto)?)?;
+        check_mip_upload(Dx12Device::new_with_validation(AdapterPreference::Auto)?)
+    }
+}

@@ -1,0 +1,17 @@
+//! Scene preparation, visibility, and lighting above the graphics interface.
+//!
+//! Reference renderer entry point is `reference/OpenBVE-master/source/LibRender2/BaseRenderer.cs`.
+
+#![forbid(unsafe_code)]
+
+mod frame;
+mod material;
+pub use material::{
+    ImageId, MaterialState, PreparedTextures, TextureUpload, default_texture_budget,
+};
+pub mod geometry;
+pub mod lighting;
+pub mod texture;
+pub mod ui;
+pub mod visibility;
+pub use frame::*;

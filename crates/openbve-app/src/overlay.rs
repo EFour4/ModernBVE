@@ -1,0 +1,729 @@
+//! The same HUD list is submitted to the swapchain and golden image path.
+//! See Overlays.HUD.cs, Timetable.cs, Menu.SingleMenu.cs.
+mod messages;
+use crate::{
+    desktop::View,
+    scene::{Sources, Viewpoint},
+    ui::{self, Ui},
+};
+use anyhow::{Context, Result};
+use openbve_formats::{
+    interface::{HudElement, Language, read_hud},
+    route::{Route, Side, StopMode},
+    train::HandleType,
+};
+use openbve_sim::{Direction, Train};
+use std::path::{Path, PathBuf};
+
+#[derive(Default, Copy, Clone, PartialEq)]
+pub enum Menu {
+    #[default]
+    Hidden,
+    Main,
+    Jump,
+    Controls,
+    Assign,
+    Reset,
+    Errors,
+}
+#[derive(Default)]
+pub struct State {
+    pub load_log: std::sync::OnceLock<Vec<String>>,
+    pub notice: Option<(f64, String)>,
+    pub boarding_complete: Option<(usize, f64)>,
+    pub show_events: bool,
+    pub hide_clock: bool,
+    pub speed: u8,
+    pub gradient: u8,
+    pub distance: u8,
+    pub menu: Menu,
+    pub selected: usize,
+    pub pause: bool,
+    pub fast: bool,
+    pub scroll: i32,
+    pub elapsed: f64,
+    pub paper: bool,
+    pub legacy_rain: Option<i32>,
+    pub monitor: bool,
+    pub commands: Vec<String>,
+}
+impl State {
+    pub fn paused(&self) -> bool {
+        self.pause || self.menu != Menu::Hidden
+    }
+}
+pub fn stops(route: &Route, t: &Train) -> Vec<usize> {
+    route
+        .stations
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| {
+            (!matches!(s.stop_mode, StopMode::AllPass | StopMode::PlayerPass)
+                && t.station_stop(s).is_some())
+            .then_some(i)
+        })
+        .collect()
+}
+struct Skin {
+    show_warnings: bool,
+    show_errors: bool,
+    expert: bool,
+    dir: PathBuf,
+    elements: Vec<HudElement>,
+    lang: Language,
+    arcade: bool,
+    original: bool,
+}
+impl Skin {
+    fn read(monitor: bool) -> Result<Self> {
+        let cfg = ui::options()?;
+        let root = ui::asset().join("In-game");
+        let dir = root.join(cfg.get("interface", "folder").unwrap_or("Default"));
+        let dir = if dir.join("interface.cfg").is_file() {
+            dir
+        } else {
+            root.join("Default")
+        };
+        let languages = ui::asset().join("Languages");
+        let lang = Language::read(&languages.join(format!(
+            "{}.xlf",
+            cfg.get("language", "code").unwrap_or("en-US")
+        )))
+        .or_else(|_| Language::read(&languages.join("en-US.xlf")))?;
+        let mut elements = read_hud(&dir.join("interface.cfg"))?;
+        // A real per-index skin element exercises the TGMT selector without
+        // changing the original Default skin or adding diagnostic lamps in game.
+        if monitor {
+            elements.extend(openbve_formats::interface::parse_hud(
+                "[element]\nsubject=ats70\nposition=-4,-28\nalignment=1,1\ncentermiddle=handle_back.png,handle_overlay.png\ntext=70\ntextalignment=0,0\nbackcolor=0,0,0,180\noverlaycolor=255,255,255,64"
+            )?);
+        }
+        Ok(Self {
+            expert: cfg
+                .get("simulation", "mode")
+                .is_some_and(|m| m.eq_ignore_ascii_case("expert")),
+            show_errors: !cfg
+                .get("verbosity", "showErrorMessages")
+                .is_some_and(|v| v.eq_ignore_ascii_case("false")),
+            show_warnings: !cfg
+                .get("verbosity", "showWarningMessages")
+                .is_some_and(|v| v.eq_ignore_ascii_case("false")),
+            original: dir.ends_with("Default"),
+            dir,
+            elements,
+            lang,
+            arcade: cfg.get("simulation", "mode") == Some("Arcade"),
+        })
+    }
+}
+fn align(a: i8, room: i32) -> i32 {
+    match a {
+        -1 => 0,
+        1 => room,
+        _ => room / 2,
+    }
+}
+fn clock(seconds: f64) -> String {
+    let t = seconds.rem_euclid(86400.) as i32;
+    format!("{:02}:{:02}:{:02}", t / 3600, t / 60 % 60, t % 60)
+}
+fn shadow(ui: &mut Ui, x: i32, y: i32, text: &str, size: i32, c: u32) {
+    ui.text(x + 1, y + 1, text, size, false, 0);
+    ui.text(x, y, text, size, false, c);
+}
+fn indicator(
+    ui: &mut Ui,
+    e: &HudElement,
+    dir: &Path,
+    [w, h]: [i32; 2],
+    text: &str,
+    dy: i32,
+    lit: bool,
+) {
+    let names = e.images.get("centermiddle");
+    let mut sprite = |i: usize| {
+        names
+            .and_then(|v| v.get(i))
+            .and_then(|s| ui.bitmap(&dir.join(s)))
+    };
+    let back = sprite(0);
+    let front = sprite(1);
+    let size = match e.text_size {
+        0 => 12,
+        1 => 14,
+        2 => 16,
+        _ => 20,
+    };
+    let width = ui.width(text, size, false);
+    let (sw, sh) = back.map_or((width, size + 4), |s| (s.width as i32, s.height as i32));
+    let x = align(e.alignment[0], w - sw) + e.position[0] as i32;
+    let y = align(e.alignment[1], h - sh) + e.position[1] as i32 + dy;
+    if let Some(s) = back {
+        ui.sprite(
+            [x, y, sw, sh],
+            s,
+            if lit {
+                0xff27c0ff
+            } else {
+                u32::from_le_bytes(e.back_color)
+            },
+        )
+    }
+    let left = x + align(e.text_alignment[0], sw - width) + e.text_position[0] as i32;
+    let top = y + align(e.text_alignment[1], sh - size) + e.text_position[1] as i32;
+    if e.text_shadow {
+        ui.text(left + 1, top + 1, text, size, false, 0);
+    }
+    let [r, g, b, _] = e.text_color;
+    ui.text(
+        left,
+        top,
+        text,
+        size,
+        false,
+        if lit {
+            0x201800
+        } else {
+            u32::from_be_bytes([0, r, g, b])
+        },
+    );
+    if let Some(s) = front {
+        ui.sprite([x, y, sw, sh], s, u32::from_le_bytes(e.overlay_color))
+    }
+}
+#[derive(Default)]
+pub struct Overlay {
+    messages: messages::Messages,
+    ui: Option<Ui>,
+    skin: Option<Skin>,
+    instruments: crate::assets::Instruments,
+}
+pub struct FrameUi<'a> {
+    pub report: &'a crate::assets::LoadReport,
+    pub capture: bool,
+    pub dpi: f64,
+    pub extent: [u32; 2],
+    pub view: &'a Viewpoint<'a>,
+    pub hud: &'a View,
+    pub fps: Option<f64>,
+    pub route: &'a Route,
+    pub sources: &'a Sources,
+    pub inputs: &'a crate::assets::Inputs<'a>,
+}
+impl Overlay {
+    pub fn reposition(&mut self) {
+        self.instruments.reset_clock();
+        self.messages.reset_station();
+    }
+    pub fn draw(&mut self, frame: FrameUi<'_>) -> Result<&Ui> {
+        if self.ui.is_none() {
+            self.ui = Some(Ui::new()?);
+            self.skin = Some(Skin::read(frame.view.ui.monitor)?);
+        }
+        let skin = self.skin.as_ref().context("missing HUD")?;
+        let ui = self.ui.as_mut().context("missing UI")?;
+        let FrameUi {
+            report,
+            capture,
+            dpi,
+            extent,
+            view,
+            hud,
+            fps,
+            route,
+            sources,
+            inputs,
+        } = frame;
+        let t = view.world.train(view.id).context("player train")?;
+        let state = view.ui;
+        // The initial load snapshot stays available to F9 after the first page retires.
+        state.load_log.get_or_init(|| {
+            let mut lines = Vec::new();
+            for log in [sources.sounds.as_ref(), report] {
+                lines.extend(
+                    log.missing
+                        .iter()
+                        .map(|name| format!("File not found: {name}")),
+                );
+                lines.extend(log.errors.iter().map(|msg| format!("Error: {msg}")));
+                lines.extend(log.warnings.iter().map(|msg| format!("Warning: {msg}")));
+            }
+            lines.extend(route.warnings.iter().map(|e| {
+                format!(
+                    "{}:{}  {}",
+                    e.path.file_name().unwrap_or_default().to_string_lossy(),
+                    e.line,
+                    e.message
+                )
+            }));
+            if std::env::var("OPENBVE_LOAD_LOG").as_deref() == Ok("1") {
+                for line in &lines {
+                    eprintln!("Load: {line}");
+                }
+            }
+            lines
+        });
+        ui.begin(extent);
+        let mut embedded = false;
+        if view.mode == crate::Camera::Cab
+            && let Some(folder) = &sources.train
+        {
+            embedded = self.instruments.draw(ui, folder, inputs, extent)? || inputs.embedded_table;
+        } else {
+            self.instruments.advance_weather(*inputs);
+        }
+        // The panel is calibrated to the physical viewport. Only the HUD uses logical units.
+        ui.scale = sources.ui_scale.resolve(dpi).fit(extent, [400, 225]);
+        let size = ui.scale.extent(extent);
+        let w = size[0];
+        let c = view.controls;
+        let brake = if c.emergency {
+            "EB".to_string()
+        } else if c.brake > 0 {
+            format!("B{}", c.brake)
+        } else {
+            "N".into()
+        };
+        let power = if c.power == 0 {
+            "N".into()
+        } else {
+            format!("P{}", c.power)
+        };
+        let single = t.specification().handles.kind == HandleType::Single;
+        let station = stops(route, t).into_iter().find_map(|i| {
+            if matches!(t.station(),openbve_sim::StationState::Boarding{station,..}|openbve_sim::StationState::Completed(station) if station==i){return None;}
+            let s = &route.stations[i];
+            let stop = t.station_stop(s)?;
+            let d = stop.position.0 - t.position();
+            (d >= -stop.forward.max(10.) && d < 100.).then_some((s, stop, d))
+        });
+        for e in &skin.elements {
+            let mut dy = 0;
+            let mut lit = false;
+            let text = match e.subject.as_str() {
+                "ai" if view.automatic => "AI".into(),
+                "clock" if state.hide_clock => continue,
+                "clock" if skin.original => {
+                    shadow(ui, w - 82, 6, &clock(view.world.time()), 16, 0xffffff);
+                    continue;
+                }
+                "clock" => clock(view.world.time()),
+                "speed" => match state.speed {
+                    1 => format!("{:.1} km/h", t.speed() * 3.6),
+                    2 => format!("{:.1} mph", t.speed() * 3.6 / 1.609344),
+                    _ => continue,
+                },
+                "gradient" if state.gradient != 0 => {
+                    let grade = route
+                        .track
+                        .follow(openbve_math::TrackDistance(t.position()), false)?
+                        .pitch_per_mille;
+                    match state.gradient {
+                        1 => format!("{:.2}%", grade / 10.),
+                        2 if grade.abs() > 0.001 => format!("1 : {:.0}", 1000. / grade),
+                        _ => format!("{grade:.1}‰"),
+                    }
+                }
+                "distnextstation" | "distnextstation2" if state.distance != 0 => {
+                    let Some((name, distance)) = stops(route, t).into_iter().find_map(|i| {
+                        let s = &route.stations[i];
+                        let distance = t.station_stop(s)?.position.0 - t.position();
+                        (distance >= 0.).then_some((&s.name, distance))
+                    }) else {
+                        continue;
+                    };
+                    if e.subject.ends_with('2') {
+                        name.clone()
+                    } else if state.distance == 1 {
+                        format!("{:.2} km", distance / 1000.)
+                    } else {
+                        format!("{:.2} mi", distance / 1609.344)
+                    }
+                }
+                "reverser" => match c.direction {
+                    Direction::Forward => "F",
+                    Direction::Neutral => "N",
+                    Direction::Reverse => "B",
+                }
+                .into(),
+                "brake" if !single => brake.clone(),
+                "power" if !single => power.clone(),
+                "single" if single => {
+                    if c.brake > 0 || c.emergency {
+                        brake.clone()
+                    } else {
+                        power.clone()
+                    }
+                }
+                "doorsleft" if t.doors.fraction()[0] > 0. => "L".into(),
+                "doorsright" if t.doors.fraction()[1] > 0. => "R".into(),
+                "score" if skin.arcade => view
+                    .world
+                    .score(view.id)
+                    .map(|s| format!("{} / {}", s.current, s.maximum))
+                    .unwrap_or_default(),
+                "messages" => {
+                    let sound = &sources.sounds;
+                    let mut counts = [
+                        sound.missing.len() + report.missing.len(),
+                        sound.errors.len() + report.errors.len(),
+                        sound.warnings.len() + report.warnings.len() + route.warnings.len(),
+                    ];
+                    if !skin.show_errors {
+                        counts[0] = 0;
+                        counts[1] = 0;
+                    }
+                    if !skin.show_warnings {
+                        counts[2] = 0;
+                    }
+                    let msgs = &mut self.messages;
+                    if capture {
+                        *msgs = Default::default();
+                    }
+                    msgs.tick(state.elapsed, counts, e);
+                    if !skin.expert
+                        && let openbve_sim::StationState::Boarding { station, .. }
+                        | openbve_sim::StationState::Completed(station) = t.station()
+                        && let Some(s) = route.stations.get(station)
+                    {
+                        if capture
+                            && let Some((i, when)) = state.boarding_complete
+                            && i == station
+                            && view.world.time() - when < 5.
+                            && s.kind == openbve_formats::route::StationType::Normal
+                        {
+                            msgs.departure(&skin.lang, false, 5. - (view.world.time() - when));
+                        }
+                        msgs.station(
+                            &skin.lang,
+                            t.station(),
+                            &s.name,
+                            s.kind,
+                            view.world
+                                .score(view.id)
+                                .and_then(|score| score.stops.last())
+                                .copied(),
+                            view.world.time(),
+                        );
+                    }
+                    if let Some((expires, text)) = &state.notice
+                        && *expires > state.elapsed
+                    {
+                        msgs.put(
+                            messages::Kind::Notice,
+                            text.clone(),
+                            *expires - state.elapsed,
+                        );
+                    }
+                    if let Some(msg) = hud.diagnostics.iter().find(|s| s.starts_with("ATS FAILED"))
+                    {
+                        msgs.put(messages::Kind::Plugin, msg.clone(), 1.);
+                    }
+                    let bottom = msgs.draw(ui, e, size, capture);
+                    if let Some((s, stop, d)) = station {
+                        let x = e.position[0] as i32;
+                        let y = bottom.max(e.position[1] as i32) - 18;
+                        let ok = d <= stop.backward && d >= -stop.forward;
+                        let col = if ok {
+                            0x66ff80
+                        } else if d < 0. {
+                            0xff6040
+                        } else {
+                            0xffdb58
+                        };
+                        shadow(ui, x, y + 22, &format!("{}   {d:+.2} m", s.name), 16, col);
+                        ui.fill([x, y + 46, 164, 6], 0, 180);
+                        ui.rect([x + 72, y + 46, 20, 6], 0x238433);
+                        let scale = if d >= 0. { stop.backward } else { stop.forward }.max(0.01);
+                        ui.rect(
+                            [
+                                x + 81 - (d / scale * 10.).clamp(-80., 80.) as i32,
+                                y + 44,
+                                3,
+                                10,
+                            ],
+                            col,
+                        );
+                    }
+                    continue;
+                }
+                v if v.starts_with("stop") => {
+                    let Some((s, stop, d)) = station else {
+                        continue;
+                    };
+                    let side = match s.doors {
+                        Side::Left => "stopleft",
+                        Side::Right => "stopright",
+                        Side::Both if v.starts_with("stopleft") => "stopleft",
+                        Side::Both => "stopright",
+                        _ => "stopnone",
+                    };
+                    if !v.starts_with(side) {
+                        continue;
+                    }
+                    if v.ends_with("tick") {
+                        let scale = if d >= 0. { stop.backward } else { stop.forward }.max(0.01);
+                        dy = ((d / scale).clamp(-1., 1.) * f64::from(e.value[0])) as i32;
+                    }
+                    String::new()
+                }
+                "ats" if e.ats.is_none() => {
+                    // Overlays.Lamp.cs 114-195, Overlays.ATS.cs 60-160.
+                    // The automatic group belongs to OpenBveAts. External
+                    // plugins use explicitly configured ats0..ats255 entries.
+                    if let Some(p) = view.panel.filter(|p| p.len() >= 272)
+                        && sources
+                            .train
+                            .as_ref()
+                            .is_some_and(|folder| folder.join("OpenBveAts.dll").is_file())
+                    {
+                        let d = &t.specification().devices;
+                        let mut labels = Vec::new();
+                        if d.ats_sn || d.ats_p {
+                            labels.extend([(256, "ATS"), (258, "ATS RUN")]);
+                        }
+                        if d.ats_p {
+                            labels.extend([
+                                (259, "P POWER"),
+                                (260, "PATTERN"),
+                                (261, "OVERRIDE"),
+                                (262, "P BRAKE"),
+                                (263, "ATS-P"),
+                                (264, "FAILURE"),
+                            ]);
+                        }
+                        if d.atc {
+                            labels.extend([
+                                (265, "ATC"),
+                                (266, "POWER"),
+                                (267, "ATC USE"),
+                                (268, "ATC EB"),
+                            ]);
+                        }
+                        if d.eb {
+                            labels.push((270, "EB"));
+                        }
+                        if d.constant_speed {
+                            labels.push((269, "CONST"));
+                        }
+                        for (i, (idx, label)) in labels.into_iter().rev().enumerate() {
+                            indicator(
+                                ui,
+                                e,
+                                &skin.dir,
+                                size,
+                                label,
+                                -(i as i32) * e.value[1] as i32,
+                                p[idx] != 0,
+                            );
+                        }
+                    }
+                    continue;
+                }
+                _ if e.ats.is_some() => {
+                    let index = e.ats.unwrap_or_default();
+                    lit = view
+                        .panel
+                        .and_then(|p| p.get(usize::from(index)))
+                        .is_some_and(|v| *v != 0);
+                    if e.text.is_empty() {
+                        format!("{index}")
+                    } else {
+                        e.text.clone()
+                    }
+                }
+                _ => continue,
+            };
+            indicator(ui, e, &skin.dir, size, &text, dy, lit);
+        }
+        if state.show_events {
+            let next = route
+                .events
+                .partition_point(|e| e.position.0 < t.position());
+            for (row, event) in route.events[next..].iter().take(6).enumerate() {
+                let kind = match event.kind {
+                    openbve_formats::route::Event::Transponder { kind, data, .. } => {
+                        format!("Beacon {kind} ({data})")
+                    }
+                    ref other => format!("{other:?}")
+                        .split([' ', '('])
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned(),
+                };
+                shadow(
+                    ui,
+                    10,
+                    80 + row as i32 * 18,
+                    &format!("{:.1} m  {kind}", event.position.0 - t.position()),
+                    14,
+                    0xffe680,
+                );
+            }
+        }
+        if let Some(fps) = fps {
+            ui.fill([0, 0, w, 22 + 18 * hud.diagnostics.len() as i32], 0, 175);
+            shadow(
+                ui,
+                7,
+                0,
+                &format!(
+                    "{}   {:?}  {fps:.1} FPS",
+                    crate::MODERNBVE_VERSION_DISPLAY,
+                    view.mode
+                ),
+                14,
+                0x94ffac,
+            );
+            for (i, line) in hud.diagnostics.iter().enumerate() {
+                shadow(ui, 7, 18 * (i + 1) as i32, line, 14, 0xffffff);
+            }
+        }
+        if view.timetable && (!embedded || state.paper) {
+            timetable(ui, route, sources, t, size, state);
+        }
+        if state.pause {
+            shadow(ui, w / 2 - 32, 30, "Pause", 20, 0xffffff);
+        }
+        if state.menu != Menu::Hidden {
+            menu(ui, skin, state, route, t, size);
+        }
+        Ok(ui)
+    }
+}
+
+fn timetable(ui: &mut Ui, r: &Route, s: &Sources, t: &Train, [w, h]: [i32; 2], state: &State) {
+    let current = r
+        .stations
+        .iter()
+        .take_while(|s| s.position.0 <= t.position())
+        .filter_map(|s| s.timetable)
+        .last()
+        .unwrap_or(0);
+    if !state.paper
+        && let Some(name) = r
+            .settings
+            .timetable_day
+            .get(&current)
+            .or_else(|| r.settings.timetable_night.get(&current))
+    {
+        let objects = s
+            .route
+            .as_ref()
+            .and_then(|r| r.ancestors().find(|p| p.ends_with("Railway")))
+            .map(|d| d.join("Object"));
+        for root in [s.train.as_deref(), objects.as_deref()]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(v) = openbve_formats::vfs::AssetVfs::new(root)
+                && let Ok(p) = v.file(Path::new("."), name)
+                && let Some(img) = ui.bitmap(&p.0)
+            {
+                let sw = (img.width as i32).min(w);
+                let sh = (img.height as i32) * sw / img.width.max(1) as i32;
+                let y = -state.scroll.min((sh - h).max(0));
+                ui.sprite([w - sw, y, sw, sh], img, u32::MAX);
+                return;
+            }
+        }
+    }
+    let sw = w.min(355);
+    let x = w - sw;
+    let height = r.stations.len() as i32 * 23 + 33;
+    let top = -state.scroll.min((height - h).max(0));
+    ui.fill([x, 0, sw, height + top], 0xffffff, 240);
+    for (i, st) in r.stations.iter().enumerate() {
+        let y = top + i as i32 * 23 + 32;
+        if y < 12 || y > h {
+            continue;
+        }
+        ui.rect([x, y + 22, sw, 1], 0x9a9a9a);
+        ui.push([x, y, sw - 153, 23]);
+        ui.text(x + 5, y + 1, &st.name, 14, false, 0x151515);
+        ui.pop();
+        for (x, time) in [(w - 149, st.arrival), (w - 74, st.departure)] {
+            if let Some(t) = time {
+                ui.text(x, y + 1, &clock(t), 14, false, 0x141414);
+            }
+        }
+    }
+    for x in [x, w - 154, w - 79, w - 1] {
+        ui.rect([x, 0, 1, height + top], 0);
+    }
+    ui.rect([x, 0, sw, 30], 0xeeeeee);
+    ui.border([x, 0, sw, 30], 0);
+    for (x, label) in [
+        (x + 5, "Station"),
+        (w - 149, "Arrival"),
+        (w - 74, "Departure"),
+    ] {
+        ui.text(x, 5, label, 14, true, 0);
+    }
+}
+fn menu(ui: &mut Ui, skin: &Skin, s: &State, r: &Route, t: &Train, [w, h]: [i32; 2]) {
+    let tr = |key: &str, fallback: &str| {
+        skin.lang
+            .get(&format!("menu.{key}"))
+            .unwrap_or(fallback)
+            .to_owned()
+    };
+    let labels: Vec<_> = match s.menu {
+        Menu::Main => [
+            ("resume", "Resume"),
+            ("jump", "Jump to station"),
+            ("exit", "Exit to main menu"),
+            ("customize_controls", "Customize controls"),
+            ("quit", "Quit"),
+        ]
+        .map(|(a, b)| tr(a, b))
+        .to_vec(),
+        Menu::Controls => [tr("back", "Back"), tr("reset", "Reset to defaults")]
+            .into_iter()
+            .chain(s.commands.iter().cloned())
+            .collect(),
+        Menu::Assign => vec!["Press a key or Esc to cancel".to_owned()],
+        Menu::Reset => vec![tr("back", "Back"), tr("reset", "Reset to defaults")],
+        Menu::Jump => std::iter::once(tr("back", "Back"))
+            .chain(stops(r, t).into_iter().map(|i| r.stations[i].name.clone()))
+            .collect(),
+        Menu::Errors => s
+            .load_log
+            .get()
+            .filter(|log| !log.is_empty())
+            .cloned()
+            .unwrap_or_else(|| vec!["0 errors, 0 warnings".to_owned()]),
+        _ => return,
+    };
+    let step = if s.menu == Menu::Errors { 23 } else { 32 };
+    let rows = labels.len().min(((h - 64) / step).max(1) as usize);
+    let start = s.selected.saturating_sub(rows / 2).min(labels.len() - rows);
+    let width = (labels
+        .iter()
+        .map(|l| ui.width(l, step - 10, false))
+        .max()
+        .unwrap_or(0)
+        + 68)
+        .min(w - 24);
+    let x = (w - width) / 2;
+    let y = (h - rows as i32 * step) / 2;
+    ui.fill([0, 0, w, h], 0, 105);
+    ui.fill([x, y - 12, width, rows as i32 * step + 24], 0, 180);
+    ui.push([x, y, width, h]);
+    for (i, label) in labels.iter().skip(start).take(rows).enumerate() {
+        let top = y + i as i32 * step;
+        let active = s.selected == start + i;
+        if active {
+            ui.fill([x + 5, top, width - 10, step], 0x44689c, 213);
+        }
+        shadow(
+            ui,
+            x + 18,
+            top + 2,
+            label,
+            step - 10,
+            if active { 0xffff72 } else { 0xffffff },
+        );
+    }
+    ui.pop();
+}

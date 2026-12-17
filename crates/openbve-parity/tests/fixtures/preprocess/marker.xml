@@ -1,0 +1,8 @@
+<openBVE>
+  <TextMarker>
+    <Early><Time>10.15</Time><Text>Wait</Text><Color>4</Color></Early>
+    <OnTime><Text>Ready</Text><Color>Green</Color></OnTime>
+    <Late><Time>10.17</Time><Text>Go</Text></Late>
+    <Distance>36</Distance><Trains>Express,Local</Trains><Timeout>5</Timeout>
+  </TextMarker>
+</openBVE>

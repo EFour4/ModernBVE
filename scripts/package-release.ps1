@@ -1,0 +1,152 @@
+#Requires -Version 5.1
+[CmdletBinding()]
+param(
+    [string] $Api = $env:OPENBVE_API,
+    [string] $Sdk = "${env:ProgramFiles(x86)}\Windows Kits\10"
+)
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+$root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
+$base = 'ModernBVE-v1.14.1.4rs-beta1-win64'
+$display = 'ModernBVE v1.14.1.4rs beta 1'
+$ref = (Resolve-Path -LiteralPath "$root\..\reference\OpenBVE-master").Path
+if (!$Api) { throw 'Supply -Api with the path to the full OpenBVE 1.14.1.4 OpenBveApi.dll.' }
+$Api = (Resolve-Path -LiteralPath $Api).Path
+$Sdk = (Resolve-Path -LiteralPath $Sdk).Path
+$dist = [IO.Directory]::CreateDirectory("$root\dist").FullName
+$stage = Join-Path $dist $base
+$zip = "$stage.zip"
+$utf8 = [Text.UTF8Encoding]::new($false)
+
+function New-ReleaseDirectory([string] $Path) {
+    [void][IO.Directory]::CreateDirectory($Path)
+}
+
+function Copy-ReleaseFile([string] $Source, [string] $Directory) {
+    if (!(Test-Path -LiteralPath $Source -PathType Leaf)) { throw "Missing $Source" }
+    Copy-Item -LiteralPath $Source -Destination $Directory
+}
+
+function Write-DependencyNotices {
+    $dir = "$stage\licenses"
+    New-ReleaseDirectory $dir
+    Copy-ReleaseFile "$ref\licenses\OpenTK.txt" $dir
+    $notice = Get-ChildItem -LiteralPath "$Sdk\Licenses" -Directory |
+        Where-Object { Test-Path -LiteralPath "$($_.FullName)\sdk_third_party_notices.rtf" } |
+        Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
+    Copy-ReleaseFile "$($notice.FullName)\sdk_third_party_notices.rtf" $dir
+    $meta = cargo metadata --locked --offline --format-version 1 --filter-platform x86_64-pc-windows-msvc
+    if ($LASTEXITCODE) { throw 'Cannot read Cargo dependency metadata' }
+    $text = [Text.StringBuilder]::new()
+    [void]$text.AppendLine('Rust dependencies and source downloads')
+    [void]$text.AppendLine('Symphonia (c) The Project Symphonia Developers. Unmodified MPL-2.0 sources at the URLs below. License at https://mozilla.org/MPL/2.0/')
+    foreach ($pkg in ($meta | ConvertFrom-Json).packages | Where-Object source | Sort-Object name,version) {
+        $id = "$($pkg.name)-$($pkg.version)"
+        [void]$text.AppendLine("$id   $($pkg.license)   https://crates.io/api/v1/crates/$($pkg.name)/$($pkg.version)/download")
+        $files = Get-ChildItem -LiteralPath (Split-Path -Parent $pkg.manifest_path) -File |
+            Where-Object { $_.Name -match '^(COPYING|LICEN[CS]E|NOTICE)' }
+        foreach ($file in $files) {
+            New-ReleaseDirectory "$dir\rust\$id"
+            Copy-ReleaseFile $file.FullName "$dir\rust\$id"
+        }
+    }
+    [IO.File]::WriteAllText("$dir\Rust.txt", $text.ToString(), $utf8)
+}
+
+function Test-PortableRelease {
+    $temp = Join-Path ([IO.Path]::GetTempPath()) ("ModernBVE-" + [guid]::NewGuid().ToString('N'))
+    if ($temp.StartsWith("$root\", [StringComparison]::OrdinalIgnoreCase)) {
+        throw 'Set TEMP to a directory outside the checkout to verify portability.'
+    }
+    New-ReleaseDirectory $temp
+    $exe = "$stage\ModernBVE.exe"
+    $saved = @{}
+    foreach ($key in 'DXC','PATH','OPENBVE_PLUGIN_WORKER','MODERNBVE_CONTENT') {
+        $saved[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
+    }
+    Push-Location -LiteralPath $temp
+    try {
+        # A forced nonexistent DXC prevents fallback to PATH or the Windows SDK.
+        $env:DXC = "$temp\absent-dxc.exe"
+        $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
+        $env:OPENBVE_PLUGIN_WORKER = $null
+        $env:MODERNBVE_CONTENT = "$temp\empty"
+        $version = & $exe --version
+        if ($LASTEXITCODE -or $version -ne "$display (x86_64-windows)") { throw "Wrong version: $version" }
+        Write-Host "$version in $temp"
+        $png = Join-Path $temp 'smoke.png'
+        & $exe --backend dx12 --rt off --headless-frames 1 --preview hud --dump-frame $png
+        if ($LASTEXITCODE) { throw 'Standalone DX12 smoke test failed' }
+        $bytes = [IO.File]::ReadAllBytes($png)
+        if ($bytes.Length -lt 100 -or [BitConverter]::ToString($bytes,0,8) -ne '89-50-4E-47-0D-0A-1A-0A') { throw 'Invalid smoke PNG' }
+        Copy-Item -LiteralPath $png -Destination "$root\target\modernbve-release-smoke.png" -Force
+        Remove-Item -LiteralPath $png
+    } finally {
+        Pop-Location
+        foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key,$saved[$key],'Process') }
+        if (!(Get-ChildItem -LiteralPath $temp -Force)) { [IO.Directory]::Delete($temp) }
+    }
+}
+
+$flags = $env:CARGO_ENCODED_RUSTFLAGS
+Push-Location -LiteralPath $root
+try {
+    $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$root=ModernBVE", "--remap-path-prefix=$env:USERPROFILE=build", '-C', 'link-arg=/PDBALTPATH:%_PDB%') -join [char]31
+    cargo build --release -p openbve-app --locked
+    if ($LASTEXITCODE) { throw 'Release build failed' }
+
+    # Never archive a previous run's Settings, additional DLLs or user content.
+    if ((Get-Item -LiteralPath $dist).Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'dist must be a local directory' }
+    $previous = "$root\target\package-backups\$([guid]::NewGuid().ToString('N'))"
+    foreach ($path in @($stage, $zip, "$zip.sha256")) {
+        if (Test-Path -LiteralPath $path) {
+            $item = Get-Item -LiteralPath $path
+            if ((Split-Path -Parent $item.FullName) -ne $dist) { throw 'Unexpected output path' }
+            if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing to move a linked output' }
+            New-ReleaseDirectory $previous
+            Move-Item -LiteralPath $path -Destination $previous
+        }
+    }
+    New-ReleaseDirectory $stage
+    Copy-ReleaseFile "$root\target\release\ModernBVE.exe" $stage
+    & "$root\crates\openbve-plugin-host\worker\build.ps1" -Output "$stage\worker" -Api $Api
+    if ($LASTEXITCODE) { throw 'x86 worker build failed' }
+    foreach ($file in 'openbve-plugin-worker.exe','OpenBveApi.dll','RouteManager2.dll','TrainManager.dll','LibRender2.dll','OpenTK.dll') {
+        if (!(Test-Path -LiteralPath "$stage\worker\$file" -PathType Leaf)) { throw "Missing worker dependency $file" }
+    }
+    foreach ($file in 'dxcompiler.dll','dxil.dll') {
+        Copy-ReleaseFile "$Sdk\Redist\D3D\x64\$file" $stage
+    }
+    foreach ($file in 'README.md','CHANGELOG.md','RELEASE_NOTES.md','LICENSE','LICENSE-OpenBVE-BSD','LICENSE-Studio-MIT') {
+        Copy-ReleaseFile "$root\$file" $stage
+    }
+    $assets = "$stage\assets"
+    New-ReleaseDirectory "$assets\Compatibility"
+    foreach ($sub in 'Languages','In-game','Controls','Menu','Compatibility\Windscreen') {
+        $src = "$ref\assets\$sub"
+        New-ReleaseDirectory "$assets\$sub"
+        foreach ($file in Get-ChildItem -LiteralPath $src -Recurse -File) {
+            if ($file.Extension -notin '.xlf','.png','.cfg','.controls','.wav') { continue }
+            $path = "$assets\$sub\" + $file.FullName.Substring($src.Length+1)
+            New-ReleaseDirectory (Split-Path -Parent $path)
+            Copy-ReleaseFile $file.FullName $path
+        }
+    }
+    foreach ($file in Get-ChildItem -LiteralPath "$ref\assets\Compatibility" -Filter 'needle_*.png' -File) {
+        Copy-ReleaseFile $file.FullName "$assets\Compatibility"
+    }
+    foreach ($file in 'Languages\en-US.xlf','Languages\zh-HK.xlf','Languages\zh-TW.xlf','Languages\ja-JP.xlf','Controls\Default.controls','In-game\Default\interface.cfg','Menu\logo.png') {
+        if (!(Test-Path -LiteralPath "$assets\$file" -PathType Leaf)) { throw "Missing UI file $file" }
+    }
+    Write-DependencyNotices
+    Test-PortableRelease
+    if (Test-Path -LiteralPath "$stage\Settings") { throw 'Unexpected local Settings in release' }
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [IO.Compression.ZipFile]::CreateFromDirectory($stage,$zip,[IO.Compression.CompressionLevel]::Optimal,$true)
+    $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText("$zip.sha256", "$hash  $base.zip" + [Environment]::NewLine, $utf8)
+    Write-Host "$zip  SHA256 $hash"
+} finally {
+    Pop-Location
+    $env:CARGO_ENCODED_RUSTFLAGS = $flags
+}
