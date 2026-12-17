@@ -31,6 +31,8 @@ pub struct MaterialState {
     pub texture_override: Option<ImageId>,
     /// Saturated blend from object darkness and ambient lighting.
     pub night_blend: f32,
+    /// Microfacet width for traced and screen-space reflections.
+    pub roughness: f32,
     /// Legacy AddFace hides the reverse side. AddFace2 keeps both.
     pub cull_back_face: bool,
     glow: f32,
@@ -42,6 +44,47 @@ pub struct MaterialState {
 }
 
 impl MaterialState {
+    // Legacy B3D and CSV have no PBR channels. Keep matte textures diffuse,
+    // with a conservative fallback for identified glass and bare metal.
+    fn surface_roughness(m: &Material) -> f32 {
+        if m.disable_lighting || m.blend == BlendMode::Additive || m.emissive_enabled {
+            return 1.;
+        }
+        if m.specular_enabled && m.specular != [0; 3] {
+            if let Some(power) = m
+                .properties
+                .iter()
+                .find(|(key, _)| key == "specular_power")
+                .and_then(|(_, v)| v.parse::<f32>().ok())
+                .filter(|v| v.is_finite() && *v > 0.)
+            {
+                return (2. / (power + 2.)).sqrt().clamp(0.06, 1.);
+            }
+            return 0.32;
+        }
+        let name = m
+            .daytime
+            .as_deref()
+            .unwrap_or_default()
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default();
+        for token in name.split(|ch: char| !ch.is_alphabetic()) {
+            if token.eq_ignore_ascii_case("glass")
+                || token.eq_ignore_ascii_case("window")
+                || token.eq_ignore_ascii_case("windows")
+            {
+                return 0.14;
+            }
+            if token.eq_ignore_ascii_case("iron")
+                || token.eq_ignore_ascii_case("steel")
+                || token.eq_ignore_ascii_case("chrome")
+            {
+                return 0.32;
+            }
+        }
+        1.
+    }
     /// Supply the material's color separately through Draw::color.
     pub fn new(material: &Material, day: Option<ImageId>, night: Option<ImageId>) -> Self {
         let distance = f32::from(material.glow_half_distance.min(4095));
@@ -52,6 +95,7 @@ impl MaterialState {
             texture_shift: [0.; 2],
             texture_override: None,
             night_blend: 0.,
+            roughness: Self::surface_roughness(material),
             // Signed half-distance encodes the exponent in Glow.GetDistanceFactor.
             cull_back_face: false,
             glow: match material.glow_attenuation {
@@ -74,6 +118,7 @@ impl MaterialState {
 }
 
 struct Layer {
+    reflection: u32,
     address: u32,
     class: TransparencyClass,
     mask: u32,
@@ -121,7 +166,17 @@ impl PreparedTextures {
         Ok(D::compile_material(&self.program)?)
     }
     pub fn new(images: Vec<RawImageRgba8>, budget_bytes: u64, pinned: &[ImageId]) -> Result<Self> {
-        let (arrays, layers, masks) = prepare(images, budget_bytes, pinned)?;
+        Self::with_target(images, budget_bytes, budget_bytes, pinned)
+    }
+    /// Aim to share the texture pool with an adjacent page. The hard
+    /// ceiling remains available if full-resolution instruments require it.
+    pub fn with_target(
+        images: Vec<RawImageRgba8>,
+        target: u64,
+        budget: u64,
+        pinned: &[ImageId],
+    ) -> Result<Self> {
+        let (arrays, layers, masks) = prepare(images, target.min(budget), budget, pinned)?;
         let lookup = groups::lookup_shader(arrays.len());
         let source = [
             crate::texture::SAMPLE_WGSL,
@@ -362,6 +417,11 @@ impl<D: Device> Materials<D> {
             };
             Ok((layer.address, layer.mask))
         };
+        let reflection = if state.night_blend >= 0.5 {
+            night.or(day)
+        } else {
+            day.or(night)
+        };
         let (day, day_mask) = descriptor(day)?;
         let (night, night_mask) = descriptor(night)?;
         if draw.color[3] < 255
@@ -378,7 +438,10 @@ impl<D: Device> Materials<D> {
             | (u32::from(state.additive) << 3)
             | (u32::from(state.cross_fade) << 4)
             | (u32::from(state.no_shadow) << 5)
-            | (u32::from(state.cull_back_face) << 6);
+            | (u32::from(state.cull_back_face) << 6)
+            | reflection
+                .and_then(|id| self.layers.get(id.0))
+                .map_or(0, |layer| layer.reflection << 8);
         Ok((
             surface,
             [
@@ -399,6 +462,7 @@ impl<D: Device> Materials<D> {
 
 fn prepare(
     images: Vec<RawImageRgba8>,
+    target: u64,
     budget: u64,
     pinned: &[ImageId],
 ) -> Result<(Vec<TextureArray>, Vec<Layer>, Vec<u32>)> {
@@ -418,10 +482,31 @@ fn prepare(
         .filter(|image| image.transparency == TransparencyClass::PartialCutout)
         .map(|image| 8 + 4 * (image.rgba.len() as u64).div_ceil(128))
         .sum();
-    let (mut arrays, assignments) =
-        groups::allocate_arrays(&extents, budget.saturating_sub(mask_bytes), &keep)?;
+    // The ray-query pipeline has no raster texture descriptors. Bind small
+    // filtered colour tiles alongside the binary coverage masks. Never
+    // displace pinned images or cause a budget failure for this cache.
+    let tile_bytes = images
+        .iter()
+        .filter(|im| im.width >= 16 && im.height >= 16)
+        .count() as u64
+        * 1024;
+    let allocate = |limit: u64| {
+        let available = limit.saturating_sub(mask_bytes);
+        if tile_bytes <= limit / 128
+            && let Ok(layout) =
+                groups::allocate_arrays(&extents, available.saturating_sub(tile_bytes), &keep)
+        {
+            return Ok((layout, true));
+        }
+        groups::allocate_arrays(&extents, available, &keep).map(|layout| (layout, false))
+    };
+    let ((mut arrays, assignments), tiles) = match allocate(target) {
+        Err(crate::RenderError::MaterialBudget { .. }) if target < budget => allocate(budget)?,
+        result => result?,
+    };
     let mut metadata = Vec::with_capacity(images.len());
     let mut masks = Vec::new();
+    let mut colors = Vec::new();
     let mut jobs: Vec<Vec<RawImageRgba8>> = (0..arrays.len()).map(|_| Vec::new()).collect();
     for (image, group) in images.into_iter().zip(assignments) {
         let array = &mut arrays[group];
@@ -430,6 +515,13 @@ fn prepare(
         let address = 1 + ((group as u32) << 11) + array.layers;
         array.layers += 1;
         let class = image.transparency;
+        let reflection = if tiles && image.width >= 16 && image.height >= 16 {
+            let id = colors.len() / 256 + 1;
+            reflection_tile(&image, &mut colors);
+            id as u32
+        } else {
+            0
+        };
         let mask = if class == TransparencyClass::PartialCutout {
             let offset = masks.len() as u32 + 1;
             masks.extend([image.width, image.height]);
@@ -448,6 +540,7 @@ fn prepare(
             0
         };
         metadata.push(Layer {
+            reflection,
             class,
             mask,
             address,
@@ -478,22 +571,56 @@ fn prepare(
         }
         Ok(())
     })?;
+    if !colors.is_empty() {
+        for layer in &mut metadata {
+            if layer.mask != 0 {
+                layer.mask += colors.len() as u32;
+            }
+        }
+        colors.extend(masks);
+        masks = colors;
+    }
     Ok((arrays, metadata, masks))
+}
+
+fn reflection_tile(image: &RawImageRgba8, output: &mut Vec<u32>) {
+    let w = image.width as usize;
+    let h = image.height as usize;
+    for y in 0..16 {
+        for x in 0..16 {
+            let mut rgb = [0u32; 3];
+            let mut weight = 0;
+            for j in [1, 3, 5, 7] {
+                let row = ((8 * y + j) * h / 128) * w;
+                for i in [1, 3, 5, 7] {
+                    let p = (row + (8 * x + i) * w / 128) * 4;
+                    let a = u32::from(image.rgba[p + 3]);
+                    weight += a;
+                    for (c, v) in rgb.iter_mut().enumerate() {
+                        *v += u32::from(image.rgba[p + c]) * a;
+                    }
+                }
+            }
+            let [r, g, b] = rgb.map(|v| (v / weight.max(1)) as u8);
+            output.push(u32::from_le_bytes([r, g, b, 0]));
+        }
+    }
 }
 fn fill_array(array: &mut TextureArray, job: Vec<RawImageRgba8>) -> Result<()> {
     for image in job {
         let class = image.transparency;
-        for level in resident_levels(image, array.width, array.height)? {
-            if class == TransparencyClass::Opaque {
-                array.rgba.extend_from_slice(&level.rgba);
-                continue;
+        for mut level in resident_levels(image, array.width, array.height)? {
+            if class != TransparencyClass::Opaque {
+                // The filtered levels are now private to this worker. Scale
+                // contiguous pixels in place, then append the whole level.
+                for [r, g, b, a] in level.rgba.as_chunks_mut::<4>().0 {
+                    let premultiply = |v| ((u16::from(v) * u16::from(*a) + 127) / 255) as u8;
+                    *r = premultiply(*r);
+                    *g = premultiply(*g);
+                    *b = premultiply(*b);
+                }
             }
-            for &[r, g, b, a] in level.rgba.as_chunks::<4>().0 {
-                let premultiply = |v| ((u16::from(v) * u16::from(a) + 127) / 255) as u8;
-                array
-                    .rgba
-                    .extend([premultiply(r), premultiply(g), premultiply(b), a]);
-            }
+            array.rgba.extend_from_slice(&level.rgba);
         }
     }
     Ok(())
@@ -528,13 +655,32 @@ fn expand(image: RawImageRgba8, width: u32, height: u32) -> RawImageRgba8 {
     if [width, height] == [image.width, image.height] {
         return image;
     }
-    let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+    let stride = width as usize * 4;
+    let mut rgba = Vec::with_capacity(stride * height as usize);
+    // The source column indices are identical for every row. Reuse an
+    // expanded scanline when the next output row addresses the same one.
+    let columns = (width != image.width).then(|| {
+        (0..width)
+            .map(|x| ((2 * x + 1) * image.width / (2 * width)) as usize)
+            .collect::<Vec<_>>()
+    });
+    let mut previous = None;
     for y in 0..height {
         let sy = (2 * y + 1) * image.height / (2 * height);
-        for x in 0..width {
-            let sx = (2 * x + 1) * image.width / (2 * width);
-            let index = (4 * (sy * image.width + sx)) as usize;
-            rgba.extend_from_slice(&image.rgba[index..index + 4]);
+        if previous == Some(sy) {
+            rgba.extend_from_within(rgba.len() - stride..);
+            continue;
+        }
+        previous = Some(sy);
+        let offset = (4 * sy * image.width) as usize;
+        let src = &image.rgba[offset..offset + image.width as usize * 4];
+        if let Some(columns) = &columns {
+            let pixels = src.as_chunks::<4>().0;
+            for &index in columns {
+                rgba.extend_from_slice(&pixels[index]);
+            }
+        } else {
+            rgba.extend_from_slice(src);
         }
     }
     RawImageRgba8 {
@@ -548,6 +694,50 @@ fn expand(image: RawImageRgba8, width: u32, height: u32) -> RawImageRgba8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn full_budget_retry_preserves_reflections_for_pinned_windows() -> Result<()> {
+        let image = RawImageRgba8 {
+            width: 256,
+            height: 256,
+            rgba: [35, 79, 221, 255].repeat(256 * 256),
+            transparency: TransparencyClass::Opaque,
+        };
+        let (_, layers, colors) = prepare(vec![image], 1 << 17, 1 << 19, &[ImageId(0)])?;
+        assert_eq!(layers[0].reflection, 1);
+        assert_eq!(colors[0].to_le_bytes(), [35, 79, 221, 0]);
+        let windows = Material {
+            daytime: Some("cab\\Windows32.png".into()),
+            ..Default::default()
+        };
+        assert!(MaterialState::surface_roughness(&windows) < 0.45);
+        Ok(())
+    }
+
+    #[test]
+    fn scanline_expansion_preserves_nearest_texels_and_keyed_alpha() {
+        let source = RawImageRgba8 {
+            width: 3,
+            height: 2,
+            rgba: (0..6)
+                .flat_map(|i| [i, 1, 2, if i % 2 == 0 { 0 } else { 255 }])
+                .collect(),
+            transparency: TransparencyClass::PartialCutout,
+        };
+        for [w, h] in [[3, 7], [7, 2], [9, 11], [8, 8]] {
+            let result = expand(source.clone(), w, h);
+            assert_eq!(result.transparency, source.transparency);
+            assert_eq!(result.rgba.len(), (w * h * 4) as usize);
+            for y in 0..h {
+                for x in 0..w {
+                    let sx = (2 * x + 1) * source.width / (2 * w);
+                    let sy = (2 * y + 1) * source.height / (2 * h);
+                    let src = (4 * (sy * source.width + sx)) as usize;
+                    let dst = (4 * (y * w + x)) as usize;
+                    assert_eq!(result.rgba[dst..dst + 4], source.rgba[src..src + 4]);
+                }
+            }
+        }
+    }
 
     #[test]
     fn lower_resident_mip_preserves_coverage_and_rejects_key_rgb() -> anyhow::Result<()> {
@@ -584,6 +774,7 @@ mod tests {
                     transparency: TransparencyClass::Opaque,
                 },
             ],
+            1 << 20,
             1 << 20,
             &[],
         )?;

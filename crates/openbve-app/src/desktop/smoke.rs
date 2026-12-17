@@ -23,6 +23,13 @@ fn exercise<D: AccelerationDevice + PresentDevice>(
     events: &ActiveEventLoop,
     device: D,
 ) -> Result<()> {
+    exercise_mode(events, device, Default::default())
+}
+fn exercise_mode<D: AccelerationDevice + PresentDevice>(
+    events: &ActiveEventLoop,
+    device: D,
+    temporal: openbve_rhi::TemporalOptions,
+) -> Result<()> {
     eprintln!(
         "Testing {} {:?}",
         std::any::type_name::<D>(),
@@ -30,7 +37,14 @@ fn exercise<D: AccelerationDevice + PresentDevice>(
     );
     let route = Arc::new(demo_route()?);
     let train = Train::new(demo_train()?, 0., 0.)?;
-    let window = Arc::new(events.create_window(Window::default_attributes().with_visible(false))?);
+    // Frame generation can be suppressed for hidden DXGI surfaces.
+    let window = Arc::new(
+        events.create_window(
+            Window::default_attributes()
+                .with_title("ModernBVE DX12 presentation test")
+                .with_visible(temporal.generation != openbve_rhi::Generation::Off),
+        )?,
+    );
     // Exercise the UI-only swapchain as well as the subsequent scene path.
     {
         let mut surface = crate::launcher::Screen::new()?;
@@ -74,7 +88,10 @@ fn exercise<D: AccelerationDevice + PresentDevice>(
             );
         }
     }
-    let mut renderer = LitRenderer::new(&device, Default::default())?;
+    let mode = std::env::var("MODERNBVE_TEST_RT")
+        .unwrap_or_else(|_| "auto".into())
+        .parse()?;
+    let mut renderer = LitRenderer::new(&device, mode)?;
     renderer.set_shadow_resolution(64)?;
     let extent = [96, 54];
     let display = Graphics {
@@ -83,6 +100,8 @@ fn exercise<D: AccelerationDevice + PresentDevice>(
         progress: None,
         renderer,
         sources: Sources {
+            temporal,
+            viewing: Default::default(),
             sounds: Default::default(),
             ui_scale: crate::ui::ScaleChoice::Windows,
             route: None,
@@ -90,6 +109,7 @@ fn exercise<D: AccelerationDevice + PresentDevice>(
             consist: None,
             live_panel: false,
             budget: 64 << 20,
+            page_target: 32 << 20,
         },
         resident: None,
         device: &device,
@@ -114,17 +134,26 @@ fn exercise<D: AccelerationDevice + PresentDevice>(
         ensure!(start.elapsed().as_secs() < 60, "loading timeout");
     }
     use winit::keyboard::KeyCode::*;
+    for key in [Pause, Escape, Enter] {
+        engine.menu_key(key)?;
+    }
+    ensure!(!engine.ui.paused(), "Resume left the pause latch set");
     for key in [Escape, ArrowDown, Enter, ArrowDown, Enter] {
         engine.menu_key(key)?;
     }
     ensure!(!engine.ui.paused(), "station menu did not resume");
-    for (w, h, fps) in [
+    let mut sizes = vec![
         (640, 360, Some(60.)),
         (333, 203, None),
         (333, 203, Some(45.)),
         (640, 360, None),
-    ] {
-        eprintln!("Presenting {w}x{h} with HUD {}", fps.is_some());
+    ];
+    if temporal.enabled() {
+        sizes = vec![(1280, 720, Some(60.)); 125];
+        sizes.extend([(1600, 900, Some(60.)); 4]);
+    }
+    let mut interpolated = false;
+    for (w, h, fps) in sizes {
         let _ = window.request_inner_size(PhysicalSize::new(w, h));
         let actual = window.inner_size();
         engine.advance(1. / 60.)?;
@@ -138,6 +167,10 @@ fn exercise<D: AccelerationDevice + PresentDevice>(
             view.pixels.is_empty(),
             "interactive frame returned CPU pixels"
         );
+        interpolated |= device.vendor_presents() > 1;
+    }
+    if temporal.generation == openbve_rhi::Generation::Dlss {
+        ensure!(interpolated, "DLSS-G presented no additional frames");
     }
     Ok(())
 }
@@ -148,10 +181,34 @@ impl ApplicationHandler for Smoke {
     fn resumed(&mut self, events: &ActiveEventLoop) {
         let hardware = AdapterPreference::Hardware;
         self.0 = Some((|| {
-            exercise(events, VulkanDevice::new_with_validation(hardware)?)
-                .context("Vulkan engine")?;
-            exercise(events, Dx11Device::new_with_validation(hardware)?).context("DX11 engine")?;
-            exercise(events, Dx12Device::new_with_validation(hardware)?).context("DX12 engine")
+            if let Ok(up) = std::env::var("MODERNBVE_TEST_UPSCALER") {
+                let fg = std::env::var("MODERNBVE_TEST_FG").unwrap_or_else(|_| "off".into());
+                let mode = openbve_rhi::TemporalOptions::parse(&up, &fg)?;
+                let settings = openbve_rhi::GraphicsSettings {
+                    vsync: false,
+                    anisotropy: 8,
+                };
+                let device = Dx12Device::with_temporal(
+                    hardware,
+                    std::env::var_os("MODERNBVE_TEST_VALIDATION").is_some(),
+                    settings,
+                    mode,
+                )?;
+                return exercise_mode(events, device, mode);
+            }
+            let sync = openbve_rhi::GraphicsSettings {
+                vsync: true,
+                anisotropy: 8,
+            };
+            exercise(
+                events,
+                VulkanDevice::new_with_settings(hardware, true, sync)?,
+            )
+            .context("Vulkan engine")?;
+            exercise(events, Dx11Device::new_with_settings(hardware, true, sync)?)
+                .context("DX11 engine")?;
+            exercise(events, Dx12Device::new_with_settings(hardware, true, sync)?)
+                .context("DX12 engine")
         })());
         events.exit();
     }

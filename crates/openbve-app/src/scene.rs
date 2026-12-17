@@ -124,7 +124,14 @@ pub struct Viewpoint<'a> {
     pub wiper_speed: u8,
 }
 pub trait Display {
+    fn vendor_presents(&self) -> u32 {
+        0
+    }
+    fn begin_simulation(&self) -> Result<()> {
+        Ok(())
+    }
     fn reposition(&mut self);
+    fn coverage(&self) -> Option<PageCoverage>;
     fn cab_draws(&self) -> &[crate::assets::CabGlyph];
     fn pump(&mut self, t: &Train) -> Result<f64>;
     fn loading(&mut self, t: &Train, window: std::sync::Arc<winit::window::Window>)
@@ -135,9 +142,12 @@ mod stream;
 pub use stream::*;
 #[derive(Clone)]
 pub struct Sources {
+    pub temporal: openbve_rhi::TemporalOptions,
+    pub viewing: crate::assets::ViewingDistance,
     pub sounds: std::sync::Arc<crate::assets::LoadReport>,
     pub ui_scale: crate::ui::ScaleChoice,
     pub budget: u64,
+    pub page_target: u64,
     pub live_panel: bool,
     pub route: Option<std::path::PathBuf>,
     pub train: Option<std::path::PathBuf>,
@@ -165,6 +175,19 @@ pub struct Graphics<'a, D: AccelerationDevice + DesktopDevice> {
     pub cab_draws: Vec<crate::assets::CabGlyph>,
 }
 impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
+    fn vendor_presents(&self) -> u32 {
+        self.device.vendor_presents()
+    }
+    fn begin_simulation(&self) -> Result<()> {
+        Ok(self.device.begin_simulation()?)
+    }
+    fn coverage(&self) -> Option<PageCoverage> {
+        self.sources.route.as_ref()?;
+        Some(PageCoverage {
+            center: self.resident.as_ref()?.center,
+            viewing: self.sources.viewing.metres(),
+        })
+    }
     fn cab_draws(&self) -> &[crate::assets::CabGlyph] {
         &self.cab_draws
     }
@@ -185,6 +208,11 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         window: std::sync::Arc<winit::window::Window>,
     ) -> Result<bool> {
         if self.preload(t)? {
+            // Loading is a plain UI swapchain. Release it before creating the
+            // vendor proxy for this HWND on the first driving frame.
+            if self.sources.temporal.enabled() {
+                self.presenter = None;
+            }
             self.progress = None;
             return Ok(true);
         }
@@ -264,6 +292,9 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         Ok(false)
     }
     fn draw(&mut self, view: Viewpoint<'_>, hud: &View, output: Output) -> Result<Vec<u32>> {
+        if matches!(output, Output::Window { .. }) {
+            self.device.begin_render()?;
+        }
         if let Output::Window { extent, .. } = &output
             && self.extent != *extent
         {
@@ -285,7 +316,29 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         let resident = self.resident.as_mut().context("missing scenery page")?;
         let m = &resident.models;
         let inputs = resident.assets.inputs(&view, t, r);
-        let mut draws = resident.assets.scenery(&inputs)?;
+        let temporal = self.sources.temporal;
+        self.renderer
+            .set_ray_reconstruction(temporal.ray_reconstruction())?;
+        let render_extent = temporal.render_extent(self.extent);
+        let fov = 45f64.to_radians() / view.zoom;
+        let camera = openbve_render::Camera {
+            eye: view.eye,
+            extent: render_extent,
+            projection: perspective_lh(
+                Radians64(fov),
+                f64::from(self.extent[0]) / f64::from(self.extent[1]),
+                0.15,
+                self.sources.viewing.far_plane(),
+                DepthMode::ReverseZ,
+            )?,
+        };
+        let sun = inputs
+            .light
+            .direction
+            .map(|v| v.as_vec3())
+            .unwrap_or(Vec3::new(0.2236068, 0.8660254, -0.4472136));
+        let volume = self.renderer.ray_volume(camera, sun);
+        let mut draws = resident.assets.scenery_in(&inputs, volume.as_ref())?;
         draws.extend(resident.assets.background(view.eye));
         self.renderer.set_route_lighting(inputs.light);
         let mut cars = Vec::new();
@@ -306,7 +359,8 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             .keys()
             .any(|(kind, _, _)| kind == "rail")
         {
-            for i in -5..17 {
+            let distance = self.sources.viewing.metres();
+            for i in -5..=(distance / 10.).ceil() as i32 {
                 let base = pose(r, ((z / 10.).floor() + f64::from(i)) * 10.)?;
                 let at = |x, y| Placement::Fixed(offset(base, DVec3::new(x, y, 0.)));
                 add(&m.ground, at(0., -0.42), [98, 137, 86, 255]);
@@ -319,7 +373,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             }
             for station in &r.stations {
                 for stop in &station.stops {
-                    if (stop.position.0 - z).abs() > 220. {
+                    if (stop.position.0 - z).abs() > distance {
                         continue;
                     }
                     let base = pose(r, stop.position.0)?;
@@ -340,7 +394,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 }
             }
             for (s, sig) in r.sections.iter().zip(view.world.signals()) {
-                if (s.position.0 - z).abs() > 170. {
+                if (s.position.0 - z).abs() > distance {
                     continue;
                 }
                 let base = pose(r, s.position.0)?;
@@ -398,27 +452,16 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             }
         }
         draws.extend(cars);
-        let camera = openbve_render::Camera {
-            eye: view.eye,
-            extent: self.extent,
-            projection: perspective_lh(
-                Radians64(45f64.to_radians() / view.zoom),
-                f64::from(self.extent[0]) / f64::from(self.extent[1]),
-                0.15,
-                1000.,
-                DepthMode::ReverseZ,
-            )?,
-        };
+        let roughness: Vec<_> = draws
+            .iter()
+            .map(|d| d.material.map_or(1., |m| m.roughness))
+            .collect();
         let scene = Scene {
             draws: &draws,
             runs: &[],
             mips: &[],
-            roughness: &[],
-            sun: inputs
-                .light
-                .direction
-                .map(|v| v.as_vec3())
-                .unwrap_or(Vec3::new(0.2236068, 0.8660254, -0.4472136)),
+            roughness: &roughness,
+            sun,
             probes: &[],
         };
         let composite = match &output {
@@ -452,15 +495,51 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 0xff24170c,
             ));
         }
+        self.renderer.set_output_words(if temporal.enabled() {
+            self.extent[0] * self.extent[1]
+        } else {
+            0
+        });
         let frame = self
             .renderer
             .render(self.device, camera, &mut resident.page, scene)?;
         if let Output::Window { handle, extent, .. } = output {
             if self.presenter.is_none() {
-                self.presenter = Some(
+                self.presenter = Some(if temporal.enabled() {
                     self.device
-                        .create_swapchain(handle, crate::desktop::FRAGMENT)?,
-                );
+                        .create_temporal_chain(handle, crate::desktop::FRAGMENT, temporal)?
+                } else {
+                    self.device
+                        .create_swapchain(handle, crate::desktop::FRAGMENT)?
+                });
+            }
+            if temporal.enabled() {
+                let (color, depth, jitter) = frame.temporal_input();
+                let params = openbve_rhi::TemporalFrame {
+                    input: render_extent,
+                    display: extent,
+                    color: if temporal.reconstruction == openbve_rhi::Reconstruction::Native {
+                        frame.color
+                    } else {
+                        color
+                    },
+                    depth,
+                    motion: frame.motion,
+                    output: frame.output,
+                    jitter,
+                    near: 0.15,
+                    far: self.sources.viewing.far_plane() as f32,
+                    fov: fov as f32,
+                    eye: view.eye.position.0.as_vec3().to_array(),
+                    forward: view.eye.orientation.direction.as_vec3().to_array(),
+                    up: view.eye.orientation.up.as_vec3().to_array(),
+                    reset: u32::from(frame.temporal_reset()),
+                };
+                self.device.reconstruct(
+                    self.presenter.as_mut().context("missing presenter")?,
+                    &frame.buffer,
+                    &params,
+                )?;
             }
             self.device.present(
                 self.presenter.as_mut().context("missing presenter")?,

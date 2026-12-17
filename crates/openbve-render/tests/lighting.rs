@@ -201,7 +201,7 @@ fn validate<D: AccelerationDevice>(device: &D) -> Result<()> {
                 let header = words[words[0] as usize + 16] as usize;
                 let first = words[header + 17] as usize;
                 Ok((0..64)
-                    .filter(|y| words[first + 32 * (y * 64 + 32) + 8] != u32::MAX)
+                    .filter(|y| words[first + 6 * (y * 64 + 32) + 1] != u32::MAX)
                     .count())
             };
             assert_eq!(penumbra(-0.05)?, 0);
@@ -237,6 +237,167 @@ fn validate<D: AccelerationDevice>(device: &D) -> Result<()> {
             assert!(rgb_sum(&matte, 0) > 50 * 4096);
             assert!(rgb_sum(&matte, 1) < 40 * 4096);
             assert!(rgb_sum(&gloss, 0) > rgb_sum(&matte, 0) + 1000);
+            // The reflected wall is behind the camera. Its albedo is in
+            // the texture alone, so a hit-ID tint or SSR cannot pass.
+            renderer.set_textures(
+                device,
+                vec![openbve_formats::RawImageRgba8 {
+                    width: 16,
+                    height: 16,
+                    rgba: [17, 95, 223, 255].repeat(256),
+                    transparency: openbve_formats::TransparencyClass::Opaque,
+                }],
+            )?;
+            let mirror = MaterialState::new(
+                &openbve_formats::Material {
+                    daytime: Some("window.png".into()),
+                    ..Default::default()
+                },
+                None,
+                None,
+            );
+            assert!(mirror.roughness < 0.45);
+            let textured = Draw {
+                color: [255; 4],
+                material: Some(MaterialState::new(
+                    &Default::default(),
+                    Some(ImageId(0)),
+                    None,
+                )),
+                ..red
+            };
+            renderer.reset();
+            let (blue, reflections) = render(
+                &mut renderer,
+                &mut page,
+                &[
+                    Draw {
+                        color: [160, 160, 160, 255],
+                        ..surface
+                    },
+                    textured,
+                ],
+                &[mirror.roughness, 1.],
+                &[],
+            )?;
+            let header = reflections[reflections[0] as usize + 16] as usize;
+            let rays = reflections[header + 17] as usize;
+            // The same texture also colours diffuse illumination away
+            // from the specular highlight. A white tint loses this bleed.
+            assert!(rgb_sum(&blue, 2) > rgb_sum(&blue, 0) + 1000);
+            let bounce = (0..4096)
+                .map(|i| reflections[rays + 6 * i + 2])
+                .filter(|rgb| *rgb == u32::from_le_bytes([17, 95, 223, 0]))
+                .count();
+            assert!(bounce > 1024);
+            assert_eq!(
+                reflections[rays + 6 * center + 5].to_le_bytes(),
+                [17, 95, 223, 0]
+            );
+            // Exercise parallel visibility with the same two visible/ray
+            // surfaces and a corridor of off-axis non-casting panes. The
+            // black mirror has no diffuse response but must trace gloss.
+            let black = Draw {
+                color: [0, 0, 0, 255],
+                ..surface
+            };
+            let mut corridor = vec![black, textured];
+            corridor.extend((2..8192).map(|i| Draw {
+                placement: Placement::Fixed(pose(100. + f64::from(i), 1.5)),
+                surface: Surface::Glass,
+                ..surface
+            }));
+            let mut roughness = vec![1.; corridor.len()];
+            roughness[0] = mirror.roughness;
+            renderer.reset();
+            let (polished, _) = render(&mut renderer, &mut page, &corridor, &roughness, &[])?;
+            assert!(polished.current[center][2] > polished.current[center][0]);
+            renderer.reset();
+            let (plain, _) = render(&mut renderer, &mut page, &[black, textured], &[], &[])?;
+            assert_eq!(plain.current[center], [0, 0, 0, 255]);
+            // Path starts at the receiver, bounces off the white wall
+            // behind the camera, then returns to the emissive receiver.
+            // The first intersection alone cannot see the red emission.
+            let mut path = LitRenderer::new(device, RtMode::Path)?;
+            let white = Draw {
+                color: [255; 4],
+                ..red
+            };
+            let emitter = MaterialState::new(
+                &openbve_formats::Material {
+                    emissive_enabled: true,
+                    emissive: [255, 0, 0, 255],
+                    ..Default::default()
+                },
+                None,
+                None,
+            );
+            let source = Draw {
+                color: [255; 4],
+                material: Some(emitter),
+                ..surface
+            };
+            let (_, path_words) = render(&mut path, &mut page, &[source, white], &[], &[])?;
+            let light = path_words[path_words[0] as usize + 16] as usize;
+            let records = path_words[light + 17] as usize;
+            let returned = (0..4096)
+                .filter(|i| {
+                    let sample = records + 6 * i;
+                    let red = f32::from_bits(path_words[sample + 2]);
+                    let green = f32::from_bits(path_words[sample + 3]);
+                    red > 0.99 && red > green
+                })
+                .count();
+            assert!(
+                returned > 100,
+                "only {returned} rays reached the emitter after a diffuse bounce"
+            );
+            path.set_ray_reconstruction(true)?;
+            path.set_route_lighting(Default::default());
+            let (_, inputs) = render(&mut path, &mut page, &[surface, white], &[0., 1.], &[])?;
+            let light = inputs[inputs[0] as usize + 16] as usize;
+            let rgbd = inputs[light + 18] as usize;
+            assert!(rgbd > 0);
+            // The route's baked diffuse lighting must survive sky occlusion
+            // in the linear HDR input even before the vendor denoiser.
+            let min_red = (200.0_f32 / 255.0 * 178.0 / 255.0 * 0.82 + 0.055) / 1.055;
+            assert!(f32::from_bits(inputs[rgbd + 4 * center]) >= min_red.powf(2.4) - 0.001);
+            let distance = f32::from_bits(inputs[rgbd + 4 * center + 3]);
+            assert!(
+                (1.59..1.61).contains(&distance),
+                "glossy hit at {distance} m"
+            );
+            assert!(
+                inputs[rgbd..rgbd + 4 * 4096]
+                    .iter()
+                    .all(|v| f32::from_bits(*v).is_finite())
+            );
+            renderer.reset();
+            // Partial 8x8 groups must populate the halo and reach the
+            // workgroup barrier before inactive lanes return. Exercise both
+            // the last corner and a rigid door using a prewarmed BLAS.
+            renderer.prewarm(device, &mut page, &[panel])?;
+            let partial = renderer.render(
+                device,
+                Camera {
+                    extent: [31, 33],
+                    ..camera
+                },
+                &mut page,
+                Scene {
+                    draws: &[surface, door],
+                    runs: &[],
+                    mips: &[],
+                    roughness: &[],
+                    sun: Vec3::NEG_Z,
+                    probes: &[],
+                },
+            )?;
+            let result = partial.read(device)?;
+            assert_eq!(result.current[16 * 31 + 15], [50, 40, 30, 255]);
+            for corner in [0, 30, 32 * 31, 33 * 31 - 1] {
+                assert_eq!(result.current[corner], surface.color);
+            }
         } else {
             let probe = IrradianceProbe {
                 center: pose(0., 1.5).position,
@@ -272,6 +433,7 @@ fn rt_policy() -> Result<()> {
     for (arg, mode) in [
         ("auto", RtMode::Auto),
         ("on", RtMode::On),
+        ("path", RtMode::Path),
         ("off", RtMode::Off),
     ] {
         assert_eq!(arg.parse::<RtMode>()?, mode);

@@ -18,6 +18,31 @@ fn triangle() -> StaticMesh32 {
 }
 
 #[test]
+fn streamed_mesh_keeps_every_triangle_and_material_boundary() -> anyhow::Result<()> {
+    let mut mesh = triangle();
+    mesh.indices = mesh.indices.repeat(4);
+    mesh.batches = (0..4)
+        .map(|i| MaterialBatch {
+            first_index: i * 3,
+            index_count: 3,
+            double_sided: i == 3,
+            ..Default::default()
+        })
+        .collect();
+    mesh.batches[2].material.color[3] = 128;
+    let mut atlas = MeshAtlas::default();
+    let groups = atlas.insert_full_detail(&mesh)?;
+    assert_eq!(
+        groups.iter().map(|b| b.source_batch).collect::<Vec<_>>(),
+        [0, 2, 3]
+    );
+    assert_eq!(groups[0].lods[0].index_count, 6);
+    assert_eq!(atlas.indices().len(), mesh.indices.len());
+    assert!(groups[2].double_sided);
+    Ok(())
+}
+
+#[test]
 fn csharp_draw_offsets_instancing_and_face_flags() -> anyhow::Result<()> {
     // LibRender2/BaseRenderer.cs 2270-2306 and IndexBufferObject.cs 153-155.
     let mut atlas = MeshAtlas::default();

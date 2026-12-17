@@ -7,6 +7,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ray_reconstruction_modes_are_explicit() -> Result<()> {
+        let args = |s: &str| Options::parse(s.split_whitespace().map(OsString::from));
+        let opts = args("--rt path --ray-reconstruction on")?;
+        assert_eq!(opts.rt, RtMode::Path);
+        assert_eq!(
+            opts.session_flags().temporal()?.reconstruction,
+            openbve_rhi::Reconstruction::DlaaRR
+        );
+        assert_eq!(
+            args("--upscaler dlss4 --ray-reconstruction on")?
+                .temporal()?
+                .reconstruction,
+            openbve_rhi::Reconstruction::DlssRR
+        );
+        assert!(
+            !args("--upscaler dlss-rr --ray-reconstruction off")?
+                .temporal()?
+                .ray_reconstruction()
+        );
+        assert!(
+            args("--upscaler fsr3 --ray-reconstruction on")?
+                .temporal()
+                .is_err()
+        );
+        assert!(
+            args("--rt off --ray-reconstruction on")?
+                .apply_preferences(&Default::default())
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn command_line_preserves_paths_and_accepts_drive_colons() -> Result<()> {
         // CommandLine.ParseArguments splits on the first '=', trims, folds keys only.
         for separator in ['=', ':'] {
@@ -46,6 +79,59 @@ mod tests {
         assert!(opts.gpu_validation && opts.require_hardware_gpu);
         assert_eq!(opts.dump_frame, Some(PathBuf::from("frame 1.png")));
         assert_eq!(opts.frames, Some(1));
+        Ok(())
+    }
+
+    #[test]
+    fn launcher_transitions_keep_explicit_graphics_flags() -> Result<()> {
+        let backend_only = Options::parse(["--backend", "dx11"].map(OsString::from))?;
+        assert!(!backend_only.probe);
+        assert_eq!(backend_only.backend, Some(Backend::Dx11));
+        assert!(Options::parse(["--rt", "off"].map(OsString::from))?.probe);
+        let cli = Options::parse(
+            [
+                "--backend",
+                "dx12",
+                "--rt",
+                "auto",
+                "--gpu-adapter",
+                "2",
+                "--vram-budget",
+                "0",
+                "--no-plugins",
+                "--require-hardware-gpu",
+                "--gpu-validation",
+            ]
+            .map(OsString::from),
+        )?;
+        assert!(!cli.probe);
+        let mut next = cli.session_flags();
+        next.apply_preferences(&openbve_formats::interface::Options::parse(
+            "[display]\nGraphics Backend = Vulkan 1.3\n[quality]\nRay Tracing = Off\nVRAM Budget = 4096",
+        ))?;
+        assert_eq!(next.backend, Some(Backend::Dx12));
+        assert_eq!(next.rt, RtMode::Auto);
+        assert_eq!(next.adapter, Some(2));
+        assert_eq!(next.budget, Some(0));
+        assert!(next.no_plugins && next.require_hardware_gpu && next.gpu_validation);
+        assert!(!next.probe);
+        Ok(())
+    }
+
+    #[test]
+    fn unrelated_saved_preferences_do_not_force_vulkan() -> Result<()> {
+        use openbve_formats::interface::Options as Config;
+        let mut current = Options::default();
+        let flags = current.session_flags();
+        current.apply_preferences(&Config::parse("[language]\ncode = zh-HK"))?;
+        assert_eq!(current.backend, None);
+        let mut next = flags.session_flags();
+        next.apply_preferences(&Config::parse(
+            "[display]\nGraphics Backend = Vulkan 1.3\n[quality]\nRay Tracing = Off\nVRAM Budget = 1024",
+        ))?;
+        assert_eq!(next.backend, Some(Backend::Vulkan));
+        assert_eq!(next.rt, RtMode::Off);
+        assert_eq!(next.budget, Some(1024));
         Ok(())
     }
 
@@ -95,6 +181,10 @@ pub struct Options {
     pub train: Option<PathBuf>,
     pub backend: Option<Backend>,
     pub rt: RtMode,
+    pub upscale: Option<String>,
+    pub generation: Option<String>,
+    rr: Option<bool>,
+    explicit_rt: bool,
     pub frames: Option<u64>,
     pub hz: Option<u32>,
     pub probe: bool,
@@ -106,6 +196,103 @@ pub struct Options {
 }
 
 impl Options {
+    /// Retain process-wide command line overrides across Start and Exit to menu.
+    /// Read the launcher preferences again for each transition.
+    pub fn session_flags(&self) -> Self {
+        Self {
+            backend: self.backend,
+            rt: self.rt,
+            explicit_rt: self.explicit_rt,
+            upscale: self.upscale.clone(),
+            generation: self.generation.clone(),
+            rr: self.rr,
+            adapter: self.adapter,
+            budget: self.budget,
+            gpu_validation: self.gpu_validation,
+            require_hardware_gpu: self.require_hardware_gpu,
+            no_plugins: self.no_plugins,
+            ..Self::default()
+        }
+    }
+
+    pub fn apply_preferences(
+        &mut self,
+        config: &openbve_formats::interface::Options,
+    ) -> Result<()> {
+        if self.backend.is_none() {
+            self.backend = match config.get("display", "Graphics Backend") {
+                Some("Vulkan 1.3") => Some(Backend::Vulkan),
+                Some("DirectX 12") if cfg!(windows) => Some(Backend::Dx12),
+                Some("DirectX 11") if cfg!(windows) => Some(Backend::Dx11),
+                _ => None,
+            };
+        }
+        let graphics = config.graphics();
+        if !self.explicit_rt {
+            self.rt = graphics.ray_tracing.to_ascii_lowercase().parse()?;
+        }
+        self.budget.get_or_insert(graphics.vram_mib);
+        // A saved DX12 preference must not block screenshots, probes,
+        // another backend, or opening the launcher to change the setting.
+        if cfg!(windows)
+            && self.frames.is_none()
+            && !self.probe
+            && (self.route.is_some() || self.train.is_some())
+            && matches!(self.backend, None | Some(Backend::Dx12))
+            && self.upscale.is_none()
+            && self.rr.is_none()
+            && self.generation.is_none()
+        {
+            self.upscale = config.get("quality", "upscaler").map(str::to_owned);
+            self.generation = config.get("quality", "frameGeneration").map(str::to_owned);
+        }
+        let temporal = self.temporal()?;
+        if temporal.ray_reconstruction() {
+            ensure!(
+                self.rt != RtMode::Off,
+                "Ray Reconstruction requires --rt on or --rt path"
+            );
+        }
+        if temporal.enabled() {
+            ensure!(
+                cfg!(windows) && matches!(self.backend, None | Some(Backend::Dx12)),
+                "temporal SDKs require Windows DX12"
+            );
+            ensure!(
+                self.frames.is_none() && !self.probe,
+                "vendor features require a driving window"
+            );
+            self.backend = Some(Backend::Dx12);
+        }
+        Ok(())
+    }
+
+    pub fn temporal(&self) -> Result<openbve_rhi::TemporalOptions> {
+        let mut options = openbve_rhi::TemporalOptions::parse(
+            self.upscale.as_deref().unwrap_or("native"),
+            self.generation.as_deref().unwrap_or("off"),
+        )?;
+        if let Some(on) = self.rr {
+            use openbve_rhi::Reconstruction::*;
+            options.reconstruction = match (on, options.reconstruction) {
+                (true, Native | Dlaa) => DlaaRR,
+                (true, Dlss) => DlssRR,
+                (true, Fsr3 | FsrNative) => {
+                    anyhow::bail!("Ray Reconstruction requires NVIDIA DLSS or DLAA")
+                }
+                (false, DlaaRR) => Dlaa,
+                (false, DlssRR) => Dlss,
+                (_, mode) => mode,
+            };
+            ensure!(
+                !options.ray_reconstruction()
+                    || options.generation != openbve_rhi::Generation::Fsr3,
+                "Ray Reconstruction cannot use FSR frame generation"
+            );
+        }
+        Ok(options)
+    }
+
     pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self> {
         let mut out = Self::default();
         let mut args = args.into_iter();
@@ -117,6 +304,15 @@ impl Options {
                     .with_context(|| format!("missing value for {flag}"))
             };
             match flag {
+                "--upscaler" => out.upscale = Some(value()?),
+                "--ray-reconstruction" => {
+                    out.rr = Some(match value()?.as_str() {
+                        "on" => true,
+                        "off" => false,
+                        _ => anyhow::bail!("--ray-reconstruction requires on or off"),
+                    })
+                }
+                "--frame-generation" => out.generation = Some(value()?),
                 "--capture-size" => {
                     let (w, h) = (value()?.parse::<u32>()?, value()?.parse::<u32>()?);
                     ensure!(
@@ -189,7 +385,7 @@ impl Options {
                 }
                 "--rt" => {
                     out.rt = value()?.parse()?;
-                    out.probe = true;
+                    out.explicit_rt = true;
                 }
                 "--headless-frames" => {
                     let n = value()?.parse().context("invalid --headless-frames")?;
@@ -235,7 +431,11 @@ impl Options {
         if out.dump_frame.is_some() {
             out.frames.get_or_insert(1);
         }
-        out.probe &= out.route.is_none()
+        out.probe = out.explicit_rt
+            && out.upscale.is_none()
+            && out.rr.is_none()
+            && out.generation.is_none()
+            && out.route.is_none()
             && out.train.is_none()
             && out.frames.is_none()
             && out.backend.is_none();

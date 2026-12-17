@@ -7,19 +7,31 @@ use commands::transition;
 use windows::Win32::Foundation::RECT;
 
 pub struct Dx12Swapchain {
+    in_flight: Option<(Submission, ID3D12Resource, Dx12Buffer)>,
     chain: dxgi::Chain,
     pipeline: Dx12Pipeline,
     targets: ID3D12DescriptorHeap,
     frame: resources::Slot,
+    temporal: Option<Rc<temporal::Session>>,
+    pending: Option<crate::TemporalFrame>,
 }
 
-impl PresentDevice for Dx12Device {
-    type Swapchain = Dx12Swapchain;
-    fn create_swapchain(
+impl Drop for Dx12Swapchain {
+    fn drop(&mut self) {
+        self.in_flight.take();
+        if let Some(s) = &self.temporal {
+            let _ = s.notify(6);
+        }
+    }
+}
+
+impl Dx12Device {
+    fn make_chain(
         &self,
         window: WindowHandle,
         fragment: crate::Shader<'static>,
-    ) -> Result<Self::Swapchain> {
+        temporal: Option<Rc<temporal::Session>>,
+    ) -> Result<Dx12Swapchain> {
         let vs = pipeline::dxil(shader::translate(
             shader::FULLSCREEN,
             Stage::Vertex,
@@ -39,13 +51,71 @@ impl PresentDevice for Dx12Device {
                 })?
         };
         Ok(Dx12Swapchain {
+            in_flight: None,
             frame: self.0.slot()?,
-            chain: dxgi::Chain::new(&self.0.queue.cast()?, window)?,
+            chain: if let Some(s) = &temporal {
+                dxgi::Chain::create(
+                    window,
+                    self.0.settings.vsync,
+                    s.options.generation != crate::Generation::Fsr3,
+                    |factory, hwnd, desc| s.create(&self.0, factory, hwnd, desc),
+                )?
+            } else {
+                dxgi::Chain::new(&self.0.queue.cast()?, window, self.0.settings.vsync)?
+            },
+            temporal,
+            pending: None,
             pipeline,
             targets,
         })
     }
-
+}
+impl PresentDevice for Dx12Device {
+    type Swapchain = Dx12Swapchain;
+    fn vendor_presents(&self) -> u32 {
+        self.2.as_ref().map_or(0, |s| s.presents())
+    }
+    fn begin_simulation(&self) -> Result<()> {
+        self.2.as_ref().map_or(Ok(()), |s| s.notify(0))
+    }
+    fn begin_render(&self) -> Result<()> {
+        self.3.active.set(self.2.is_none());
+        self.2.as_ref().map_or(Ok(()), |s| s.notify(5))
+    }
+    fn create_swapchain(
+        &self,
+        window: WindowHandle,
+        fragment: crate::Shader<'static>,
+    ) -> Result<Dx12Swapchain> {
+        self.make_chain(window, fragment, None)
+    }
+    fn create_temporal_chain(
+        &self,
+        window: WindowHandle,
+        fragment: crate::Shader<'static>,
+        options: crate::TemporalOptions,
+    ) -> Result<Dx12Swapchain> {
+        let session = self
+            .2
+            .as_ref()
+            .filter(|s| s.options == options)
+            .ok_or(RhiError::Invalid("missing temporal session"))?;
+        self.make_chain(window, fragment, Some(session.clone()))
+    }
+    fn reconstruct(
+        &self,
+        chain: &mut Dx12Swapchain,
+        _buffer: &Dx12Buffer,
+        frame: &crate::TemporalFrame,
+    ) -> Result<()> {
+        if chain.temporal.is_none() {
+            return Err(RhiError::Invalid(
+                "reconstruction requires a temporal swapchain",
+            ));
+        }
+        chain.pending = Some(*frame);
+        Ok(())
+    }
     fn present(
         &self,
         chain: &mut Self::Swapchain,
@@ -54,7 +124,18 @@ impl PresentDevice for Dx12Device {
     ) -> Result<()> {
         self.0.check(&chain.pipeline.owner)?;
         self.0.check(&buffer.allocation.owner)?;
-        if !chain.chain.begin(buffer, extent)? {
+        let temporal = chain.temporal.as_deref();
+        // Drain before ResizeBuffers or editing the single presentation SRV.
+        // The CPU can prepare the next scene while the old frame is running.
+        chain.in_flight.take();
+        if self.3.active.get() {
+            self.3.inputs.borrow_mut().poll(&self.0)?;
+        }
+        let frame = chain.pending.take();
+        if !chain
+            .chain
+            .begin_with(buffer, extent, || temporal.map_or(Ok(()), |s| s.notify(3)))?
+        {
             return Ok(());
         }
         let [width, height] = extent;
@@ -83,8 +164,14 @@ impl PresentDevice for Dx12Device {
                 .CreateShaderResourceView(source, Some(&view), chain.frame.cpu());
             (back, rtv)
         };
-        self.0.execute_then(
+        let pending = self.0.enqueue_then(
             |list| {
+                if let Some(session) = temporal {
+                    let f = frame
+                        .filter(|f| f.display == extent)
+                        .ok_or(RhiError::Invalid("missing reconstruction inputs"))?;
+                    session.record(list, buffer, &f)?;
+                }
                 transition(
                     list,
                     source,
@@ -133,7 +220,29 @@ impl PresentDevice for Dx12Device {
                 );
                 Ok(())
             },
-            || chain.chain.flip(),
-        )
+            || {
+                if let Some(s) = temporal {
+                    s.notify(1)?;
+                }
+                chain.chain.flip()?;
+                if let Some(s) = temporal {
+                    s.notify(2)?;
+                }
+                Ok(())
+            },
+        )?;
+        if self.3.active.get() {
+            chain.in_flight = Some((pending, back, buffer.clone()));
+        } else {
+            drop(pending);
+            // SAFETY: the submitted draw has completed on this live device.
+            unsafe {
+                self.0.device.GetDeviceRemovedReason()?;
+            }
+            if let Some(validation) = &self.0.validation {
+                validation.check()?;
+            }
+        }
+        Ok(())
     }
 }

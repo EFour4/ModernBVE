@@ -142,6 +142,29 @@ impl PresentDevice for VulkanDevice {
     }
 }
 
+fn present_mode(vsync: bool, available: &[vk::PresentModeKHR]) -> vk::PresentModeKHR {
+    // Only FIFO is guaranteed. Prefer immediate scanout when explicitly
+    // unsynchronised, then mailbox for compositors that reject tearing.
+    if !vsync {
+        for mode in [vk::PresentModeKHR::IMMEDIATE, vk::PresentModeKHR::MAILBOX] {
+            if available.contains(&mode) {
+                return mode;
+            }
+        }
+    }
+    vk::PresentModeKHR::FIFO
+}
+
+#[test]
+fn vsync_uses_fifo_and_unlocked_falls_back_to_supported_modes() {
+    use vk::PresentModeKHR as Mode;
+    let modes = [Mode::FIFO, Mode::MAILBOX, Mode::IMMEDIATE];
+    assert_eq!(present_mode(true, &modes), Mode::FIFO);
+    assert_eq!(present_mode(false, &modes), Mode::IMMEDIATE);
+    assert_eq!(present_mode(false, &modes[..2]), Mode::MAILBOX);
+    assert_eq!(present_mode(false, &modes[..1]), Mode::FIFO);
+}
+
 fn range() -> vk::ImageSubresourceRange {
     vk::ImageSubresourceRange::default()
         .aspect_mask(vk::ImageAspectFlags::COLOR)
@@ -176,11 +199,7 @@ impl VulkanSwapchain {
         if extent.width == 0 || extent.height == 0 {
             return Ok(None);
         }
-        let mode = if modes.contains(&vk::PresentModeKHR::MAILBOX) {
-            vk::PresentModeKHR::MAILBOX
-        } else {
-            vk::PresentModeKHR::FIFO
-        };
+        let mode = present_mode(n.vsync, &modes);
         let format = formats
             .into_iter()
             .find(|s| {

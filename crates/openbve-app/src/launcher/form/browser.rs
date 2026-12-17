@@ -33,21 +33,40 @@ pub(super) fn name(path: &Path) -> String {
         .to_string_lossy()
         .into_owned()
 }
-fn scan(root: &Path, dir: &Path, train: bool) -> Result<Vec<Item>> {
+// formMain.Start.cs PopulateRouteList / PopulateTrainList. An empty path
+// represents the drive list, one level above a Windows volume root.
+pub(super) fn parent(dir: &Path) -> Option<PathBuf> {
+    dir.parent()
+        .map(Path::to_owned)
+        .or_else(|| (cfg!(windows) && dir.has_root()).then(PathBuf::new))
+}
+fn scan(dir: &Path, train: bool) -> Result<Vec<Item>> {
+    #[cfg(windows)]
+    if dir.as_os_str().is_empty() {
+        return Ok(openbve_rhi::desktop::drive_roots()
+            .map(|path| Item {
+                name: path.display().to_string(),
+                path,
+                folder: true,
+            })
+            .collect());
+    }
     let mut items = Vec::new();
     let entries = fs::read_dir(dir).with_context(|| {
         format!(
-            "Cannot browse {}. Set MODERNBVE_CONTENT to the folder containing Railway and Train.",
+            "Cannot browse {}. Enter a folder path above or go up.",
             dir.display()
         )
     })?;
     for entry in entries.flatten() {
         let path = entry.path();
-        let kind = entry.file_type()?;
-        let directory = kind.is_dir();
+        let Ok(kind) = entry.file_type() else {
+            continue;
+        };
+        let directory = kind.is_dir() || (kind.is_symlink() && path.is_dir());
         if !(directory
             || (!train
-                && kind.is_file()
+                && (kind.is_file() || (kind.is_symlink() && path.is_file()))
                 && path.extension().is_some_and(|s| {
                     s.eq_ignore_ascii_case("csv") || s.eq_ignore_ascii_case("rw")
                 })))
@@ -62,13 +81,11 @@ fn scan(root: &Path, dir: &Path, train: bool) -> Result<Vec<Item>> {
         });
     }
     items.sort_by_cached_key(|i| (!i.folder, i.name.to_lowercase()));
-    if dir != root
-        && let Some(up) = dir.parent()
-    {
+    if let Some(up) = parent(dir) {
         items.insert(
             0,
             Item {
-                path: up.into(),
+                path: up,
                 name: "..".into(),
                 folder: true,
             },
@@ -88,9 +105,10 @@ fn mixed_case_legacy_layout_locates_train_and_route_assets() -> Result<()> {
     }
     fs::write(train.join("TRAIN.DAT"), "")?;
     let root = train.parent().context("train root")?;
-    let items = scan(root, root, true)?;
-    assert_eq!(items.len(), 1);
-    assert!(!items[0].folder);
+    let items = scan(root, true)?;
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0].name, "..");
+    assert!(!items[1].folder);
     let resolved = default_train(&routes, "mixed case").context("missing suggested train")?;
     assert_eq!(resolved.canonicalize()?, train.canonicalize()?);
     let found = crate::assets::route_objects(&routes).context("missing object root")?;
@@ -101,12 +119,12 @@ fn mixed_case_legacy_layout_locates_train_and_route_assets() -> Result<()> {
 #[derive(Default)]
 pub(super) struct Preview {
     pub text: String,
-    pub image: Option<image::RgbaImage>,
+    pub image: Option<std::sync::Arc<image::RgbaImage>>,
     pub illustrations: Option<Illustrations>,
     pub suggestion: String,
     pub default_train: Option<PathBuf>,
 }
-fn image(path: &Path) -> Option<image::RgbaImage> {
+fn image(path: &Path) -> Option<std::sync::Arc<image::RgbaImage>> {
     let mut reader = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
@@ -115,7 +133,7 @@ fn image(path: &Path) -> Option<image::RgbaImage> {
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
     let im = reader.decode().ok()?;
-    Some(im.thumbnail(960, 640).to_rgba8())
+    Some(std::sync::Arc::new(im.thumbnail(960, 640).to_rgba8()))
 }
 fn existing(dir: &Path, name: &str) -> Option<PathBuf> {
     combine_file(dir, name)
@@ -231,7 +249,10 @@ fn cache_index(path: &Path, dir: &Path, items: &[Item]) -> Result<()> {
     use std::io::Write;
     let mut tmp = tempfile::NamedTempFile::new_in(settings())?;
     writeln!(tmp, "{}", dir.display())?;
-    for row in items.iter().filter(|i| i.name != "..") {
+    for row in items
+        .iter()
+        .filter(|i| i.name != ".." && !i.name.contains(['\t', '\r', '\n']))
+    {
         writeln!(tmp, "{}\t{}", u8::from(row.folder), row.name)?;
     }
     tmp.persist(path)?;
@@ -245,8 +266,14 @@ fn cached(path: &Path, dir: &Path) -> Vec<Item> {
     if lines.next().map(Path::new) != Some(dir) {
         return Vec::new();
     }
-    lines
-        .filter_map(|line| {
+    parent(dir)
+        .map(|path| Item {
+            path,
+            name: "..".into(),
+            folder: true,
+        })
+        .into_iter()
+        .chain(lines.filter_map(|line| {
             let (folder, name) = line.split_once('\t')?;
             if Path::new(name).file_name()? != name {
                 return None;
@@ -256,8 +283,44 @@ fn cached(path: &Path, dir: &Path) -> Vec<Item> {
                 name: name.into(),
                 folder: folder == "1",
             })
-        })
+        }))
         .collect()
+}
+
+struct Listing {
+    dir: PathBuf,
+    rows: Vec<Item>,
+    select: Option<PathBuf>,
+}
+
+fn browse(mut dir: PathBuf, train: bool, typed: bool) -> Result<Listing> {
+    let mut select = None;
+    if typed && !dir.as_os_str().is_empty() {
+        if train
+            && dir
+                .file_name()
+                .is_some_and(|s| s.eq_ignore_ascii_case("train.dat"))
+            && dir.is_file()
+        {
+            dir.pop();
+        }
+        let direct = if train {
+            existing(&dir, "train.dat").is_some()
+        } else {
+            dir.extension()
+                .is_some_and(|s| s.eq_ignore_ascii_case("csv") || s.eq_ignore_ascii_case("rw"))
+                && dir.is_file()
+        };
+        if direct {
+            select = Some(dir.clone());
+            dir.pop();
+        }
+    }
+    Ok(Listing {
+        rows: scan(&dir, train)?,
+        dir,
+        select,
+    })
 }
 
 pub(super) struct Browser {
@@ -275,7 +338,8 @@ pub(super) struct Browser {
     pub scan_error: String,
     pub error: String,
     pub loading: bool,
-    scan: Worker<PathBuf, Vec<Item>>,
+    history: Vec<(PathBuf, usize)>,
+    scan: Worker<(PathBuf, bool), Listing>,
     preview: Worker<(PathBuf, usize), Preview>,
 }
 impl Browser {
@@ -288,23 +352,22 @@ impl Browser {
         let dir = options
             .get("folders", section)
             .map(PathBuf::from)
-            .filter(|d| d.starts_with(&root))
+            .filter(|d| d.is_absolute())
             .unwrap_or_else(|| root.clone());
         let encoding = ENCODINGS
             .iter()
             .position(|e| Some(e.0) == options.get("encoding", section))
             .unwrap_or(0);
-        let base = root.clone();
         let index_file = settings().join(format!("{section}-index.tsv"));
         let rows = cached(&index_file, &dir);
-        let mut scan = Worker::new(move |path: PathBuf| {
-            let rows = scan(&base, &path, train)?;
-            if settings().is_dir() && !cfg!(test) {
-                let _ = cache_index(&index_file, &path, &rows);
+        let mut scan = Worker::new(move |(path, typed)| {
+            let listing = browse(path, train, typed)?;
+            if !listing.dir.as_os_str().is_empty() && settings().is_dir() && !cfg!(test) {
+                let _ = cache_index(&index_file, &listing.dir, &listing.rows);
             }
-            Ok(rows)
+            Ok(listing)
         })?;
-        scan.queue(dir.clone());
+        scan.queue((dir.clone(), false));
         let preview = Worker::new(move |(path, encoding): (PathBuf, usize)| {
             inspect(&path, train, ENCODINGS[encoding].1)
         })?;
@@ -332,6 +395,7 @@ impl Browser {
             scan_error: String::new(),
             error: String::new(),
             loading: true,
+            history: vec![],
             scan,
             preview,
         })
@@ -343,16 +407,30 @@ impl Browser {
             &self.rows
         }
     }
-    pub fn navigate(&mut self, path: PathBuf) {
+    pub fn can_back(&self) -> bool {
+        !self.history.is_empty()
+    }
+    pub fn back(&mut self) {
+        if let Some((path, offset)) = self.history.pop() {
+            self.load(path, false, offset);
+        }
+    }
+    pub fn navigate(&mut self, path: PathBuf, typed: bool) {
+        if self.dir != path && self.scan_error.is_empty() {
+            self.history.push((self.dir.clone(), self.offset));
+        }
+        self.load(path, typed, 0);
+    }
+    fn load(&mut self, path: PathBuf, typed: bool, offset: usize) {
         self.clear_selection();
         self.detail_tab = 0;
         self.dir = path;
         self.tab = 0;
         self.rows.clear();
-        self.offset = 0;
+        self.offset = offset;
         self.loading = true;
         self.scan_error.clear();
-        self.scan.queue(self.dir.clone());
+        self.scan.queue((self.dir.clone(), typed));
     }
     pub fn clear_selection(&mut self) {
         self.selected = None;
@@ -372,12 +450,33 @@ impl Browser {
         self.selected = Some(path.clone());
         self.preview.queue((path, self.encoding));
     }
-    pub fn poll(&mut self) -> bool {
+    pub fn poll(&mut self, options: &mut Options, train: bool) -> Result<bool> {
         if let Some(result) = self.scan.poll() {
             self.loading = false;
             match result {
-                Ok(items) => self.rows = items,
-                Err(e) => self.scan_error = e.to_string(),
+                Ok(listing) => {
+                    self.dir = listing.dir;
+                    self.rows = listing.rows;
+                    if self.dir.is_absolute()
+                        && let Some(path) =
+                            self.dir.to_str().filter(|s| !s.contains([';', '\r', '\n']))
+                    {
+                        options.set("folders", if train { "train" } else { "route" }, path)?;
+                    }
+                    if let Some(path) = listing.select {
+                        self.offset = self
+                            .rows
+                            .iter()
+                            .position(|r| r.path == path)
+                            .unwrap_or_default()
+                            .saturating_sub(2);
+                        self.select_saved(path, options, train);
+                    }
+                }
+                Err(e) => {
+                    self.rows.clear();
+                    self.scan_error = format!("{e:#}");
+                }
             }
         }
         if let Some(result) = self.preview.poll() {
@@ -385,17 +484,14 @@ impl Browser {
                 Ok(data) => self.detail = Some(data),
                 Err(e) => self.error = format!("{e:#}"),
             }
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
     pub fn capture(&mut self, path: &Path, train: bool) -> Result<()> {
-        self.navigate(if train {
-            self.root.clone()
-        } else {
-            path.parent().context("route folder")?.to_owned()
-        });
-        self.rows = scan(&self.root, &self.dir, train)?;
+        self.dir = path.parent().context("preview folder")?.to_owned();
+        self.scan.generation = self.scan.generation.wrapping_add(1);
+        self.rows = scan(&self.dir, train)?;
         self.loading = false;
         self.selected = Some(path.into());
         self.detail = Some(inspect(path, train, ENCODINGS[self.encoding].1)?);

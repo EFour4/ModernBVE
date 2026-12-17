@@ -8,6 +8,7 @@ pub use present::Dx12Swapchain;
 mod ray;
 mod resources;
 mod stream;
+mod temporal;
 mod validation;
 
 use crate::{
@@ -35,10 +36,26 @@ pub use pipeline::Dx12Pipeline;
 pub use ray::{Dx12Blas, Dx12Tlas};
 pub use resources::{Dx12Buffer, Dx12Texture};
 
-pub struct Dx12Device(Rc<Native>, RefCell<stream::Transfers>);
-pub struct Dx12Queue(Rc<Native>);
+pub struct Dx12Device(
+    Rc<Native>,
+    RefCell<stream::Transfers>,
+    Option<Rc<temporal::Session>>,
+    Rc<Frames>,
+);
+pub struct Dx12Queue(Rc<Native>, Rc<Frames>);
+
+// Keep this outside Native: the queued commands own references to Native.
+// Only the interactive native renderer opts into overlap. A submission
+// always retires before the encoder holding its descriptor and resource refs.
+#[derive(Default)]
+struct Frames {
+    active: Cell<bool>,
+    pending: RefCell<std::collections::VecDeque<(Submission, Dx12Encoder)>>,
+    inputs: RefCell<stream::Transfers>,
+}
 
 struct Native {
+    settings: crate::GraphicsSettings,
     device: ID3D12Device,
     validation: Option<validation::Messages>,
     queue: ID3D12CommandQueue,
@@ -62,24 +79,42 @@ fn output<T>(v: Option<T>) -> Result<T> {
 }
 
 impl Dx12Device {
+    pub fn with_temporal(
+        preference: AdapterPreference,
+        debug: bool,
+        settings: crate::GraphicsSettings,
+        options: crate::TemporalOptions,
+    ) -> Result<Self> {
+        let session = if options.enabled() {
+            Some(Rc::new(temporal::Session::open(options)?))
+        } else {
+            None
+        };
+        let mut device = Self::new_with_settings(preference, debug, settings)?;
+        device.2 = session;
+        Ok(device)
+    }
     pub fn new(preference: AdapterPreference) -> Result<Self> {
-        validation::initialize(false)?;
-        Self::select(preference)
+        Self::new_with_settings(preference, false, Default::default())
     }
 
     /// Opt into the process-wide D3D12 SDK debug layer and GPU validation.
     /// Call before creating any D3D12 devices. Missing Graphics Tools is
     /// supported for headless CI, and can be detected via validation_enabled.
     pub fn new_with_validation(preference: AdapterPreference) -> Result<Self> {
-        validation::initialize(true)?;
-        Self::select(preference)
+        Self::new_with_settings(preference, true, Default::default())
     }
 
     pub fn validation_enabled(&self) -> bool {
         self.0.validation.is_some()
     }
 
-    fn select(preference: AdapterPreference) -> Result<Self> {
+    pub fn new_with_settings(
+        preference: AdapterPreference,
+        debug: bool,
+        settings: crate::GraphicsSettings,
+    ) -> Result<Self> {
+        validation::initialize(debug)?;
         let factory = crate::dxgi::factory()?;
         if matches!(
             preference,
@@ -87,17 +122,23 @@ impl Dx12Device {
                 | AdapterPreference::Hardware
                 | AdapterPreference::HardwareIndex(_)
         ) {
-            let selected =
-                crate::dxgi::hardware(&factory, preference, |a| Self::open(a, Adapter::Hardware));
+            let selected = crate::dxgi::hardware(&factory, preference, |a| {
+                Self::open(a, Adapter::Hardware, settings)
+            });
             if selected.is_ok() || preference != AdapterPreference::Auto {
                 return selected;
             }
         }
         // SAFETY: WARP is explicitly requested through its IDXGIAdapter1 IID.
-        Self::open(&unsafe { factory.EnumWarpAdapter()? }, Adapter::Warp)
+        let warp = unsafe { factory.EnumWarpAdapter()? };
+        Self::open(&warp, Adapter::Warp, settings)
     }
 
-    fn open(adapter: &IDXGIAdapter1, kind: Adapter) -> Result<Self> {
+    fn open(
+        adapter: &IDXGIAdapter1,
+        kind: Adapter,
+        settings: crate::GraphicsSettings,
+    ) -> Result<Self> {
         let mut result = None;
         // SAFETY: adapter remains live, output is an initialized COM slot.
         unsafe {
@@ -107,7 +148,7 @@ impl Dx12Device {
         let caps = capabilities(&device, kind)?;
         let validation = validation::messages(&device)?;
         let info = crate::dxgi::info(adapter, validation.is_some())?;
-        Self::queue_context(device, caps, info, validation)
+        Self::queue_context(device, caps, info, validation, settings)
     }
 
     // Each loader has its own queue, serial, descriptor heap and allocator.
@@ -117,13 +158,14 @@ impl Dx12Device {
         caps: BackendCapabilities,
         info: crate::AdapterInfo,
         validation: Option<validation::Messages>,
+        settings: crate::GraphicsSettings,
     ) -> Result<Self> {
         let allocator = ga::Allocator::new(&ga::AllocatorCreateDesc {
             device: ga::ID3D12DeviceVersion::Device(device.clone()),
             debug_settings: Default::default(),
             allocation_sizes: Default::default(),
         })?;
-        let root = pipeline::root(&device, caps.bindless)?;
+        let root = pipeline::root(&device, caps.bindless, settings)?;
         let arguments = [
             D3D12_INDIRECT_ARGUMENT_DESC {
                 Type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
@@ -173,6 +215,7 @@ impl Dx12Device {
         };
         Ok(Self(
             Rc::new(Native {
+                settings,
                 info,
                 validation,
                 device,
@@ -190,6 +233,8 @@ impl Dx12Device {
                 material: Default::default(),
                 caps,
             }),
+            Default::default(),
+            None,
             Default::default(),
         ))
     }
@@ -466,7 +511,21 @@ impl Device for Dx12Device {
         self.0.caps
     }
     fn create_buffer(&self, kind: BufferKind, words: &[u32]) -> Result<Dx12Buffer> {
+        if self.3.active.get() && kind == BufferKind::Storage {
+            let target = self.0.reserve(kind, validate::buffer(kind, words)?)?;
+            self.3
+                .inputs
+                .borrow_mut()
+                .buffer(&self.0, &target, words, 0)?;
+            return Ok(target);
+        }
         self.0.buffer(kind, words)
+    }
+    fn create_zeroed_storage(&self, words: u32) -> Result<Dx12Buffer> {
+        if words == 0 || words > u32::MAX / 4 {
+            return Err(RhiError::Invalid("invalid storage size"));
+        }
+        self.0.zeroed_storage(words * 4)
     }
     fn upload_words(&self, p: crate::BufferPart<'_, Self::Buffer>) -> Result<()> {
         let b = if let Some(b) = p.target.as_ref() {
@@ -498,8 +557,22 @@ impl Device for Dx12Device {
         Dx12Encoder::new(self.0.clone())
     }
     fn queue(&self) -> Dx12Queue {
-        Dx12Queue(self.0.clone())
+        Dx12Queue(self.0.clone(), self.3.clone())
     }
+}
+
+#[test]
+fn gpu_clear_covers_the_full_storage_view() -> Result<()> {
+    let device = Dx12Device::new(AdapterPreference::Warp)?;
+    for count in [1, 257, 262_147] {
+        let buffer = device.create_zeroed_storage(count)?;
+        let data = device.queue().read_buffer(&buffer)?;
+        assert_eq!(data.len(), count as usize);
+        assert!(data.iter().all(|&v| v == 0));
+    }
+    assert!(device.create_zeroed_storage(0).is_err());
+    assert!(device.create_zeroed_storage(u32::MAX).is_err());
+    Ok(())
 }
 
 #[test]

@@ -1,6 +1,7 @@
 //! Keep regular and bold faces first, followed by language fallbacks.
 use ab_glyph::FontArc;
 use std::path::PathBuf;
+use std::sync::LazyLock;
 
 #[cfg(windows)]
 fn candidates() -> Vec<PathBuf> {
@@ -67,7 +68,14 @@ fn candidates() -> Vec<PathBuf> {
     paths
 }
 
-pub(super) fn load() -> Vec<FontArc> {
+// CJK collections can total tens of MiB. The launcher, loading screen and
+// in-game HUD share the same immutable faces and keep separate glyph atlases.
+pub(super) fn load() -> &'static [FontArc] {
+    static FONTS: LazyLock<Vec<FontArc>> = LazyLock::new(load_faces);
+    &FONTS
+}
+
+fn load_faces() -> Vec<FontArc> {
     let mut seen = std::collections::HashSet::new();
     let custom = std::env::var_os("MODERNBVE_FONT").map(PathBuf::from);
     custom

@@ -146,7 +146,7 @@ fn check<D: AccelerationDevice>(device: openbve_rhi::Result<D>, name: &str) -> R
                     sample(v.floor() as i32 - step),
                 );
                 assert_eq!(
-                    words[start + 32 * slot],
+                    words[start + 6 * slot],
                     if blocked { 1 } else { u32::MAX },
                     "{name} at {x},{y} step {step} wrap {wrap}"
                 );

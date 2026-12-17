@@ -57,6 +57,7 @@ impl Drop for Loader {
 }
 
 struct Native {
+    vsync: bool,
     _loader: Rc<Loader>,
     device: ash::Device,
     caps: BackendCapabilities,
@@ -111,12 +112,16 @@ impl Drop for Native {
 
 impl VulkanDevice {
     pub fn new(preference: AdapterPreference) -> Result<Self> {
-        Self::open(preference, false)
+        Self::new_with_settings(preference, false, Default::default())
     }
     pub fn new_with_validation(preference: AdapterPreference) -> Result<Self> {
-        Self::open(preference, true)
+        Self::new_with_settings(preference, true, Default::default())
     }
-    fn open(preference: AdapterPreference, request_validation: bool) -> Result<Self> {
+    pub fn new_with_settings(
+        preference: AdapterPreference,
+        request_validation: bool,
+        settings: crate::GraphicsSettings,
+    ) -> Result<Self> {
         #[cfg(target_os = "macos")]
         let entry = macos::entry()?;
         #[cfg(not(target_os = "macos"))]
@@ -211,7 +216,7 @@ impl VulkanDevice {
                     continue;
                 }
             }
-            match Native::open(&loader, physical, preference) {
+            match Native::open(&loader, physical, preference, settings) {
                 Ok(Some(native)) => return Ok(Self(Rc::new(native), OnceCell::new())),
                 Ok(None) => {}
                 Err(e) => failure = e,
@@ -234,6 +239,7 @@ impl Native {
         loader: &Rc<Loader>,
         physical: vk::PhysicalDevice,
         preference: AdapterPreference,
+        settings: crate::GraphicsSettings,
     ) -> Result<Option<Self>> {
         let instance = &loader.instance;
         // SAFETY: physical was enumerated from this instance and is still live.
@@ -317,7 +323,6 @@ impl Native {
         let core = features.features;
         if [
             core.robust_buffer_access,
-            core.sampler_anisotropy,
             core.multi_draw_indirect,
             core.draw_indirect_first_instance,
             f12.timeline_semaphore,
@@ -358,10 +363,15 @@ impl Native {
         let queues = [vk::DeviceQueueCreateInfo::default()
             .queue_family_index(family)
             .queue_priorities(&priorities)];
+        let anisotropy = sampled::sampler_level(
+            settings,
+            core.sampler_anisotropy == vk::TRUE,
+            props.limits.max_sampler_anisotropy,
+        );
         let core = vk::PhysicalDeviceFeatures::default()
             .shader_storage_buffer_array_dynamic_indexing(bindless)
             .robust_buffer_access(true)
-            .sampler_anisotropy(true)
+            .sampler_anisotropy(anisotropy > 1.)
             .multi_draw_indirect(true)
             .draw_indirect_first_instance(true);
         let counted_draws = f12.draw_indirect_count == vk::TRUE;
@@ -407,6 +417,8 @@ impl Native {
         )?;
         native.presentation = present_family.map(|f| (physical, f));
         native.counted_draws = counted_draws;
+        native.vsync = settings.vsync;
+        native.init_sampled(anisotropy)?;
         Ok(Some(native))
     }
 
@@ -478,6 +490,7 @@ impl Native {
                     ),
                 validation: loader.validation,
             },
+            vsync: false,
             presentation: None,
             device,
             caps,
@@ -537,7 +550,6 @@ impl Native {
             )?;
         }
         native.init_descriptors()?;
-        native.init_sampled()?;
         Ok(native)
     }
 }

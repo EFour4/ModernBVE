@@ -9,6 +9,22 @@ use naga::{
 };
 
 #[test]
+fn anisotropy_respects_optional_features_and_device_limits() {
+    use super::sampled::sampler_level;
+    let settings = crate::GraphicsSettings::default();
+    assert_eq!(sampler_level(settings, false, 16.), 1.);
+    assert_eq!(sampler_level(settings, true, 8.), 8.);
+    assert_eq!(sampler_level(settings, true, 32.), 16.);
+    for (request, expected) in [(0, 1.), (1, 1.), (4, 4.), (255, 16.)] {
+        let settings = crate::GraphicsSettings {
+            anisotropy: request,
+            ..settings
+        };
+        assert_eq!(sampler_level(settings, true, 16.), expected);
+    }
+}
+
+#[test]
 fn masked_indirect_draws_respect_gpu_count_and_preserve_the_batch() -> Result<()> {
     use crate::{CountedEncoder, Shader, TextureFormat};
     let mut device = match VulkanDevice::new(AdapterPreference::Auto) {

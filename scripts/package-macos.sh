@@ -6,7 +6,7 @@ set -euo pipefail
 [[ $(uname -s) == Darwin ]] || { echo 'Run on a Mac.' >&2; exit 1; }
 cd "$(dirname "$0")/.."
 root=$PWD
-name="ModernBVE-v1.14.1.4rs-beta1-macos-$(uname -m)"
+name="ModernBVE-v1.14.1.4rs-beta2-macos-$(uname -m)"
 sdl="$(brew --prefix sdl2)/lib"
 mvk="$(brew --prefix molten-vk)/lib"
 if [[ ! -f "$sdl/libSDL2.dylib" || ! -f "$mvk/libMoltenVK.dylib" ]]; then
@@ -22,10 +22,20 @@ exe="$app/Contents/MacOS/ModernBVE"
 mkdir -p "$app/Contents/MacOS"
 export LIBRARY_PATH="$sdl${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$root=ModernBVE"$'\x1f'"--remap-path-prefix=$HOME=build"
-cargo build --release --locked -p openbve-app
+cargo build --release --locked -p openbve-app --message-format=json-render-diagnostics > "$tmp/build.json"
 install -m755 "${CARGO_TARGET_DIR:-target}/release/ModernBVE" "$exe"
 python3 scripts/stage-unix-assets.py "$resources"
 
+# Use the same white-frame alpha coverage as the launcher. Cargo reports the
+# exact build directory, including when it reused a previous build.
+branding=$(python3 -c '
+import json, sys
+from pathlib import Path
+print(next(item["out_dir"] for item in map(json.loads, sys.stdin)
+           if item["reason"] == "build-script-executed"
+           and (Path(item["out_dir"]) / "ModernBVE.png").is_file()))
+' < "$tmp/build.json")
+cp "$branding/ModernBVE.png" "$branding/ModernBVE-128.png" "$resources/assets/"
 icons="$tmp/ModernBVE.iconset"
 mkdir -p "$icons"
 for size in 16 32 128 256 512; do
@@ -33,7 +43,7 @@ for size in 16 32 128 256 512; do
         px=$((size * scale))
         suffix=''
         if [[ $scale == 2 ]]; then suffix='@2x'; fi
-        sips -z "$px" "$px" crates/openbve-app/branding/ModernBVE.png \
+        sips -z "$px" "$px" "$branding/ModernBVE.png" \
             --out "$icons/icon_${size}x${size}${suffix}.png" >/dev/null
     done
 done
@@ -49,7 +59,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>ModernBVE</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.14.1</string>
-    <key>CFBundleVersion</key><string>4b1</string>
+    <key>CFBundleVersion</key><string>4b2</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>

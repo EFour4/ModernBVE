@@ -62,7 +62,7 @@ pub fn prepare(
     previous: Mat4,
     extent: [u32; 2],
 ) -> Result<(Vec<u32>, Layout)> {
-    let (mut data, layout) = header(candidates, current, previous, extent)?;
+    let (mut data, layout) = header(candidates, current, previous, extent, Vec::new())?;
     data.try_reserve_exact(layout.words as usize - data.len())
         .map_err(|_| RhiError::Invalid("visibility buffer allocation failed"))?;
     data.resize(layout.words as usize, 0);
@@ -75,6 +75,7 @@ pub(crate) fn header(
     current: Mat4,
     previous: Mat4,
     extent: [u32; 2],
+    mut data: Vec<u32>,
 ) -> Result<(Vec<u32>, Layout)> {
     if !current.is_finite() || !previous.is_finite() {
         return Err(RhiError::Invalid("non-finite visibility transform"));
@@ -106,7 +107,7 @@ pub(crate) fn header(
         count,
         words,
     };
-    let mut data = Vec::new();
+    data.clear();
     data.try_reserve_exact(early_draws as usize)
         .map_err(|_| RhiError::Invalid("visibility buffer allocation failed"))?;
     data.extend([

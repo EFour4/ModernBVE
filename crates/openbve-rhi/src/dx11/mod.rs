@@ -23,6 +23,7 @@ pub use pipeline::Dx11Pipeline;
 pub use resources::{Dx11Buffer, Dx11Texture};
 
 struct Native {
+    settings: crate::GraphicsSettings,
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     validation: Option<ID3D11InfoQueue>,
@@ -108,14 +109,20 @@ impl Native {
 
 impl Dx11Device {
     pub fn new(preference: AdapterPreference) -> Result<Self> {
-        choose_adapter(preference, |adapter, levels| {
-            Self::open(adapter, levels, false, preference)
-        })
+        Self::new_with_settings(preference, false, Default::default())
     }
 
     pub fn new_with_validation(preference: AdapterPreference) -> Result<Self> {
+        Self::new_with_settings(preference, true, Default::default())
+    }
+
+    pub fn new_with_settings(
+        preference: AdapterPreference,
+        debug: bool,
+        settings: crate::GraphicsSettings,
+    ) -> Result<Self> {
         choose_adapter(preference, |adapter, levels| {
-            Self::open(adapter, levels, true, preference)
+            Self::open(adapter, levels, debug, preference, settings)
         })
     }
 
@@ -124,19 +131,21 @@ impl Dx11Device {
         levels: &[D3D_FEATURE_LEVEL],
         debug: bool,
         preference: AdapterPreference,
+        settings: crate::GraphicsSettings,
     ) -> Result<Self> {
         if adapter == Adapter::Hardware {
             return crate::dxgi::hardware(&crate::dxgi::factory()?, preference, |gpu| {
-                Self::create(Some(gpu), levels, debug)
+                Self::create(Some(gpu), levels, debug, settings)
             });
         }
-        Self::create(None, levels, debug)
+        Self::create(None, levels, debug, settings)
     }
 
     fn create(
         gpu: Option<&IDXGIAdapter1>,
         levels: &[D3D_FEATURE_LEVEL],
         debug: bool,
+        settings: crate::GraphicsSettings,
     ) -> Result<Self> {
         let (driver, adapter) = if gpu.is_some() {
             (D3D_DRIVER_TYPE_UNKNOWN, Adapter::Hardware)
@@ -169,7 +178,7 @@ impl Dx11Device {
                 .as_ref()
                 .is_err_and(|e| e.code() == DXGI_ERROR_SDK_COMPONENT_MISSING)
         {
-            return Self::create(gpu, levels, false);
+            return Self::create(gpu, levels, false, settings);
         }
         result?;
         let device = output(device)?;
@@ -189,6 +198,7 @@ impl Dx11Device {
         Ok(Self {
             info: crate::dxgi::info(&gpu, debug)?,
             native: Rc::new(Native {
+                settings,
                 validation,
                 device,
                 context: output(context)?,
@@ -373,6 +383,7 @@ mod tests {
             &[D3D_FEATURE_LEVEL_11_0],
             true,
             AdapterPreference::Warp,
+            Default::default(),
         )?;
         assert_eq!(device.capabilities().feature_level, FeatureLevel::Fl11_0);
         let pipeline = device.create_compute_pipeline(Shader::new(

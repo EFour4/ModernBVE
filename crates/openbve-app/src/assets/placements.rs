@@ -11,8 +11,11 @@ pub(super) fn populate(
     center: f64,
 ) -> Result<()> {
     let mut loaded = HashMap::new();
+    // The train can move all the way to the stream hold boundary. Preserve
+    // the requested sight distance even there, plus one frame of travel.
+    let radius = page_reserve(assets.viewing.metres()) + assets.viewing.metres() + 16.;
     let mut add = |kind: &'static str, model: i32, subtype: i32, z: f64, pose: Pose| {
-        if (z - center).abs() > PAGE_MARGIN + 220. {
+        if (z - center).abs() > radius {
             return;
         }
         let path = loaded.entry((kind, model, subtype)).or_insert_with(|| {
@@ -38,7 +41,7 @@ pub(super) fn populate(
             .track
             .block_pose(BlockIndex(i))
             .context("route block pose")?;
-        if (start.0 - center).abs() > PAGE_MARGIN + 220. + r.settings.config.interval.0 {
+        if (start.0 - center).abs() > radius + r.settings.config.interval.0 {
             continue;
         }
         let direction = orientation.direction * DVec3::new(1., 0., 1.);

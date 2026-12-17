@@ -44,6 +44,20 @@ impl Slot {
     }
 }
 
+fn raw_uav(bytes: u32) -> D3D12_UNORDERED_ACCESS_VIEW_DESC {
+    D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: DXGI_FORMAT_R32_TYPELESS,
+        ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+            Buffer: D3D12_BUFFER_UAV {
+                NumElements: bytes / 4,
+                Flags: D3D12_BUFFER_UAV_FLAG_RAW,
+                ..Default::default()
+            },
+        },
+    }
+}
+
 #[derive(Clone)]
 pub struct Dx12Buffer {
     pub(super) allocation: Rc<Allocation>,
@@ -241,17 +255,7 @@ impl Native {
         )?;
         let view = |length: u32| -> Result<Rc<Slot>> {
             let slot = self.slot()?;
-            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
-                Format: DXGI_FORMAT_R32_TYPELESS,
-                ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
-                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
-                    Buffer: D3D12_BUFFER_UAV {
-                        NumElements: length / 4,
-                        Flags: D3D12_BUFFER_UAV_FLAG_RAW,
-                        ..Default::default()
-                    },
-                },
-            };
+            let desc = raw_uav(length);
             // SAFETY: raw descriptor spans either the visible data or the
             // entire allocation. Its slot lives until the final clone drops.
             unsafe {
@@ -271,6 +275,49 @@ impl Native {
             kind,
             size,
         })
+    }
+
+    pub(super) fn zeroed_storage(self: &Rc<Self>, bytes: u32) -> Result<Dx12Buffer> {
+        let target = self.reserve(BufferKind::Storage, bytes)?;
+        let slot = target
+            .slot
+            .as_ref()
+            .ok_or(RhiError::Driver("missing storage UAV"))?;
+        // ClearUnorderedAccessViewUint requires a matching CPU-only view.
+        // SAFETY: one descriptor is enough, owned through synchronous execution.
+        let heap: ID3D12DescriptorHeap = unsafe {
+            self.device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 1,
+                    ..Default::default()
+                })?
+        };
+        self.execute(|list| {
+            let resource = &**target.allocation;
+            let common = D3D12_RESOURCE_STATE_COMMON;
+            let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+            commands::transition(list, resource, common, uav);
+            // SAFETY: copy one CPU-only descriptor into the unused GPU slot
+            // before binding its heap. Both handles then refer to the same
+            // descriptor and the resource is in UAV state until the clear.
+            unsafe {
+                let cpu = heap.GetCPUDescriptorHandleForHeapStart();
+                self.device
+                    .CreateUnorderedAccessView(resource, None, Some(&raw_uav(bytes)), cpu);
+                self.device.CopyDescriptorsSimple(
+                    1,
+                    slot.cpu(),
+                    cpu,
+                    D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                );
+                list.SetDescriptorHeaps(&[Some(self.views.clone())]);
+                list.ClearUnorderedAccessViewUint(slot.gpu(), cpu, resource, &[0; 4], &[]);
+            }
+            commands::transition(list, resource, uav, common);
+            Ok(())
+        })?;
+        Ok(target)
     }
 
     pub(super) fn texture(

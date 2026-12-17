@@ -77,7 +77,23 @@ fn classic_ui_hardware_matrix() -> Result<()> {
             if matches!(mode, "map" | "gradient") {
                 assert_eq!(image.dimensions(), (1200, 800));
                 assert_eq!(at(2, 2), [192, 192, 192]);
+                for x in [16, 143] {
+                    for y in [16, 143] {
+                        assert_eq!(at(x, y), [192, 192, 192], "logo corner {x}, {y}");
+                    }
+                }
                 assert_eq!(at(1198, 1), [54, 137, 179]);
+                // Sidebar button corners expose the blue panel, with an
+                // opaque white centre and a partially covered curved edge.
+                let panel = at(4, 176);
+                for x in [8, 151] {
+                    for y in [176, 201] {
+                        assert_eq!(at(x, y), panel, "button corner {x}, {y}");
+                    }
+                }
+                assert_eq!(at(20, 180), [255; 3]);
+                assert_ne!(at(11, 176), panel);
+                assert_ne!(at(11, 176), at(20, 176));
                 ensure!(
                     image
                         .view(725, 117, 445, 275)

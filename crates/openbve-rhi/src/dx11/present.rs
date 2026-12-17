@@ -25,7 +25,11 @@ impl PresentDevice for Dx11Device {
         let ps = shader::compile_sm5(crate::validate::presentation(fragment)?, Stage::Fragment)?;
         let state = self.native.render_state(&vs, &ps, false)?;
         Ok(Dx11Swapchain {
-            chain: dxgi::Chain::new(&self.native.device.cast()?, window)?,
+            chain: dxgi::Chain::new(
+                &self.native.device.cast()?,
+                window,
+                self.native.settings.vsync,
+            )?,
             owner: self.native.clone(),
             state,
         })

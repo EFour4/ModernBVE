@@ -18,7 +18,11 @@ impl Pipeline for Dx12Pipeline {
 // Root slots 0..2 retain the UAV, indirect and DXR bindings. Slot 3 is
 // the first material array (t1), slot 4 is the presenter (t0).
 // Slots 5..11 provide independently allocated material arrays (t6..t12).
-pub(super) fn root(device: &ID3D12Device, bindless: bool) -> Result<ID3D12RootSignature> {
+pub(super) fn root(
+    device: &ID3D12Device,
+    bindless: bool,
+    settings: crate::GraphicsSettings,
+) -> Result<ID3D12RootSignature> {
     let range = D3D12_DESCRIPTOR_RANGE {
         RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
         NumDescriptors: 1,
@@ -83,12 +87,17 @@ pub(super) fn root(device: &ID3D12Device, bindless: bool) -> Result<ID3D12RootSi
             D3D12_TEXTURE_ADDRESS_MODE_CLAMP
         }
     };
+    let level = settings.sampler_level();
     let samplers = [0u32, 1, 2, 3].map(|mask| D3D12_STATIC_SAMPLER_DESC {
-        Filter: D3D12_FILTER_ANISOTROPIC,
+        Filter: if level > 1 {
+            D3D12_FILTER_ANISOTROPIC
+        } else {
+            D3D12_FILTER_MIN_MAG_MIP_LINEAR
+        },
         AddressU: address(mask & 1 != 0),
         AddressV: address(mask & 2 != 0),
         AddressW: address(false),
-        MaxAnisotropy: 16,
+        MaxAnisotropy: u32::from(level),
         MaxLOD: f32::MAX,
         ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
         ShaderRegister: 2 + mask,

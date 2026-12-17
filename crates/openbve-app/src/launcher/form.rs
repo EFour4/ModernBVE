@@ -12,6 +12,7 @@ use std::{
 use winit::keyboard::KeyCode;
 mod browser;
 mod controls;
+mod location;
 mod pages;
 mod start;
 #[cfg(test)]
@@ -110,6 +111,8 @@ enum Hit {
     Encoding(usize, usize),
     Item(usize, usize),
     Detail(usize, usize),
+    Location(usize),
+    Back(usize),
     Up(usize),
     Root(usize),
     Scroll(usize, i32),
@@ -146,15 +149,19 @@ impl Widgets {
             Hit::Page(_) => 0xd3d3d3,
             _ => FACE,
         };
-        ui.rect(r, fill);
-        if selected {
-            bevel(ui, r, 0x696969, WHITE);
+        if matches!(id, Hit::Choice(_)) {
+            // The rows of an open dropdown share one continuous background.
+            ui.rect(r, fill);
+            ui.border(r, if hot { SELECT } else { EDGE });
         } else {
-            bevel(ui, r, WHITE, 0x696969);
-            bevel(ui, [x + 1, y + 1, w - 2, h - 2], fill, EDGE);
-        }
-        if hot || id == Hit::Start && enabled {
-            ui.border(r, SELECT);
+            let edge = if hot || id == Hit::Start && enabled {
+                SELECT
+            } else if selected {
+                0x696969
+            } else {
+                EDGE
+            };
+            ui.rounded_button(r, fill, edge);
         }
         let pad = ((w - ui.width(text, 12, false)) / 2).max(2);
         label(
@@ -237,6 +244,9 @@ pub struct Form {
     lang: Language,
     page: usize,
     panes: [Browser; 2],
+    focus: usize,
+    address: Option<location::Address>,
+    clipboard: Option<arboard::Clipboard>,
     widgets: Widgets,
     lists: [Rect; 2],
     details: [Rect; 2],
@@ -265,6 +275,9 @@ impl Form {
             .collect();
         Ok(Self {
             panes: [Browser::new(&options, 0)?, Browser::new(&options, 1)?],
+            focus: 0,
+            address: None,
+            clipboard: None,
             options,
             controls,
             lang,
@@ -293,6 +306,13 @@ impl Form {
     pub fn customize(&mut self) {
         self.page = 2;
     }
+    pub fn needs_poll(&self) -> bool {
+        // Only asynchronous previews and live controller bars need a timer.
+        self.page == 2
+            || self.panes.iter().any(|p| {
+                p.loading || (p.selected.is_some() && p.detail.is_none() && p.error.is_empty())
+            })
+    }
     pub fn preview(&mut self, route: &Path, train: &Path, gradient: bool) -> Result<()> {
         self.panes[0].capture(route, false)?;
         self.panes[1].capture(train, true)?;
@@ -305,10 +325,10 @@ impl Form {
         Ok(())
     }
     pub fn draw(&mut self, ui: &mut Ui, w: i32, h: i32) -> Result<()> {
-        if self.panes[0].poll() && self.default_train {
+        if self.panes[0].poll(&mut self.options, false)? && self.default_train {
             self.suggest();
         }
-        self.panes[1].poll();
+        self.panes[1].poll(&mut self.options, true)?;
         let (key, fallback, accent, bg) = SECTIONS[self.page];
         self.widgets.hits.clear();
         ui.rect([0, 0, w, h], WHITE);
@@ -398,6 +418,16 @@ impl Form {
             self.popup = None;
             return Ok(());
         }
+        if !matches!(hit, Some(Hit::Location(_))) {
+            self.address = None;
+        }
+        if let Some(i) = self
+            .lists
+            .iter()
+            .position(|r| contains(*r, self.widgets.pointer))
+        {
+            self.focus = i;
+        }
         let Some(hit) = hit else {
             return Ok(());
         };
@@ -416,15 +446,16 @@ impl Form {
                 self.choose(n)?;
             }
             Hit::Browser(i, n) => {
+                self.focus = i;
                 self.panes[i].tab = n;
                 self.panes[i].offset = 0;
             }
             Hit::Item(i, index) => {
-                let p = &mut self.panes[i];
-                if let Some(item) = p.items().get(index).cloned() {
+                self.focus = i;
+                if let Some(item) = self.panes[i].items().get(index).cloned() {
                     if item.folder {
                         if !double {
-                            p.navigate(item.path);
+                            self.navigate(i, item.path, false);
                         }
                     } else {
                         if i == 1 {
@@ -436,18 +467,10 @@ impl Form {
                     }
                 }
             }
-            Hit::Root(i) => {
-                let p = &mut self.panes[i];
-                p.navigate(p.root.clone());
-            }
-            Hit::Up(i) => {
-                let p = &mut self.panes[i];
-                if p.dir != p.root
-                    && let Some(up) = p.dir.parent()
-                {
-                    p.navigate(up.to_owned());
-                }
-            }
+            Hit::Location(i) => self.focus_address(i, double),
+            Hit::Root(i) => self.navigate(i, self.panes[i].root.clone(), false),
+            Hit::Back(i) => self.go_back(i),
+            Hit::Up(i) => self.go_up(i),
             Hit::Detail(i, n) => {
                 self.panes[i].detail_tab = n;
                 self.panes[i].scroll = 0;
@@ -512,6 +535,9 @@ impl Form {
         }
     }
     pub fn key(&mut self, code: KeyCode, text: &str, modifiers: i32) {
+        if self.page == 0 && self.popup.is_none() && self.browser_key(code, text, modifiers) {
+            return;
+        }
         if self.page == 2 && self.editor_key(code, text, modifiers) {
             return;
         }

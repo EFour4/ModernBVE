@@ -212,6 +212,9 @@ impl Mixer {
     pub fn voices(&self) -> usize {
         self.voices.len()
     }
+    pub fn is_playing(&self, id: VoiceId) -> bool {
+        self.voices.iter().any(|voice| voice.id == id)
+    }
     pub fn play(
         &mut self,
         clip: Clip,

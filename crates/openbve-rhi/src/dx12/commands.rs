@@ -4,8 +4,8 @@ use windows::Win32::Foundation::RECT;
 pub struct Dx12Encoder {
     owner: Rc<Native>,
     commands: Vec<Command>,
-    // Set only by trace_rays, which holds the TLAS until synchronous submission.
-    pub(super) ray_scene: Option<u32>,
+    // Includes the descriptor slot, build inputs, and every referenced BLAS.
+    pub(super) ray_scene: Option<Dx12Tlas>,
 }
 
 enum Command {
@@ -270,7 +270,7 @@ impl Draw {
 impl Queue<Dx12Device> for Dx12Queue {
     fn submit(&self, encoder: Dx12Encoder) -> Result<()> {
         self.0.check(&encoder.owner)?;
-        self.0.execute(|list| {
+        let record = |list: &ID3D12GraphicsCommandList| {
             // SAFETY: the single global view heap is shader-visible, used
             // before either directly-indexed root signature is bound.
             unsafe {
@@ -323,8 +323,8 @@ impl Queue<Dx12Device> for Dx12Queue {
                                     list.SetComputeRootDescriptorTable(root, image.slot.gpu());
                                 }
                             }
-                            if let Some(index) = encoder.ray_scene {
-                                list.SetComputeRoot32BitConstant(2, index, 0);
+                            if let Some(scene) = &encoder.ray_scene {
+                                list.SetComputeRoot32BitConstant(2, scene.descriptor_index(), 0);
                             }
                             list.Dispatch(*x, *y, *z);
                         }
@@ -339,7 +339,18 @@ impl Queue<Dx12Device> for Dx12Queue {
                 }
             }
             Ok(())
-        })
+        };
+        if !self.1.active.get() {
+            return self.0.execute(record);
+        }
+        let mut pending = self.1.pending.borrow_mut();
+        // At most one raster, trace and resolve batch can be outstanding.
+        // Retire in queue order, also bounding memory on skipped presents.
+        if pending.len() >= 3 {
+            pending.pop_front();
+        }
+        pending.push_back((self.0.enqueue(record)?, encoder));
+        Ok(())
     }
 
     fn read_buffer(&self, buffer: &Dx12Buffer) -> Result<Vec<u32>> {

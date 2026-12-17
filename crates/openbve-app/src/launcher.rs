@@ -13,7 +13,7 @@ use std::{
 use winit::{
     application::ApplicationHandler,
     dpi::PhysicalSize,
-    event::{MouseButton, MouseScrollDelta, WindowEvent},
+    event::{Ime, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::{ModifiersState, PhysicalKey},
     platform::run_on_demand::EventLoopExtRunOnDemand,
@@ -80,7 +80,7 @@ struct Launcher<'a, D: PresentDevice> {
     mouse: [f64; 2],
     requested_scale: ui::Scale,
     click: Option<(Instant, [i32; 2])>,
-    next: Instant,
+    ime_enabled: bool,
 }
 const MINIMUM: [u32; 2] = [859, 661];
 
@@ -150,6 +150,17 @@ impl<D: PresentDevice> Launcher<'_, D> {
             return Ok(());
         };
         let [x, y] = self.screen.ui.scale.pointer(self.mouse);
+        let redraw = matches!(
+            &e,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Ime(_)
+                | WindowEvent::Resized(_)
+                | WindowEvent::Focused(_)
+                | WindowEvent::Occluded(false)
+        );
         match e {
             WindowEvent::CloseRequested => self.form.action = Some(Action::Close),
             WindowEvent::ScaleFactorChanged {
@@ -178,6 +189,9 @@ impl<D: PresentDevice> Launcher<'_, D> {
                 let extent = [size.width, size.height];
                 if extent.contains(&0) {
                     return Ok(());
+                }
+                if self.screen.ui.reset_previews_if_full() {
+                    self.screen.sent = 0;
                 }
                 let ui = &mut self.screen.ui;
                 let requested =
@@ -230,21 +244,58 @@ impl<D: PresentDevice> Launcher<'_, D> {
                     self.form.release();
                 }
             }
+            WindowEvent::MouseInput {
+                button: MouseButton::Back,
+                state,
+                ..
+            } if state.is_pressed() => self.form.mouse_back(),
             WindowEvent::MouseWheel { delta, .. } => self.form.wheel(match delta {
                 MouseScrollDelta::LineDelta(_, v) => v.round() as i32,
+                MouseScrollDelta::PixelDelta(p) if p.y == 0. => 0,
                 MouseScrollDelta::PixelDelta(p) => p.y.signum() as i32,
             }),
+            WindowEvent::Ime(Ime::Commit(text)) => self.form.ime(&text, true),
+            WindowEvent::Ime(Ime::Preedit(text, _)) => self.form.ime(&text, false),
+            WindowEvent::Focused(false) => {
+                self.mods = ModifiersState::empty();
+                self.form.release();
+                self.click = None;
+            }
             WindowEvent::ModifiersChanged(m) => self.mods = m.state(),
             WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
                 if let PhysicalKey::Code(code) = event.physical_key {
                     self.form.key(
                         code,
                         event.text.as_deref().unwrap_or(""),
-                        crate::desktop::modifier_bits(self.mods),
+                        crate::desktop::modifier_bits(self.mods)
+                            | if cfg!(target_os = "macos")
+                                && self.mods.super_key()
+                                && (self.form.ime_rect().is_some()
+                                    || code == winit::keyboard::KeyCode::KeyL)
+                            {
+                                2
+                            } else {
+                                0
+                            },
                     );
                 }
             }
             _ => {}
+        }
+        let ime = self.form.ime_rect();
+        if ime.is_some() != self.ime_enabled {
+            self.ime_enabled = ime.is_some();
+            window.set_ime_allowed(self.ime_enabled);
+        }
+        if let Some(r) = ime {
+            let [x, y, w, h] = self.screen.ui.scale.rect(r);
+            window.set_ime_cursor_area(
+                winit::dpi::PhysicalPosition::new(x, y),
+                PhysicalSize::new(w as u32, h as u32),
+            );
+        }
+        if redraw {
+            window.request_redraw();
         }
         Ok(())
     }
@@ -270,14 +321,19 @@ impl<D: PresentDevice> ApplicationHandler for Launcher<'_, D> {
             events.exit();
         }
     }
-    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
-        if Instant::now() >= self.next {
-            if let Some(w) = &self.window {
-                w.request_redraw();
-            }
-            self.next = Instant::now() + Duration::from_millis(33);
+    fn new_events(&mut self, _: &ActiveEventLoop, cause: winit::event::StartCause) {
+        if matches!(cause, winit::event::StartCause::ResumeTimeReached { .. })
+            && let Some(w) = &self.window
+        {
+            w.request_redraw();
         }
-        events.set_control_flow(ControlFlow::WaitUntil(self.next));
+    }
+    fn about_to_wait(&mut self, events: &ActiveEventLoop) {
+        events.set_control_flow(if self.form.needs_poll() {
+            ControlFlow::wait_duration(Duration::from_millis(33))
+        } else {
+            ControlFlow::Wait
+        });
     }
 }
 pub fn run<D: PresentDevice>(
@@ -301,7 +357,7 @@ pub fn run<D: PresentDevice>(
         mouse: [0.; 2],
         requested_scale: ui::Scale::ONE,
         click: None,
-        next: Instant::now(),
+        ime_enabled: false,
     };
     events.run_app_on_demand(&mut launcher)?;
     if let Some(e) = launcher.error {

@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow.workspace = true
+arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 image.workspace = true
 openbve-formats.workspace = true
 openbve-math.workspace = true
@@ -22,6 +23,9 @@ openbve-render = { path = "../openbve-render" }
 openbve-rhi = { path = "../openbve-rhi" }
 tempfile = "3.27"
 ab_glyph = "0.2"
+
+[build-dependencies]
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 
 [lints]
 workspace = true

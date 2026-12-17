@@ -37,7 +37,7 @@ pub const VERTEX_WORDS: usize = 9;
 pub const MAX_MESHLET_VERTICES: usize = 64;
 pub const MAX_MESHLET_TRIANGLES: usize = 126;
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Meshlet {
     pub first_index: u32,
     pub index_count: u32,
@@ -157,6 +157,21 @@ impl MeshAtlas {
     }
 
     pub fn insert(&mut self, mesh: &StaticMesh32) -> Result<Vec<Batch>, GeometryError> {
+        self.insert_levels(mesh, false)
+    }
+
+    /// Streaming always uses the original triangles. Avoid generating two
+    /// unused simplifications per object, and consolidate adjacent equal
+    /// materials like StaticObject.Optimize. Keep controller boundaries intact.
+    pub fn insert_full_detail(&mut self, mesh: &StaticMesh32) -> Result<Vec<Batch>, GeometryError> {
+        self.insert_levels(mesh, true)
+    }
+
+    fn insert_levels(
+        &mut self,
+        mesh: &StaticMesh32,
+        full_only: bool,
+    ) -> Result<Vec<Batch>, GeometryError> {
         let limit = u32::MAX as usize / 4;
         if mesh.indices.is_empty()
             || !mesh.indices.len().is_multiple_of(3)
@@ -173,9 +188,9 @@ impl MeshAtlas {
         {
             return Err(GeometryError::Capacity);
         }
-        let mut ranges = vec![];
+        let mut ranges: Vec<(usize, std::ops::Range<usize>, bool)> = vec![];
         let mut cursor = 0;
-        for b in &mesh.batches {
+        for (index, b) in mesh.batches.iter().enumerate() {
             let end = b
                 .first_index
                 .checked_add(b.index_count)
@@ -187,11 +202,20 @@ impl MeshAtlas {
             {
                 return Err(GeometryError::InvalidMesh);
             }
-            ranges.push((cursor as usize..end as usize, b.double_sided));
+            if full_only
+                && mesh.controllers.is_empty()
+                && let Some((source, indices, double)) = ranges.last_mut()
+                && *double == b.double_sided
+                && mesh.batches[*source].material == b.material
+            {
+                indices.end = end as usize;
+            } else {
+                ranges.push((index, cursor as usize..end as usize, b.double_sided));
+            }
             cursor = end;
         }
         if ranges.is_empty() {
-            ranges.push((0..mesh.indices.len(), false));
+            ranges.push((0, 0..mesh.indices.len(), false));
         } else if cursor as usize != mesh.indices.len() {
             return Err(GeometryError::InvalidMesh);
         }
@@ -206,7 +230,7 @@ impl MeshAtlas {
         let mut welded = HashMap::new();
         let mut ids = vec![None; packed.len()];
         let mut result = Vec::with_capacity(ranges.len());
-        for (source_batch, (range, double_sided)) in ranges.into_iter().enumerate() {
+        for (source_batch, range, double_sided) in ranges {
             let mut faces: Vec<[u32; 3]> = mesh.indices[range]
                 .as_chunks::<3>()
                 .0
@@ -217,7 +241,7 @@ impl MeshAtlas {
             loop {
                 optimize::reorder(&mut faces);
                 lods.push(self.append_level(&faces, &packed, &mut ids));
-                if lods.len() == 3 {
+                if full_only || lods.len() == 3 {
                     break;
                 }
                 let coarse = optimize::simplify(&faces, &packed);

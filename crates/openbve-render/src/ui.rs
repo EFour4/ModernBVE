@@ -69,6 +69,13 @@ impl Batch {
         let [x, y, w, h] = r.map(|x| x as u32);
         self.record(r, tint, [s.width, s.height, s.start, x, y, w, h])
     }
+    /// Solid rounded rectangle in physical pixels. Keep the original bounds
+    /// separate from the scissor so clipping never creates new corners.
+    pub fn rounded_rect(&mut self, r: Rect, radius: i32, tint: u32) {
+        let [x, y, w, h] = r;
+        let radius = radius.min(w / 2).min(h / 2).max(0);
+        self.record(r, tint, [0, 1, radius, x, y, w, h].map(|v| v as u32));
+    }
     /// Rotate a full-resolution atlas sprite around an arbitrary pivot.
     /// A normalized shift addresses wrapping panel gauge strips.
     pub fn transformed(

@@ -29,10 +29,12 @@ fn barrier() -> D3D12_RESOURCE_BARRIER {
     }
 }
 
+#[derive(Clone)]
 pub struct Dx12Tlas {
+    _build: Option<Rc<Pending>>,
     allocation: Rc<Allocation>,
-    slot: Slot,
-    _geometry: Vec<Dx12Blas>,
+    slot: Rc<Slot>,
+    _geometry: Rc<Vec<Dx12Blas>>,
 }
 
 impl Dx12Tlas {
@@ -501,7 +503,7 @@ impl AccelerationDevice for Dx12Device {
         }
         let pipeline = self.0.ray_pipeline()?;
         let mut encoder = self.create_encoder();
-        encoder.ray_scene = Some(tlas.descriptor_index());
+        encoder.ray_scene = Some(tlas.clone());
         encoder.dispatch(&pipeline, storage, groups)?;
         self.queue().submit(encoder)
     }
@@ -526,9 +528,13 @@ impl AccelerationDevice for Dx12Device {
                 (address >> 32) as u32,
             ]);
         }
+        // Reserve the descriptor before enqueuing. Slot exhaustion must not
+        // release a TLAS destination still referenced by an in-flight build.
+        let slot = self.0.slot()?;
         let upload = self.0.upload(&records)?;
         // SAFETY: upload contains exactly one 64-byte record per instance.
         let address = unsafe { upload.GetGPUVirtualAddress() };
+        let mut pending = None;
         let allocation = self.build(
             &device,
             D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
@@ -542,13 +548,17 @@ impl AccelerationDevice for Dx12Device {
             },
             None,
             None,
-            None,
+            self.3.active.get().then_some(&mut pending),
         )?;
-        // The synchronous TLAS fence also covers all earlier copies.
-        for blas in &geometry {
-            blas.0.pending.take();
+        if let Some((_, resources)) = &mut pending {
+            // The direct queue orders BLAS builds, TLAS build and ray queries.
+            // Retain the instance upload alongside scratch until its fence.
+            resources.push(Rc::new(upload));
+        } else {
+            for blas in &geometry {
+                blas.0.pending.take();
+            }
         }
-        let slot = self.0.slot()?;
         // SAFETY: DXR SRVs take a null resource and point directly to
         // the TLAS GPU address retained by this slot's owner.
         unsafe {
@@ -565,9 +575,10 @@ impl AccelerationDevice for Dx12Device {
             device.CreateShaderResourceView(None, Some(&desc), slot.cpu());
         }
         Ok(Dx12Tlas {
+            _build: pending.map(Rc::new),
             allocation,
-            slot,
-            _geometry: geometry,
+            slot: Rc::new(slot),
+            _geometry: Rc::new(geometry),
         })
     }
 }
@@ -618,6 +629,33 @@ fn dxr_stream_compaction_and_in_place_refits() -> Result<()> {
         device.trace_rays(&tlas, &storage, [1; 3])?;
         let result = device.queue().read_buffer(&storage)?;
         assert_eq!(&result[16..18], &[id, distance.to_bits()]);
+    }
+    // Drive the interactive path past its queue cap. Drop the caller's
+    // acceleration structures immediately, before any synchronous read.
+    crate::PresentDevice::begin_render(&device)?;
+    let mut outputs = Vec::new();
+    for id in 0..8 {
+        let tlas = device.build_tlas(&[Instance {
+            blas: &route,
+            id,
+            mask: 255,
+            transform: [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.]],
+        }])?;
+        let mut words = [0; 24];
+        words[1] = 1;
+        words[2] = 1;
+        words[14] = 1;
+        words[15] = 16;
+        words[22] = 1.0f32.to_bits();
+        words[23] = 10.0f32.to_bits();
+        let storage = device.create_buffer(BufferKind::Storage, &words)?;
+        device.trace_rays(&tlas, &storage, [1; 3])?;
+        outputs.push((storage, id));
+    }
+    drop(route);
+    for (storage, id) in outputs {
+        let result = device.queue().read_buffer(&storage)?;
+        assert_eq!(&result[16..18], &[id, 4.0f32.to_bits()]);
     }
     Ok(())
 }

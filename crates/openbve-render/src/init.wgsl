@@ -17,6 +17,13 @@ fn initialize(@builtin(global_invocation_id) id:vec3u) {
         let bin=data[base+3]+130*item;
         data[bin]=0u;
         data[bin+1]=0u;
+        // A page change can reuse frame storage with different offsets.
+        // Clear the entire previous depth range before early Hi-Z culling.
+        if data[base+11]==0 {
+            for(var p=item;p<data[1]*data[2];p+=data[base+15]){
+                data[data[4]+p]=0u;
+            }
+        }
     }
     if item>=data[3] || data[base+14]==0 {return;}
     let records=data[base+2];

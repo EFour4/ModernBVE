@@ -1,4 +1,5 @@
 mod hmi;
+mod trial;
 use crate::{
     desktop::{Output, View},
     safety::{Safety, brake_limit},
@@ -34,6 +35,7 @@ pub enum Action {
     RightDoors,
     Horn,
     OtherHorn(openbve_plugin_host::Horn),
+    ReleaseHorn(openbve_plugin_host::Horn),
     Wiper(i8),
     Scroll(i32),
     Move([i8; 3]),
@@ -91,6 +93,7 @@ pub struct Engine<'a> {
     label: String,
     max_speed: f64,
     beacons: u64,
+    trial: Option<trial::Run>,
 }
 
 impl Drop for Engine<'_> {
@@ -166,10 +169,20 @@ impl<'a> Engine<'a> {
             label,
             max_speed: 0.,
             beacons: 0,
+            trial: None,
         }
     }
     fn train(&self) -> Result<&Train> {
         self.world.train(self.id).context("missing player train")
+    }
+    pub fn frame_stats(&self) -> Result<(f64, f64, bool, u32)> {
+        let train = self.train()?;
+        Ok((
+            train.position(),
+            train.speed() * 3.6,
+            self.ui.waiting_for_scenery,
+            self.display.vendor_presents(),
+        ))
     }
     pub fn set_cab_view(&mut self, [yaw, pitch, zoom]: [f64; 3]) {
         self.pan = [yaw.to_radians(), pitch.to_radians()];
@@ -393,19 +406,27 @@ impl<'a> Engine<'a> {
                     t.open_doors(side);
                 }
             }
-            Key(_, _) | Horn | OtherHorn(_) => {
-                if !matches!(action, Key(_, _)) {
-                    self.audio.horn();
-                }
+            Key(code, pressed) => {
                 if let Some(plugin) = &mut self.plugin {
-                    plugin.events.push(match action {
-                        Key(code, true) => Event::KeyDown(code),
-                        Key(code, false) => Event::KeyUp(code),
-                        OtherHorn(which) => Event::HornBlow(which),
-                        _ => Event::HornBlow(openbve_plugin_host::Horn::Primary),
+                    plugin.events.push(if pressed {
+                        Event::KeyDown(code)
+                    } else {
+                        Event::KeyUp(code)
                     });
                 }
             }
+            Horn | OtherHorn(_) => {
+                let which = if let OtherHorn(which) = action {
+                    which
+                } else {
+                    openbve_plugin_host::Horn::Primary
+                };
+                self.audio.horn(which, true);
+                if let Some(plugin) = &mut self.plugin {
+                    plugin.events.push(Event::HornBlow(which));
+                }
+            }
+            ReleaseHorn(which) => self.audio.horn(which, false),
             _ => {
                 if self.automatic {
                     *c = self.actual;
@@ -448,6 +469,10 @@ impl<'a> Engine<'a> {
         Ok(())
     }
     fn tick(&mut self) -> Result<()> {
+        if let Some(mut run) = self.trial.take() {
+            run.drive(self)?;
+            self.trial = Some(run);
+        }
         self.world.set_driver(
             self.id,
             if self.automatic {
@@ -518,14 +543,47 @@ impl<'a> Engine<'a> {
         Ok(())
     }
     pub fn advance(&mut self, dt: f64) -> Result<()> {
+        self.display.begin_simulation()?;
         if self.ui.paused() {
             return Ok(());
         }
         self.ui.elapsed += dt;
-        self.remainder += dt * f64::from(HZ) * if self.ui.fast { self.time_factor } else { 1. };
+        let requested = if let Some(run) = &self.trial {
+            run.rate(self.train()?)
+        } else if self.ui.fast {
+            self.time_factor
+        } else {
+            1.
+        };
+        let coverage = self.display.coverage();
+        let factor = if let Some(page) = &coverage {
+            let train = self.train()?;
+            page.time_factor(train.position(), train.speed(), requested)
+        } else {
+            requested
+        };
+        self.ui.waiting_for_scenery = factor == 0.;
+        if let Some(run) = &mut self.trial {
+            run.factor = factor;
+        }
+        self.remainder += dt * f64::from(HZ) * factor;
         while self.remainder >= 1. {
             self.tick()?;
             self.remainder -= 1.;
+            if self.trial_finished() {
+                break;
+            }
+            // A user can configure up to 100x acceleration. Recheck within
+            // that frame so even a large timestep cannot cross the overlap.
+            if factor > 1.
+                && let Some(page) = &coverage
+            {
+                let train = self.train()?;
+                if page.time_factor(train.position(), train.speed(), factor) < factor {
+                    self.remainder = self.remainder.fract();
+                    break;
+                }
+            }
         }
         Ok(())
     }
@@ -652,6 +710,7 @@ impl<'a> Engine<'a> {
         }
         let mut covered = 0usize;
         let mut hud = Vec::new();
+        let profile = std::env::var_os("OPENBVE_PAGE_PROFILE").is_some();
         for frame in 1..=n {
             // Integer scheduling also supports display rates above the simulation rate.
             let target = u128::from(frame) * u128::from(HZ);
@@ -663,11 +722,18 @@ impl<'a> Engine<'a> {
             }
             self.ui.elapsed = frame as f64 / f64::from(hz);
             self.remainder = (target % u128::from(hz)) as f64 / f64::from(hz);
+            let start = profile.then(std::time::Instant::now);
             let view = self.view(if preview.is_some() && frame == n {
                 Output::Capture
             } else {
                 Output::Readback
             })?;
+            if let Some(start) = start {
+                eprintln!(
+                    "Frame {frame} render+readback {:.3} ms",
+                    start.elapsed().as_secs_f64() * 1000.
+                );
+            }
             covered += view.pixels.iter().filter(|&&p| p != 0x94c5ed).count();
             if frame == n {
                 if let Some(path) = dump {
@@ -754,6 +820,7 @@ impl Engine<'_> {
             self.world.jump(self.id, index)?
         };
         self.display.reposition();
+        self.audio.reset_announcements();
         self.actual = c;
         self.controls = c;
         self.automatic = false;
@@ -880,6 +947,10 @@ impl Engine<'_> {
                 ui.selected = (ui.selected + if key == PageDown { 8 } else { 1 }).min(max)
             }
             Enter | NumpadEnter => match (ui.menu, ui.selected) {
+                (Menu::Main, 0) => {
+                    ui.pause = false;
+                    ui.menu = Menu::Hidden;
+                }
                 (Menu::Main, 1) => {
                     ui.menu = Menu::Jump;
                     ui.selected = stations
@@ -909,6 +980,7 @@ impl Engine<'_> {
                 (Menu::Jump, 0) => ui.menu = Menu::Main,
                 (Menu::Jump, n) => {
                     if let Some(&station) = stations.get(n - 1) {
+                        ui.pause = false;
                         ui.menu = Menu::Hidden;
                         self.jump(station, false)?;
                     }

@@ -1,4 +1,5 @@
 //! One stereo block per simulation tick. Headless and desktop share this mixer.
+mod announcements;
 use anyhow::{Context, Result};
 use glam::DVec3;
 use openbve_audio::{
@@ -12,6 +13,7 @@ use openbve_formats::{
     vfs::AssetVfs,
 };
 use openbve_math::{TrackDistance, TrackFollower};
+use openbve_plugin_host::Horn;
 use openbve_sim::{HZ, STEP, Train};
 use std::{collections::BTreeMap, fs, path::Path};
 
@@ -81,6 +83,69 @@ impl AtsSound {
     }
 }
 
+// TrainManager/Train/Horn.cs. A legacy horn is a one-shot, except for
+// music which toggles on each press. Multipart horns sustain while held.
+struct HornSound {
+    kind: Horn,
+    radius: f64,
+    start: Option<Clip>,
+    sustain: Clip,
+    end: Option<Clip>,
+    held: bool,
+    voice: Option<VoiceId>,
+}
+
+impl HornSound {
+    fn multipart(&self) -> bool {
+        self.start.is_some() || self.end.is_some()
+    }
+
+    fn trigger(&mut self, mixer: &mut Mixer, pressed: bool) {
+        if self.held == pressed {
+            return;
+        }
+        self.held = pressed;
+        // tick() supplies the current car transform before the first render.
+        let play = |mixer: &mut Mixer, clip: &Clip, looping| {
+            mixer.play(
+                clip.clone(),
+                Emitter::default(),
+                Playback::default(),
+                looping,
+            )
+        };
+        if self.multipart() {
+            if let Some(id) = self.voice.take() {
+                mixer.stop(id);
+            }
+            let clip = if pressed { &self.start } else { &self.end };
+            self.voice = clip.as_ref().map(|clip| play(mixer, clip, false));
+        } else if pressed {
+            let toggle = self.kind == Horn::Music;
+            if toggle && let Some(id) = self.voice.take() {
+                mixer.stop(id);
+            } else {
+                self.voice = Some(play(mixer, &self.sustain, toggle));
+            }
+        }
+    }
+
+    fn update(&mut self, mixer: &mut Mixer, position: DVec3, velocity: DVec3) {
+        let emitter = Emitter {
+            position,
+            velocity,
+            radius: self.radius,
+        };
+        if let Some(id) = self.voice.filter(|&id| mixer.is_playing(id)) {
+            mixer.update(id, emitter, Playback::default());
+        } else if self.held && self.multipart() {
+            self.voice = Some(mixer.play(self.sustain.clone(), emitter, Playback::default(), true));
+        } else {
+            self.voice = None;
+        }
+    }
+}
+
 #[derive(Default)]
 struct RailSounds(Vec<(f64, i32, i32)>);
 impl RailSounds {
@@ -119,8 +184,8 @@ pub struct Soundscape {
     clips: SoundBank,
     cars: Vec<CarAudio>,
     rail: Option<RailSounds>,
-    horn: Option<(Clip, f64)>,
-    blow: bool,
+    pa: announcements::Announcements,
+    horns: Vec<HornSound>,
     ats: BTreeMap<usize, AtsSound>,
     commands: Option<[i32; 256]>,
     listener: Option<DVec3>,
@@ -138,8 +203,8 @@ impl Soundscape {
             clips: SoundBank::new(),
             cars: Vec::new(),
             rail: None,
-            horn: None,
-            blow: false,
+            pa: Default::default(),
+            horns: Vec::new(),
             ats: BTreeMap::new(),
             commands: None,
             listener: None,
@@ -178,7 +243,7 @@ impl Soundscape {
                 Clip::decode(bytes).with_context(|| format!("decoding {}", path.display()))?,
             ))
         };
-        use SoundGroup::{Ats, Flange, Horn, Motor, Run};
+        use SoundGroup::{Ats, Flange, Motor, Run};
         for group in [Run, Flange, Motor, Ats] {
             let Some(files) = cfg.files.get(&group) else {
                 continue;
@@ -210,8 +275,33 @@ impl Soundscape {
                 scene.clips.insert(sound, clip);
             }
         }
-        if let Some(name) = cfg.file(Horn, "primary") {
-            scene.horn = decode(name, true)?.map(|clip| (clip, cfg.radius(Horn, "primary")));
+        // SoundCfg.Bve4.cs:185-245 and SoundCfg.Bve2.cs:35-51.
+        let mut part = |key: &str| {
+            let name = cfg.file(SoundGroup::Horn, key)?;
+            match decode(name, true) {
+                Ok(clip) => clip,
+                Err(error) => {
+                    scene.report.warnings.push(format!("Horn {key}: {error:#}"));
+                    None
+                }
+            }
+        };
+        for (kind, key) in [
+            (Horn::Primary, "primary"),
+            (Horn::Secondary, "secondary"),
+            (Horn::Music, "music"),
+        ] {
+            if let Some(sustain) = part(key) {
+                scene.horns.push(HornSound {
+                    kind,
+                    radius: cfg.radius(SoundGroup::Horn, key),
+                    start: part(&format!("{key}start")),
+                    sustain,
+                    end: part(&format!("{key}end")),
+                    held: false,
+                    voice: None,
+                });
+            }
         }
         Ok(scene)
     }
@@ -223,8 +313,10 @@ impl Soundscape {
         }
     }
 
-    pub fn horn(&mut self) {
-        self.blow = true;
+    pub fn horn(&mut self, which: Horn, pressed: bool) {
+        if let Some(horn) = self.horns.iter_mut().find(|h| h.kind == which) {
+            horn.trigger(&mut self.mixer, pressed);
+        }
     }
     pub fn plugin(&mut self, sound: &[i32; 256]) {
         self.commands = Some(*sound);
@@ -248,6 +340,19 @@ impl Soundscape {
             let pose = t.render(CarIndex(i), 1.).context("missing audio car")?;
             let center = route.track.follow(pose.position, false)?;
             let velocity = center.orientation.direction * pose.speed;
+            if !self.pa.is_empty() {
+                self.pa.tick(
+                    &mut self.mixer,
+                    i,
+                    car.axle_offsets().map(|offset| pose.position.0 + offset),
+                    Emitter {
+                        position: center.position.0,
+                        velocity,
+                        radius: 15.,
+                    },
+                    t.speed(),
+                );
+            }
             if !self.clips.is_empty() {
                 let [rear, front] = car.axle_offsets();
                 let follow = |offset: f64| {
@@ -281,20 +386,9 @@ impl Soundscape {
             if spec.cab.car.0 == i {
                 let o = center.orientation;
                 ear.right = o.side;
-                if std::mem::take(&mut self.blow)
-                    && let Some((clip, radius)) = &self.horn
-                {
-                    let position = center.position.0 + o.direction * (0.5 * spec.car.length);
-                    self.mixer.play(
-                        clip.clone(),
-                        Emitter {
-                            position,
-                            velocity,
-                            radius: *radius,
-                        },
-                        Playback::default(),
-                        false,
-                    );
+                let position = center.position.0 + o.direction * (0.5 * spec.car.length);
+                for horn in &mut self.horns {
+                    horn.update(&mut self.mixer, position, velocity);
                 }
                 let p = spec.cab.position;
                 let emitter = Emitter {
@@ -370,8 +464,76 @@ mod tests {
         for key in [Sound::Run(1), Sound::Flange(2), Sound::Motor(3)] {
             assert!(scene.clips.contains_key(&key));
         }
-        assert!(scene.horn.is_some());
+        assert_eq!(scene.horns.len(), 1);
+        assert_eq!(scene.horns[0].kind, Horn::Primary);
         assert!(scene.ats.contains_key(&7));
+        Ok(())
+    }
+
+    #[test]
+    fn secondary_and_music_have_independent_voices_without_primary() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        fs::write(
+            folder.path().join("tone.wav"),
+            include_bytes!("../../openbve-audio/tests/fixtures/tone.wav"),
+        )?;
+        fs::write(folder.path().join("broken.wav"), b"not a wav")?;
+        fs::write(
+            folder.path().join("sound.cfg"),
+            "Version 1.0\n[Horn]\nPrimary=broken.wav\nSecondaryLoop=tone.wav\nMusic=tone.wav\n",
+        )?;
+        let mut scene = Soundscape::new(Some(folder.path()))?;
+        assert!(
+            scene
+                .report
+                .warnings
+                .iter()
+                .any(|s| s.contains("broken.wav"))
+        );
+        scene.horn(Horn::Primary, true);
+        assert_eq!(scene.mixer.voices(), 0);
+        scene.horn(Horn::Secondary, true);
+        scene.horn(Horn::Secondary, false);
+        assert_eq!(scene.mixer.voices(), 1); // one-shot survives key release
+        scene.horn(Horn::Music, true);
+        scene.horn(Horn::Music, true);
+        scene.horn(Horn::Music, false);
+        assert_eq!(scene.mixer.voices(), 2);
+        let mut block = [[0.; 2]; BLOCK];
+        for _ in 0..RATE as usize / BLOCK {
+            scene.mixer.render(Listener::default(), &mut block);
+        }
+        assert_eq!(scene.mixer.voices(), 1); // music loops after secondary expires
+        scene.horn(Horn::Music, true);
+        assert_eq!(scene.mixer.voices(), 0);
+        Ok(())
+    }
+
+    #[test]
+    fn multipart_horn_plays_start_sustain_and_release_in_order() -> Result<()> {
+        let mut mixer = Mixer::new(RATE)?;
+        let mut horn = HornSound {
+            kind: Horn::Secondary,
+            radius: 30.,
+            start: Some(Clip::mono(RATE, vec![0.125; BLOCK])?),
+            sustain: Clip::mono(RATE, vec![0.25; BLOCK])?,
+            end: Some(Clip::mono(RATE, vec![0.5; BLOCK])?),
+            held: false,
+            voice: None,
+        };
+        let mut block = [[0.; 2]; BLOCK];
+        let mut sample = |pressed| {
+            horn.trigger(&mut mixer, pressed);
+            horn.update(&mut mixer, DVec3::ZERO, DVec3::ZERO);
+            mixer.render(Listener::default(), &mut block);
+            block[0][0]
+        };
+        let attack = sample(true);
+        assert!(attack > 0.);
+        assert_eq!(sample(true), 2. * attack);
+        assert_eq!(sample(true), 2. * attack);
+        assert_eq!(sample(false), 4. * attack);
+        assert_eq!(sample(false), 0.);
         Ok(())
     }
 
@@ -399,8 +561,16 @@ mod tests {
     #[test]
     fn primary_horn_reaches_listener_at_rest() -> Result<()> {
         let mut scene = Soundscape::new(None)?;
-        scene.horn = Some((Clip::mono(RATE, vec![0.5; BLOCK])?, 5.));
-        scene.horn();
+        scene.horns.push(HornSound {
+            kind: Horn::Primary,
+            radius: 5.,
+            start: None,
+            sustain: Clip::mono(RATE, vec![0.5; BLOCK])?,
+            end: None,
+            held: false,
+            voice: None,
+        });
+        scene.horn(Horn::Primary, true);
         let route = openbve_formats::route::parse_route(
             &Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/sound.csv"),
             "With Track\n0,.Pitch 0\n200,.Pitch 0",

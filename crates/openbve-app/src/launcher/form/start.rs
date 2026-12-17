@@ -229,23 +229,7 @@ impl Form {
         let w = w - 16;
         let h = h - 6;
         let top = if p.tab == 0 {
-            let text = p
-                .dir
-                .display()
-                .to_string()
-                .replace('/', std::path::MAIN_SEPARATOR_STR);
-            sunken(ui, [x + 4, y + 27, w - 35, 23]);
-            let shift = (ui.width(&text, 12, false) - w + 44).max(0);
-            ui.push([x + 6, y + 27, w - 40, 23]);
-            ui.text(x + 8 - shift, y + 30, &text, 12, false, INK);
-            ui.pop();
-            self.widgets.button(
-                ui,
-                [x + w - 29, y + 27, 24, 23],
-                Hit::Up(index),
-                "↑",
-                p.dir != p.root,
-            );
+            self.location_bar(ui, index, [x + 4, y + 27, w - 9, 23]);
             y + 53
         } else {
             y + 26
@@ -253,7 +237,9 @@ impl Form {
         sunken(ui, [x + 3, top, w - 6, y + h - top - 3]);
         let top = top + 2;
         self.lists[index] = [x + 5, top, w - 10, y + h - top - 5];
-        self.scroll_list(index, 0);
+        if !self.panes[index].loading || self.panes[index].tab != 0 {
+            self.scroll_list(index, 0);
+        }
         let p = &self.panes[index];
         let visible = (self.lists[index][3] / ROW).max(1) as usize;
         let items = p.items();

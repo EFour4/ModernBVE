@@ -14,17 +14,21 @@ ModernBVE is an independent, native 64-bit Rust re-implementation of OpenBVE. It
 >
 > ModernBVE reads installed `UserData` and `LegacyContent` as read-only input. Keep the program, settings and captures outside those folders. ATS plugins run in a separate x86 process against temporary copies of the train. The process has your Windows account’s file permissions. Only run plugins you trust. Use `--no-plugins` to inspect an unfamiliar train.
 
-[Download beta 1](https://github.com/EFour4/ModernBVE/releases/tag/v1.14.1.4rs-beta.1) · [Release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
+[Download beta 2](https://github.com/EFour4/ModernBVE/releases/tag/v1.14.1.4rs-beta.2) · [Release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
 
 | Platform | Archive | Getting started |
 |---|---|---|
-| Windows x64 | [Windows ZIP](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.1/ModernBVE-v1.14.1.4rs-beta1-win64.zip) | [Start driving](#start-driving-on-windows) |
-| macOS Apple Silicon | [macOS ZIP](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.1/ModernBVE-v1.14.1.4rs-beta1-macos-arm64.zip) | Experimental. Install SDL2 and MoltenVK first. |
-| Linux x86_64 | [Linux tar.gz](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.1/ModernBVE-v1.14.1.4rs-beta1-linux-x86_64.tar.gz) | Experimental. Requires SDL2 and a Vulkan 1.3 driver. |
+| Windows x64 | [Windows ZIP](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.2/ModernBVE-v1.14.1.4rs-beta2-win64.zip) | [Start driving](#start-driving-on-windows) |
+| macOS Apple Silicon | [macOS ZIP](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.2/ModernBVE-v1.14.1.4rs-beta2-macos-arm64.zip) | Experimental. Install SDL2 and MoltenVK first. |
+| Linux x86_64 | [Linux tar.gz](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.2/ModernBVE-v1.14.1.4rs-beta2-linux-x86_64.tar.gz) | Experimental. Requires SDL2 and a Vulkan 1.3 driver. |
+
+![Tuen Ma Line view from an SP1900 with path tracing and DLSS Ray Reconstruction](https://raw.githubusercontent.com/EFour4/ModernBVE/v1.14.1.4rs-beta.2/docs/beta2/viaduct.jpg)
+
+*Beta 2 on the Tuen Ma Line, SP1900 ver2022. DX12, path tracing, DLSS Quality Ray Reconstruction and frame generation off. [More screenshots and fixes](RELEASE_NOTES.md). Community add-ons are separate downloads.*
 
 ## Start driving on Windows
 
-1. Download `ModernBVE-v1.14.1.4rs-beta1-win64.zip` and its `.sha256` file. Compare the checksum with `Get-FileHash .\ModernBVE-v1.14.1.4rs-beta1-win64.zip -Algorithm SHA256`. Extract the whole ZIP into a writable folder. Keep the DLLs, `worker` and `assets` beside `ModernBVE.exe`.
+1. Download `ModernBVE-v1.14.1.4rs-beta2-win64.zip` and its `.sha256` file. Compare the checksum with `Get-FileHash .\ModernBVE-v1.14.1.4rs-beta2-win64.zip -Algorithm SHA256`. Extract the whole ZIP into a writable folder. Keep the DLLs, `worker` and `assets` beside `ModernBVE.exe`.
 2. Use your own add-ons. ModernBVE looks for `Railway\Route`, `Railway\Object`, `Railway\Sound` and `Train` under `%APPDATA%\openBVE\LegacyContent`, then under `LegacyContent` beside the executable. To use another location, run the following in PowerShell from the extracted folder. Replace the example path with your existing content root.
 
    ```powershell
@@ -62,15 +66,48 @@ Quote the complete route and train arguments, including paths with spaces. Suppl
 .\ModernBVE.exe --backend dx11 --rt off --headless-frames 1 --dump-frame harbour.png
 ```
 
-- Select `--backend vulkan|dx12|dx11` and `--rt auto|on|off`. Use `auto` for hardware detection. DX11 always uses raster lighting. The last example uses the built-in Harbour test scene.
+- Select `--backend vulkan|dx12|dx11` and `--rt auto|on|off|path`. Use `auto` for hardware detection. DX11 always uses raster lighting. The last example uses the built-in Harbour test scene.
 - Use `--require-hardware-gpu` to reject software adapters and `--gpu-validation` to request installed debug layers. Set `$env:OPENBVE_LOAD_LOG='1'` to echo F9 messages to stderr. Redact personal paths before sharing logs.
 
 ## What the beta renders
 
 - Native swapchains, 32-bit mesh indices, double-precision world positions and camera-relative rendering tested at 150 km. Meshlets and two-phase reverse-Z Hi-Z culling reduce work along the corridor. Background RoutePage preparation, BC texture streaming and paced acceleration-structure builds keep nearby scenery resident.
 - On supported Vulkan and DX12 devices, inline RayQuery provides alpha-tested cutout shadows, ray-traced ambient occlusion, one-bounce diffuse global illumination (RTGI) and glossy reflections. SVGF denoises these signals. The deterministic raster path uses four shadow cascades, GTAO, screen-space reflections and tunnel probes.
-- Sixteen-phase jittered temporal anti-aliasing and weighted blended order-independent transparency for glass. This beta has no DLSS 4, NVIDIA Ray Reconstruction, FSR 3 or DLSS/FSR frame generation.
+- Experimental `--rt path` uses hardware ray queries on Vulkan or DX12. It keeps rasterized primary visibility, traces up to three 40 m diffuse segments with sunlight and emissive surfaces, and uses a single glossy reflection ray. Bounce textures are coarse proxies. Expect higher GPU cost, especially indoors.
+- Sixteen-phase jittered temporal anti-aliasing and weighted blended order-independent transparency for glass. Windows DX12 also supports optional reconstruction and frame generation.
 - Classic formMain layout, XLIFF language packs including en-US, zh-HK, zh-TW and ja-JP, interface.cfg HUD skins, F3 timetable views, embedded timetables and [Windscreen] weather and wipers. Localization and add-on compatibility are still evolving.
+
+### Experimental DX12 reconstruction and frame generation
+
+Native rendering and path tracing work offline with frame generation off. **Windows ZIP users** can close the simulator, review the licenses in `temporal`, then run the optional installer from the extracted directory. It downloads hash-checked NVIDIA Streamline and AMD FidelityFX files from the vendors' GitHub repositories. No compiler is needed.
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-temporal.ps1
+.\ModernBVE.exe --backend dx12 --rt path --upscaler dlss-rr --frame-generation off
+```
+
+Choose `dlaa-rr` for native resolution or `dlss-rr` for DLSS Quality. Both require a supported NVIDIA RTX GPU and an interactive DX12 driving window. [Ray Reconstruction](https://github.com/NVIDIA-RTX/Streamline/blob/main/docs/ProgrammingGuideDLSS_RR.md) replaces the built-in lighting denoiser and TAA. It works with either `--rt on` or `--rt path`. To return to the ordinary renderer, select `--upscaler native --frame-generation off --rt auto`.
+
+**Source builds** require MSVC x64 and the Windows SDK with DXC for the optional components. Review the [NVIDIA Streamline](https://github.com/NVIDIA-RTX/Streamline) and [AMD FidelityFX](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK) licenses. Run these commands at the repository root.
+
+```powershell
+cargo build --release -p openbve-app
+.\scripts\fetch-temporal.ps1
+.\scripts\build-temporal.ps1
+.\target\release\ModernBVE.exe --backend dx12 --rt on --upscaler dlss4 --frame-generation dlss
+```
+
+The fetch script verifies pinned SHA-256 hashes. The build script puts the optional DLLs and notices in `temporal\` beside the executable. Keep that folder together. The options apply to interactive driving. Choose a route and train in the launcher or pass them on the command line.
+
+| Option | Values |
+| --- | --- |
+| `--upscaler` | `native`, `dlss4` (also `dlss`, Quality preset K), `dlaa`, `dlss-rr`, `dlaa-rr`, `fsr3` (Quality), `fsr3-native` |
+| `--ray-reconstruction` | `on` with native/DLAA or DLSS, or `off` |
+| `--frame-generation` | `off`, `dlss`, `fsr3` |
+
+Open **Options → Quality and shadows** to select DX12 reconstruction and frame generation when the optional DLLs are installed. Quality modes render the scene at about two-thirds of the output width and height. DLAA and FSR native AA keep the original resolution. The HUD is composited at display resolution. Frame generation requests one intermediate frame per rendered frame and requires a compatible GPU and driver. Use the same vendor for both options, or pair generation with native rendering. Settings are stored as `upscaler` and `frameGeneration` under `[quality]` in `Settings/options.cfg`. An explicit reconstruction or generation switch overrides the saved pair.
+
+For performance measurements, enable `frameLog = true` under `[quality]` and `maximized = true` under `[display]`. F10 and `Settings/frames.csv` measure application frames. Additional generated frames do not advance train physics. The CSV records client pixels, frame intervals, track position, speed and scenery waits. The `vendor_presents` column reports DLSS-G's present count per frame, or zero when unavailable. Save a copy before starting another drive.
 
 ## Experimental macOS and Linux ports
 
@@ -80,8 +117,8 @@ Download the matching archive and its `.sha256` file into one folder. Run the fo
 
 ```sh
 brew install sdl2 molten-vk
-shasum -a 256 -c ModernBVE-v1.14.1.4rs-beta1-macos-arm64.zip.sha256
-ditto -x -k ModernBVE-v1.14.1.4rs-beta1-macos-arm64.zip .
+shasum -a 256 -c ModernBVE-v1.14.1.4rs-beta2-macos-arm64.zip.sha256
+ditto -x -k ModernBVE-v1.14.1.4rs-beta2-macos-arm64.zip .
 MODERNBVE_CONTENT="$HOME/LegacyContent" ./ModernBVE.app/Contents/MacOS/ModernBVE --backend vulkan --rt off
 ```
 
@@ -89,9 +126,9 @@ MODERNBVE_CONTENT="$HOME/LegacyContent" ./ModernBVE.app/Contents/MacOS/ModernBVE
 
 ```sh
 sudo apt install libsdl2-2.0-0 libvulkan1 fontconfig fonts-dejavu-core fonts-noto-cjk
-sha256sum -c ModernBVE-v1.14.1.4rs-beta1-linux-x86_64.tar.gz.sha256
-tar -xzf ModernBVE-v1.14.1.4rs-beta1-linux-x86_64.tar.gz
-MODERNBVE_CONTENT="$HOME/LegacyContent" ./ModernBVE-v1.14.1.4rs-beta1-linux-x86_64/ModernBVE --backend vulkan --rt off
+sha256sum -c ModernBVE-v1.14.1.4rs-beta2-linux-x86_64.tar.gz.sha256
+tar -xzf ModernBVE-v1.14.1.4rs-beta2-linux-x86_64.tar.gz
+MODERNBVE_CONTENT="$HOME/LegacyContent" ./ModernBVE-v1.14.1.4rs-beta2-linux-x86_64/ModernBVE --backend vulkan --rt off
 ```
 
 ### Build the experimental ports from source
@@ -118,8 +155,8 @@ bash scripts/package-macos.sh
 ```sh
 sudo apt install libsdl2-dev libvulkan1 fontconfig fonts-dejavu-core fonts-noto-cjk
 bash scripts/package-linux.sh
-tar -xzf "dist/ModernBVE-v1.14.1.4rs-beta1-linux-$(uname -m).tar.gz" -C dist
-"./dist/ModernBVE-v1.14.1.4rs-beta1-linux-$(uname -m)/ModernBVE" --backend vulkan --rt off
+tar -xzf "dist/ModernBVE-v1.14.1.4rs-beta2-linux-$(uname -m).tar.gz" -C dist
+"./dist/ModernBVE-v1.14.1.4rs-beta2-linux-$(uname -m)/ModernBVE" --backend vulkan --rt off
 ```
 
 Both ports use SDL2 audio and gamepads. Start with a train that works without plugins. The Windows x86 worker, managed ATS plugins and DirectX backends are unavailable. A train that depends on a Windows plugin can lose its cab displays, train protection or automatic driving. Check F9 for warnings.
@@ -139,7 +176,7 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\crates\openbve-plugin-
 .\target\release\ModernBVE.exe
 ```
 
-Use the full OpenBVE 1.14.1.4 API distribution with RouteManager2, TrainManager, LibRender2 and OpenTK beside the API. Omitting the entire `-Api` option builds a limited reference API for development. For the portable ZIP, run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Api 'D:\OpenBVE\OpenBveApi.dll'`. Packaging runs an offscreen DX12 smoke test.
+Use the full OpenBVE 1.14.1.4 API distribution with RouteManager2, TrainManager, LibRender2 and OpenTK beside the API. Omitting the entire `-Api` option builds a limited reference API for development. For the portable ZIP, first run `scripts/fetch-temporal.ps1` to obtain the pinned DX12 SDK files. Then run `powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\scripts\package-release.ps1 -Api 'D:\OpenBVE\OpenBveApi.dll'`. Packaging runs an offscreen DX12 smoke test.
 
 ```powershell
 cargo fmt --all -- --check

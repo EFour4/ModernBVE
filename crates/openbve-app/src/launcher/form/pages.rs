@@ -102,7 +102,7 @@ pub(super) fn fields() -> Vec<Setting> {
             "",
             "Graphics Backend",
             if cfg!(windows) {
-                "Vulkan 1.3|DirectX 12|DirectX 11"
+                "Vulkan 1.3|DirectX 12|DirectX 11|Auto"
             } else {
                 "Vulkan 1.3"
             },
@@ -114,7 +114,13 @@ pub(super) fn fields() -> Vec<Setting> {
             "GPU Adapter",
             "Auto|0|1|2|3|4|5|6|7",
         ),
-        ("quality", "Ray Tracing", "", "Ray Tracing", "Auto|On|Off"),
+        (
+            "quality",
+            "Ray Tracing",
+            "",
+            "Ray Tracing",
+            "Auto|On|Off|Path",
+        ),
         (
             "quality",
             "VRAM Budget",
@@ -281,14 +287,14 @@ pub(super) fn fields() -> Vec<Setting> {
             "display",
             "fullscreenWidth",
             "Fullscreen width",
-            "1024|1280|1366|1920|2560|3840",
+            "0|1024|1280|1366|1600|1920|2560|3840",
         ),
         (
             1,
             "display",
             "fullscreenHeight",
             "Fullscreen height",
-            "768|720|900|1080|1440|2160",
+            "0|768|720|900|1080|1440|2160",
         ),
         (1, "display", "fullscreenBits", "Color depth", "32|24|16"),
         (
@@ -565,6 +571,32 @@ pub(super) fn fields() -> Vec<Setting> {
             choices: choices.split('|').map(str::to_owned).collect(),
         });
     }
+    if cfg!(windows)
+        && (cfg!(test)
+            || std::env::current_exe().is_ok_and(|exe| {
+                exe.with_file_name("temporal")
+                    .join("ModernBVETemporal.dll")
+                    .is_file()
+            }))
+    {
+        for (key, caption, choices) in [
+            (
+                "upscaler",
+                "DX12 reconstruction",
+                "native|dlss4|dlaa|fsr3|fsr3-native|dlss-rr|dlaa-rr",
+            ),
+            ("frameGeneration", "DX12 frame generation", "off|dlss|fsr3"),
+        ] {
+            fields.push(Setting {
+                tab: 2,
+                section: "quality",
+                key,
+                translation: "",
+                caption,
+                choices: choices.split('|').map(str::to_owned).collect(),
+            });
+        }
+    }
     fields
 }
 
@@ -598,6 +630,71 @@ impl Form {
                             .set("display", "uiscalefactor", &legacy.to_string())?;
                     } else {
                         self.options.set(field.section, field.key, val)?;
+                        match field.key {
+                            "Ray Tracing" if val == "Off" => {
+                                match self.options.get("quality", "upscaler") {
+                                    Some("dlss-rr") => {
+                                        self.options.set("quality", "upscaler", "dlss4")?
+                                    }
+                                    Some("dlaa-rr") => {
+                                        self.options.set("quality", "upscaler", "dlaa")?
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            "Ray Tracing"
+                                if val == "Path"
+                                    && self.options.get("display", "Graphics Backend")
+                                        == Some("DirectX 11") =>
+                            {
+                                self.options
+                                    .set("display", "Graphics Backend", "DirectX 12")?;
+                            }
+                            "Graphics Backend" if val != "DirectX 12" => {
+                                if val == "DirectX 11"
+                                    && self.options.get("quality", "Ray Tracing") == Some("Path")
+                                {
+                                    self.options.set("quality", "Ray Tracing", "Auto")?;
+                                }
+                                self.options.set("quality", "upscaler", "native")?;
+                                self.options.set("quality", "frameGeneration", "off")?;
+                            }
+                            "upscaler" | "frameGeneration"
+                                if !matches!(val.as_str(), "native" | "off") =>
+                            {
+                                self.options
+                                    .set("display", "Graphics Backend", "DirectX 12")?;
+                                if val.ends_with("-rr")
+                                    && self.options.get("quality", "Ray Tracing") == Some("Off")
+                                {
+                                    self.options.set("quality", "Ray Tracing", "On")?;
+                                }
+                                let up =
+                                    self.options.get("quality", "upscaler").unwrap_or("native");
+                                let fg = self
+                                    .options
+                                    .get("quality", "frameGeneration")
+                                    .unwrap_or("off");
+                                if openbve_rhi::TemporalOptions::parse(up, fg).is_err() {
+                                    if field.key == "upscaler" {
+                                        self.options.set("quality", "frameGeneration", "off")?;
+                                    } else {
+                                        self.options.set("quality", "upscaler", "native")?;
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                        // A level picked directly on General must also select
+                        // its corresponding interpolation mode on Quality.
+                        if field.key == "anisotropicFilteringLevel" {
+                            let mode = if matches!(val.as_str(), "0" | "1") {
+                                "TrilinearMipmapped"
+                            } else {
+                                "AnisotropicFiltering"
+                            };
+                            self.options.set("quality", "interpolation", mode)?;
+                        }
                     }
                 }
             }
@@ -666,13 +763,18 @@ impl Form {
                 let value = self
                     .options
                     .get(f.section, f.key)
+                    .or((cfg!(windows) && f.key == "Graphics Backend").then_some("Auto"))
                     .or_else(|| f.choices.first().map(String::as_str))
                     .unwrap_or_default();
                 let scale;
                 let value = if f.key == "uiscalefactor" {
                     scale = crate::ui::ScaleChoice::read(&self.options).label();
                     &scale
-                } else if f.key == "VRAM Budget" && value == "0" {
+                } else if matches!(
+                    f.key,
+                    "VRAM Budget" | "fullscreenWidth" | "fullscreenHeight"
+                ) && value == "0"
+                {
                     "Auto"
                 } else if section == "language" {
                     &self.lang.name
@@ -713,7 +815,11 @@ impl Form {
                         )
                         .label();
                     &scale
-                } else if self.fields[index].key == "VRAM Budget" && value == "0" {
+                } else if matches!(
+                    self.fields[index].key,
+                    "VRAM Budget" | "fullscreenWidth" | "fullscreenHeight"
+                ) && value == "0"
+                {
                     "Auto"
                 } else {
                     value

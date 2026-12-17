@@ -1,5 +1,137 @@
 use super::*;
 
+fn settle_browser(form: &mut Form, ui: &mut Ui) -> Result<()> {
+    let start = std::time::Instant::now();
+    loop {
+        ui.begin([859, 661]);
+        form.draw(ui, 859, 661)?;
+        if !form.needs_poll() {
+            return Ok(());
+        }
+        anyhow::ensure!(start.elapsed().as_secs() < 10, "pending launcher scan");
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+}
+
+fn click_control(form: &mut Form, id: Hit) -> Result<()> {
+    let [x, y, w, h] = form
+        .widgets
+        .hits
+        .iter()
+        .find_map(|(r, h)| (*h == id).then_some(*r))
+        .context("missing browser button")?;
+    form.click(x + w / 2, y + h / 2, false);
+    Ok(())
+}
+
+#[test]
+fn navigate_outside_default_root_and_remember_independent_folders() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let mut form = Form::new(Options::default(), Controls::default())?;
+    let mut ui = Ui::new()?;
+    let mut saved = vec![];
+    for (i, label) in ["港鐵 Route", "電車 Train"].into_iter().enumerate() {
+        let root = temp.path().join(label);
+        let sub = root.join("Next folder");
+        fs::create_dir_all(&sub)?;
+        for n in 0..24 {
+            fs::create_dir_all(root.join(format!("Group {n}")))?;
+        }
+        form.panes[i].root = root.clone();
+        form.navigate(i, root.clone(), false);
+        settle_browser(&mut form, &mut ui)?;
+        assert_eq!(form.panes[i].rows[0].name, "..");
+        click_control(&mut form, Hit::Up(i))?;
+        settle_browser(&mut form, &mut ui)?;
+        assert_eq!(form.panes[i].dir, temp.path());
+        click_control(&mut form, Hit::Back(i))?;
+        settle_browser(&mut form, &mut ui)?;
+        assert_eq!(form.panes[i].dir, root);
+        form.panes[i].offset = 7;
+        click_control(&mut form, Hit::Location(i))?;
+        form.ime(&format!("\"{}\"", sub.display()), true);
+        form.key(KeyCode::Enter, "", 0);
+        assert!(form.action.is_none());
+        settle_browser(&mut form, &mut ui)?;
+        assert_eq!(form.panes[i].dir, sub);
+        form.key(KeyCode::ArrowLeft, "", 4);
+        settle_browser(&mut form, &mut ui)?;
+        assert_eq!(form.panes[i].offset, 7);
+        form.key(KeyCode::KeyL, "", 2);
+        form.key(KeyCode::KeyX, "missing", 0);
+        form.key(KeyCode::Enter, "", 0);
+        settle_browser(&mut form, &mut ui)?;
+        assert!(!form.panes[i].scan_error.is_empty());
+        form.key(KeyCode::Backspace, "", 0);
+        settle_browser(&mut form, &mut ui)?;
+        assert_eq!(form.panes[i].dir, root);
+        assert!(form.panes[i].scan_error.is_empty());
+        saved.push(root);
+    }
+    let reopened = Form::new(form.options.clone(), Controls::default())?;
+    assert_eq!(reopened.panes[0].dir, saved[0]);
+    assert_eq!(reopened.panes[1].dir, saved[1]);
+    Ok(())
+}
+
+#[test]
+fn path_editing_cancel_and_direct_selection_never_launch() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let train = temp.path().join("試驗列車 01");
+    fs::create_dir_all(&train)?;
+    fs::write(train.join("train.dat"), "")?;
+    let route = temp.path().join("Test line.csv");
+    fs::write(&route, "With Track\n0,.Curve 0\n100,.Curve 0\n")?;
+    let mut form = Form::new(Options::default(), Controls::default())?;
+    let mut ui = Ui::new()?;
+    form.key(KeyCode::KeyL, "", 2);
+    form.ime("discard", true);
+    form.key(KeyCode::Escape, "", 0);
+    assert!(form.address.is_none() && form.action.is_none());
+    form.key(KeyCode::KeyL, "", 2);
+    form.ime(&route.to_string_lossy(), true);
+    form.key(KeyCode::Enter, "", 0);
+    form.key(KeyCode::Tab, "", 0);
+    form.ime(&train.to_string_lossy(), true);
+    form.ime("列", true);
+    form.key(KeyCode::Backspace, "", 0);
+    form.key(KeyCode::NumpadEnter, "", 0);
+    settle_browser(&mut form, &mut ui)?;
+    assert!(form.action.is_none() && !form.default_train);
+    assert_eq!(form.panes[0].selected.as_ref(), Some(&route));
+    assert_eq!(form.panes[1].selected.as_ref(), Some(&train));
+    for p in &form.panes {
+        assert!(p.detail.is_some(), "{}", p.error);
+    }
+    form.key(KeyCode::KeyL, "", 2);
+    form.ime(&train.join("train.dat").to_string_lossy(), true);
+    form.key(KeyCode::Enter, "", 0);
+    settle_browser(&mut form, &mut ui)?;
+    assert_eq!(form.panes[1].selected.as_ref(), Some(&train));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn drive_root_parent_and_empty_address_show_local_drives() -> Result<()> {
+    let mut form = Form::new(Options::default(), Controls::default())?;
+    let mut ui = Ui::new()?;
+    let working = std::env::current_dir()?;
+    let drive = working.ancestors().last().context("Windows volume")?;
+    assert_eq!(browser::parent(drive), Some(PathBuf::new()));
+    form.key(KeyCode::KeyL, "", 2);
+    form.key(KeyCode::Delete, "", 0);
+    form.key(KeyCode::Enter, "", 0);
+    settle_browser(&mut form, &mut ui)?;
+    assert!(
+        form.panes[0]
+            .rows
+            .iter()
+            .any(|r| r.folder && r.path == drive)
+    );
+    Ok(())
+}
+
 #[test]
 fn scaled_display_menu_accepts_physical_clicks_and_keeps_legacy_factor() -> Result<()> {
     use crate::ui::ScaleChoice;
@@ -38,6 +170,41 @@ fn scaled_display_menu_accepts_physical_clicks_and_keeps_legacy_factor() -> Resu
         assert_eq!(form.options.get("display", "uiscalefactor"), Some("1"));
         draw(&mut form, &mut ui)?;
     }
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn temporal_choices_select_dx12_and_clear_incompatible_modes() -> Result<()> {
+    let mut form = Form::new(Options::default(), Controls::default())?;
+    let choose = |form: &mut Form, key: &str, choice| -> Result<()> {
+        let index = form
+            .fields
+            .iter()
+            .position(|field| field.key == key)
+            .context("missing option")?;
+        form.popup = Some(Hit::Setting(index));
+        form.choose(choice)
+    };
+    choose(&mut form, "upscaler", 1)?;
+    choose(&mut form, "frameGeneration", 1)?;
+    assert_eq!(
+        form.options.get("display", "Graphics Backend"),
+        Some("DirectX 12")
+    );
+    assert_eq!(form.options.get("quality", "upscaler"), Some("dlss4"));
+    choose(&mut form, "frameGeneration", 2)?;
+    assert_eq!(form.options.get("quality", "upscaler"), Some("native"));
+    choose(&mut form, "Ray Tracing", 2)?;
+    choose(&mut form, "upscaler", 6)?;
+    assert_eq!(form.options.get("quality", "Ray Tracing"), Some("On"));
+    assert_eq!(form.options.get("quality", "frameGeneration"), Some("off"));
+    choose(&mut form, "Ray Tracing", 3)?;
+    assert_eq!(form.options.get("quality", "upscaler"), Some("dlaa-rr"));
+    choose(&mut form, "Ray Tracing", 2)?;
+    assert_eq!(form.options.get("quality", "upscaler"), Some("dlaa"));
+    choose(&mut form, "Graphics Backend", 0)?;
+    assert_eq!(form.options.get("quality", "frameGeneration"), Some("off"));
     Ok(())
 }
 

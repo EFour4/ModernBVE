@@ -33,9 +33,7 @@ bool covered(uint id,uint primitive,float2 bary) {
     return t.z*(float(word(frame(2)+5*id+3)>>24)/255.)*mask>0.5;
 }
 
-uint3 trace(RaytracingAccelerationStructure scene, uint i) {
-    float4 a = asfloat(data.Load4(i));
-    float4 b = asfloat(data.Load4(i+16));
+uint4 trace(RaytracingAccelerationStructure scene, float4 a, float4 b, uint flags) {
     if (a.w>=0 && b.w>a.w && b.w<=1e30 && all(abs(a.xyz)<=1e30) && all(abs(b.xyz)<=1e30)) {
         RayDesc ray;
         ray.Origin = a.xyz;
@@ -43,17 +41,144 @@ uint3 trace(RaytracingAccelerationStructure scene, uint i) {
         ray.Direction = b.xyz;
         ray.TMax = b.w;
         RayQuery<RAY_FLAG_NONE> query;
-        query.TraceRayInline(scene, RAY_FLAG_NONE, 255, ray);
+        query.TraceRayInline(scene, flags, 255, ray);
         while (query.Proceed()) {
             if (query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE &&
                 covered(query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics())) {
                 query.CommitNonOpaqueTriangleHit();
             }
         }
-        if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT)
-            return uint3(query.CommittedInstanceID(), asuint(query.CommittedRayT()), query.CommittedPrimitiveIndex());
+        if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
+            uint2 bary=uint2(saturate(query.CommittedTriangleBarycentrics())*65535.+0.5);
+            return uint4(query.CommittedInstanceID(), asuint(query.CommittedRayT()), query.CommittedPrimitiveIndex(),bary.x|(bary.y<<16));
+        }
     }
-    return uint3(0xffffffffu, 0, 0);
+    return uint4(0xffffffffu, 0, 0, 0);
+}
+
+uint reflected(uint4 hit) {
+    uint id=hit.x;
+    if(id>=word(3)) return 0xffffffffu;
+    uint color=word(frame(2)+5*id+3)&0xffffffu;
+    uint m=frame(17)+10*id,flags=word(m+2),tile=flags>>8;
+    if(tile==0) return color;
+    float2 bary=float2(hit.w&65535,hit.w>>16)/65535.;
+    uint i=frame(1)+word(48+17*id+14)+3*hit.z;
+    float2 tc=uva(word(i)).xy*(1.-bary.x-bary.y)+uva(word(i+1)).xy*bary.x+uva(word(i+2)).xy*bary.y+asfloat(data.Load2(4*(m+3)));
+    uint2 xy=min(uint2(16.*float2((flags&1)?frac(tc.x):saturate(tc.x),(flags&2)?frac(tc.y):saturate(tc.y))),15u);
+    uint texel=word(frame(19)+(tile-1)*256+16*xy.y+xy.x);
+    uint3 shift=uint3(0,8,16);
+    uint3 rgb=(((color>>shift)&255)*((texel>>shift)&255))/255;
+    return rgb.x|(rgb.y<<8)|(rgb.z<<16);
+}
+
+// Match trace.wgsl. Generate the same two solar samples, cosine hemisphere
+// and glossy lobe at the point of use, so origins and directions stay local.
+float random01(uint k) {
+    uint v=k*747796405u+2891336453u;
+    v=((v>>((v>>28u)+4u))^v)*277803737u;
+    return float((v>>22u)^v)/4294967296.;
+}
+float3 disk(float3 n,uint k) {
+    float3 axis=abs(n.x)>0.8 ? float3(0,1,0) : float3(1,0,0);
+    float3 x=normalize(cross(axis,n));
+    float angle=6.2831853*random01(k);
+    return (cos(angle)*x+sin(angle)*cross(n,x))*sqrt(random01(k+1));
+}
+float3 load3f(uint i) {return asfloat(data.Load3(4*i));}
+float3 hitNormal(uint id,uint primitive,float3 d) {
+    uint i=frame(1)+word(48+17*id+14)+3*primitive;
+    uint v=frame(0);
+    float3 a=load3f(v+9*word(i)), b=load3f(v+9*word(i+1)), c=load3f(v+9*word(i+2));
+    uint m=word(frame(2)+5*id);
+    float3x3 axes=float3x3(load3f(m),load3f(m+4),load3f(m+8));
+    float3 n=normalize(cross(mul(b-a,axes),mul(c-a,axes)));
+    return dot(n,d)>0 ? -n : n;
+}
+uint shadow(RaytracingAccelerationStructure scene,float3 p,float3 sun) {
+    return trace(scene,float4(p,0.0001),float4(sun,1000.),RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH).x;
+}
+float3 rgb(uint c) {return float3((c>>uint3(0,8,16))&255u)/255.;}
+// Cosine-weighted Lambertian sampling cancels cos(theta)/pi against
+// its PDF. Accumulate scene-linear radiance, including sun visibility
+// at each intersection. The environment excludes the explicit solar disk.
+float3 diffusePath(RaytracingAccelerationStructure scene,float3 p,float3 d,float3 sun,uint seed,uint light) {
+    uint ambient=word(light+20);
+    float3 sky=ambient?rgb(ambient):float3(0.5,0.6,0.75);
+    float3 sunlight=ambient?rgb(word(light+21)):float3(0.75,0.75,0.75);
+    float3 throughput=1., radiance=0.;
+    [loop] for(uint j=0;j<3;j++) {
+        uint4 h=trace(scene,float4(p,0.0001),float4(d,40.),RAY_FLAG_NONE);
+        if(h.x>=word(3)) {
+            radiance+=throughput*pow(sky,2.2);
+            break;
+        }
+        float3 n=hitNormal(h.x,h.z,d);
+        p+=d*asfloat(h.y)+n*0.0005;
+        uint m=frame(17)+10*h.x;
+        float3 emit=(word(m+2)&4u)?float3(1,1,1):rgb(word(m+7));
+        throughput*=pow(rgb(reflected(h)),2.2);
+        radiance+=throughput*emit;
+        throughput*=1.-emit;
+        if(!any(throughput>0.)) break;
+        uint k=seed+6+j*4;
+        float3 l=normalize(sun+0.00465*disk(sun,k));
+        float cosine=saturate(dot(n,l));
+        if(cosine>0. && shadow(scene,p,l)==0xffffffffu)
+            radiance+=throughput*pow(sunlight,2.2)*cosine;
+        float3 xy=disk(n,k+2);
+        d=xy+n*sqrt(max(0.,1.-dot(xy,xy)));
+    }
+    return radiance;
+}
+void lighting(RaytracingAccelerationStructure scene,uint pixel,uint dst) {
+    const uint miss=0xffffffffu;
+    if (!word(frame(6)+pixel)) return;
+    uint light=frame(16), g=word(light+1)+8*pixel;
+    // The sky and fully emissive pixels have no diffuse response. Keep
+    // tracing black glossy surfaces, which can still reflect their surroundings.
+    float rough=asfloat(word(g+7));
+    if ((word(frame(4)+pixel)&0xffffffu)==0 && rough>=0.45) return;
+    bool path=word(light+22)!=0;
+    uint seed=(pixel*16+word(light+11))*(path?18:6);
+    float3 pos=load3f(g), n=load3f(g+4), sun=load3f(light+2);
+    float3 p=pos+n*0.0005;
+    uint center=miss, soft=miss;
+    if (dot(n,sun)>0.) {
+        center=shadow(scene,p,sun);
+        soft=shadow(scene,p,normalize(sun+0.00465*disk(sun,seed)));
+    }
+    data.Store2(dst,uint2(center,soft));
+    float3 xy=disk(n,seed+2);
+    float3 d=xy+n*sqrt(max(0.,1.-dot(xy,xy)));
+    if(path) {
+        data.Store3(dst+8,asuint(diffusePath(scene,p,d,sun,seed,light)));
+    } else {
+        uint4 hit=trace(scene,float4(p,0.0001),float4(d,40.),RAY_FLAG_NONE);
+        float lit=0.;
+        if (hit.x < word(3)) {
+            float3 normal=hitNormal(hit.x,hit.z,d);
+            float cosine=saturate(dot(normal,sun));
+            if (cosine>0.) {
+                float3 bounce=p+d*asfloat(hit.y)+normal*0.0005;
+                if (shadow(scene,bounce,sun)==miss) lit=cosine;
+            }
+        }
+        data.Store3(dst+8,uint3(reflected(hit),hit.y,asuint(lit)));
+    }
+    uint glossy=miss, distanceBits=0;
+    if (rough<0.45) {
+        float3 r=reflect(normalize(pos),n);
+        float3 lobe=normalize(r+rough*rough*disk(r,seed+4));
+        if (dot(lobe,n)>0.) {
+            uint4 h=trace(scene,float4(p,0.0001),float4(lobe,150.),RAY_FLAG_NONE);
+            glossy=reflected(h);
+            distanceBits=h.y;
+        }
+    }
+    data.Store(dst+20,glossy);
+    uint rr=word(light+18);
+    if(rr) data.Store(4*(rr+4*pixel+3),distanceBits);
 }
 
 [numthreads(8,8,1)]
@@ -63,11 +188,16 @@ void trace_main(uint3 id : SV_DispatchThreadID) {
     if (bytes < 64) return;
     uint w=data.Load(4), h=data.Load(8), count=data.Load(56), start=data.Load(60);
     if (id.x>=w || id.y>=h || count==0 || start<16 || start>=bytes/4) return;
-    if ((bytes/4-start)/8/count/w<h) return;
     RaytracingAccelerationStructure scene = ResourceDescriptorHeap[tlasIndex];
+    if (count==0x80000004u) {
+        if ((bytes/4-start)/6/w>=h && word(0)!=0 && frame(16)!=0)
+            lighting(scene,id.y*w+id.x,4*start+24*(id.y*w+id.x));
+        return;
+    }
+    if ((bytes/4-start)/8/count/w<h) return;
     uint base=4*start+32*count*(id.y*w+id.x);
     for (uint k=0; k<count; ++k) {
         uint i=base+k*32;
-        data.Store3(i, trace(scene,i));
+        data.Store3(i, trace(scene,asfloat(data.Load4(i)),asfloat(data.Load4(i+16)),RAY_FLAG_NONE).xyz);
     }
 }

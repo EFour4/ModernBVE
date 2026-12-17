@@ -223,7 +223,14 @@ impl Messages {
             }
         });
     }
-    pub(super) fn draw(&self, ui: &mut Ui, e: &HudElement, [w, h]: [i32; 2], capture: bool) -> i32 {
+    pub(super) fn draw(
+        &self,
+        ui: &mut Ui,
+        e: &HudElement,
+        [w, h]: [i32; 2],
+        capture: bool,
+        top: i32,
+    ) -> i32 {
         let size = match e.text_size {
             0 => 12,
             1 => 14,
@@ -245,7 +252,8 @@ impl Messages {
             let x = align(e.alignment[0], w - width)
                 + (e.position[0] + offset[0] + e.value[0] * i as f32 + e.text_position[0]).round()
                     as i32;
-            let y = align(e.alignment[1], h)
+            let y = top
+                + align(e.alignment[1], h)
                 + (e.position[1] + offset[1] + e.text_position[1]).round() as i32
                 - size / 2;
             let [r, g, b, a] = e.text_color;

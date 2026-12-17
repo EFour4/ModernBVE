@@ -134,9 +134,9 @@ fn bounds(mesh: &Meshlet, m: Mat4) -> Aabb32 {
 
 pub struct Readback {
     pub rgba: Vec<[u8; 4]>,
-    /// Four-sample resolve before temporal filtering.
+    /// Coverage resolve before temporal filtering.
     pub current: Vec<[u8; 4]>,
-    /// Conservative reversed depth (minimum over four samples).
+    /// Conservative reversed depth (minimum over all samples).
     pub depth: Vec<f32>,
     /// Pixel displacement to the previous frame, excluding jitter.
     pub motion: Vec<Vec2>,
@@ -146,15 +146,28 @@ pub struct Frame<D: Device> {
     pub buffer: D::Buffer,
     /// Packed RGBA8 word offset, top-left row first.
     pub color: u32,
+    /// Presentation source after optional native-resolution reconstruction.
+    pub output: u32,
     pub depth: u32,
     pub motion: u32,
     raw: u32,
     nearest: u32,
+    reset_history: bool,
     pub(crate) lighting: Option<LightingHistory>,
     view: View,
 }
 
 impl<D: Device> Frame<D> {
+    /// Pre-TAA color and nearest depth (word offsets), and pixel jitter.
+    pub fn temporal_input(&self) -> (u32, u32, [f32; 2]) {
+        (self.raw, self.nearest, self.view.jitter.to_array())
+    }
+
+    /// The previous frame is unavailable or invalid for this projection.
+    pub fn temporal_reset(&self) -> bool {
+        self.reset_history
+    }
+
     pub fn read(&self, device: &D) -> Result<Readback> {
         let data = device.queue().read_buffer(&self.buffer)?;
         let [w, h] = self.view.extent;
@@ -194,123 +207,45 @@ pub struct Renderer<D: Device> {
     init: D::Pipeline,
     bin_early: D::Pipeline,
     bin_late: D::Pipeline,
+    bin_wide: D::Pipeline,
     pub(crate) materials: Materials<D>,
     taa: D::Pipeline,
+    coverage_samples: u32,
+    output_words: u32,
     phase: u32,
     last: Option<Frame<D>>,
+    history_valid: bool,
     spare: Option<D::Buffer>,
+    candidates: Vec<Candidate>,
+    transforms: Vec<(Mat4, Mat4)>,
+    input_words: Vec<u32>,
     pub(crate) atlas: crate::ui::GpuAtlas<D>,
     pub(crate) presentation: Vec<u32>,
 }
 
-pub(crate) fn allocate(words: &mut u32, count: u32) -> Result<u32> {
-    let base = *words;
-    *words = base
-        .checked_add(count)
-        .filter(|n| *n <= u32::MAX / 4)
-        .ok_or(Invalid("storage size"))?;
-    Ok(base)
+/// CPU-only staging can overlap TLAS recording without sharing a device,
+/// command allocator, page handle or mutable animation state between threads.
+pub(crate) struct VisibilityJob {
+    view: View,
+    previous: View,
+    index_count: u32,
+    candidates: Vec<Candidate>,
+    transforms: Vec<(Mat4, Mat4)>,
+    input_words: Vec<u32>,
 }
-
-impl<D: Device> Renderer<D> {
-    pub fn new(device: &D) -> Result<Self> {
-        let compile =
-            |source: &str, entry: &str| device.create_compute_pipeline(Shader::new(source, entry));
-        let bins = include_str!("bin.wgsl");
-        Ok(Self {
-            culler: Culler::new(device)?,
-            spline: SplinePipeline::new(device)?,
-            init: compile(include_str!("init.wgsl"), "initialize")?,
-            bin_early: compile(bins, "early")?,
-            bin_late: compile(bins, "late")?,
-            materials: Materials::empty(),
-            taa: compile(include_str!("taa.wgsl"), "resolve")?,
-            last: None,
-            spare: None,
-            atlas: Default::default(),
-            presentation: Vec::new(),
-            phase: 0,
-        })
-    }
-    pub fn reset(&mut self) {
-        self.last = None;
-        self.spare = None;
-        self.phase = 0;
-    }
-
-    /// Replace the native image set, preserving the old set if upload fails.
-    pub fn set_textures(
-        &mut self,
-        device: &D,
-        images: Vec<openbve_formats::RawImageRgba8>,
-    ) -> Result<()> {
-        self.materials = Materials::upload(device, images)?;
-        self.reset();
-        Ok(())
-    }
-
-    /// Submit both visibility phases, four-sample coverage, weighted glass
-    /// compositing and temporal resolve without CPU visibility queries.
-    pub fn render(
-        &mut self,
-        device: &D,
-        camera: Camera,
-        atlas: &GpuAtlas<D>,
-        draws: &[Draw<'_>],
-        runs: &[SplineRun],
-        mips: &[&D::Buffer],
-    ) -> Result<&Frame<D>> {
-        self.render_frame(
-            device,
-            camera,
-            FrameScene {
-                atlas,
-                draws,
-                runs,
-                mips,
-            },
-            None,
-        )
-    }
-
-    pub(crate) fn render_frame(
-        &mut self,
-        device: &D,
-        camera: Camera,
-        scene: FrameScene<'_, D>,
-        lighting: Option<LightingPlan<'_, D>>,
-    ) -> Result<&Frame<D>> {
-        let FrameScene {
-            atlas,
-            draws,
-            runs,
-            mips,
-        } = scene;
-        let history = self
-            .last
-            .as_ref()
-            .filter(|h| h.view.extent == camera.extent);
-        let phase = if history.is_some() { self.phase } else { 0 };
-        let view = camera.view(phase)?;
-        let previous = history.map_or(view, |h| h.view);
-        let [w, h] = camera.extent;
-        let n = w * h;
-        let mut encoder = device.create_encoder();
-        if draws.len() > 65535 * 64 {
-            return Err(Invalid("meshlet count"));
-        }
-        let spline = if runs.is_empty() {
-            None
-        } else {
-            Some(
-                self.spline
-                    .dispatch(device, &mut encoder, view.origin, runs)?,
-            )
-        };
-        // Dispatch validates the aggregate instance count before summing.
-        let instances: u32 = runs.iter().map(|run| run.count).sum();
-        let mut candidates = Vec::with_capacity(draws.len());
-        let mut transforms = Vec::new();
+pub(crate) struct PreparedVisibility {
+    job: VisibilityJob,
+    layout: visibility::Layout,
+}
+impl VisibilityJob {
+    pub(crate) fn run(mut self, draws: &[Draw<'_>], instances: u32) -> Result<PreparedVisibility> {
+        let (view, previous) = (self.view, self.previous);
+        let candidates = &mut self.candidates;
+        let transforms = &mut self.transforms;
+        candidates.clear();
+        transforms.clear();
+        candidates.reserve(draws.len());
+        transforms.reserve(draws.len());
         for (i, draw) in draws.iter().enumerate() {
             let mesh = draw.meshlet;
             if mesh.index_count == 0
@@ -319,7 +254,7 @@ impl<D: Device> Renderer<D> {
                 || mesh
                     .first_index
                     .checked_add(mesh.index_count)
-                    .is_none_or(|end| end > atlas.indices.size_bytes() / 4)
+                    .is_none_or(|end| end > self.index_count)
             {
                 return Err(Invalid("meshlet index range"));
             }
@@ -343,10 +278,11 @@ impl<D: Device> Renderer<D> {
                 }
             };
             transforms.push((now, old));
+            let current = bounds(mesh, now);
             candidates.push(Candidate {
-                current: bounds(mesh, now),
+                current,
                 previous: if matches!(draw.placement, Placement::Spline(_)) {
-                    bounds(mesh, now)
+                    current
                 } else {
                     bounds(mesh, old)
                 },
@@ -359,12 +295,205 @@ impl<D: Device> Renderer<D> {
                 },
             });
         }
-        let (mut data, layout) =
-            visibility::header(&candidates, view.vp, previous.vp, camera.extent)?;
+        let (data, layout) = visibility::header(
+            candidates,
+            view.vp,
+            previous.vp,
+            view.extent,
+            std::mem::take(&mut self.input_words),
+        )?;
+        self.input_words = data;
+        Ok(PreparedVisibility { job: self, layout })
+    }
+}
+
+pub(crate) fn allocate(words: &mut u32, count: u32) -> Result<u32> {
+    let base = *words;
+    *words = base
+        .checked_add(count)
+        .filter(|n| *n <= u32::MAX / 4)
+        .ok_or(Invalid("storage size"))?;
+    Ok(base)
+}
+
+impl<D: Device> Renderer<D> {
+    pub fn new(device: &D) -> Result<Self> {
+        let compile =
+            |source: &str, entry: &str| device.create_compute_pipeline(Shader::new(source, entry));
+        let bins = include_str!("bin.wgsl");
+        Ok(Self {
+            culler: Culler::new(device)?,
+            spline: SplinePipeline::new(device)?,
+            init: compile(include_str!("init.wgsl"), "initialize")?,
+            bin_early: compile(bins, "early")?,
+            bin_late: compile(bins, "late")?,
+            bin_wide: compile(bins, "wide")?,
+            materials: Materials::empty(),
+            taa: compile(include_str!("taa.wgsl"), "resolve")?,
+            coverage_samples: 4,
+            output_words: 0,
+            last: None,
+            history_valid: false,
+            spare: None,
+            candidates: Vec::new(),
+            transforms: Vec::new(),
+            input_words: Vec::new(),
+            atlas: Default::default(),
+            presentation: Vec::new(),
+            phase: 0,
+        })
+    }
+    pub fn reset(&mut self) {
+        self.last = None;
+        self.spare = None;
+        self.invalidate_history();
+    }
+
+    /// Reserve space for a native resolution temporal resolve immediately
+    /// before the UI atlas in the presentation tail.
+    pub fn set_output_words(&mut self, words: u32) {
+        self.output_words = words;
+    }
+
+    /// Page-local IDs and transforms changed, but the ping-pong storage
+    /// can still be used once its depth history has been cleared.
+    pub(crate) fn invalidate_history(&mut self) {
+        self.history_valid = false;
+        self.phase = 0;
+    }
+
+    /// Set the number of spatial samples per pixel in both visibility passes.
+    pub fn set_coverage_samples(&mut self, count: u32) -> Result<()> {
+        if !matches!(count, 1 | 2 | 4 | 8) {
+            return Err(Invalid("coverage sample count"));
+        }
+        if count != self.coverage_samples {
+            self.coverage_samples = count;
+            self.reset();
+        }
+        Ok(())
+    }
+
+    /// Replace the native image set, preserving the old set if upload fails.
+    pub fn set_textures(
+        &mut self,
+        device: &D,
+        images: Vec<openbve_formats::RawImageRgba8>,
+    ) -> Result<()> {
+        self.materials = Materials::upload(device, images)?;
+        self.reset();
+        Ok(())
+    }
+
+    /// Submit both visibility phases, per-sample coverage, weighted glass
+    /// compositing and temporal resolve without CPU visibility queries.
+    pub fn render(
+        &mut self,
+        device: &D,
+        camera: Camera,
+        atlas: &GpuAtlas<D>,
+        draws: &[Draw<'_>],
+        runs: &[SplineRun],
+        mips: &[&D::Buffer],
+    ) -> Result<&Frame<D>> {
+        self.render_frame(
+            device,
+            camera,
+            FrameScene {
+                prepared: None,
+                atlas,
+                draws,
+                runs,
+                mips,
+            },
+            None,
+        )
+    }
+
+    pub(crate) fn visibility_job(
+        &mut self,
+        camera: Camera,
+        index_count: u32,
+    ) -> Result<VisibilityJob> {
+        let history = self
+            .last
+            .as_ref()
+            .filter(|h| self.history_valid && h.view.extent == camera.extent);
+        let view = camera.view(if history.is_some() { self.phase } else { 0 })?;
+        Ok(VisibilityJob {
+            view,
+            previous: history.map_or(view, |h| h.view),
+            index_count,
+            candidates: std::mem::take(&mut self.candidates),
+            transforms: std::mem::take(&mut self.transforms),
+            input_words: std::mem::take(&mut self.input_words),
+        })
+    }
+
+    pub(crate) fn render_frame(
+        &mut self,
+        device: &D,
+        camera: Camera,
+        scene: FrameScene<'_, D>,
+        lighting: Option<LightingPlan<'_, D>>,
+    ) -> Result<&Frame<D>> {
+        let FrameScene {
+            prepared,
+            atlas,
+            draws,
+            runs,
+            mips,
+        } = scene;
+        let mut encoder = device.create_encoder();
+        if draws.len() > 65535 * 64 {
+            return Err(Invalid("meshlet count"));
+        }
+        let spline = if runs.is_empty() {
+            None
+        } else {
+            Some(self.spline.dispatch(
+                device,
+                &mut encoder,
+                FloatingOrigin::new(camera.eye.position),
+                runs,
+            )?)
+        };
+        // Dispatch validates the aggregate instance count before summing.
+        let instances: u32 = runs.iter().map(|run| run.count).sum();
+        let PreparedVisibility { job, layout } = match prepared {
+            Some(done) => done,
+            None => self
+                .visibility_job(camera, atlas.indices.size_bytes() / 4)?
+                .run(draws, instances)?,
+        };
+        let history = self
+            .last
+            .as_ref()
+            .filter(|h| self.history_valid && h.view.extent == camera.extent);
+        let phase = if history.is_some() { self.phase } else { 0 };
+        let (view, previous) = (job.view, job.previous);
+        let [w, h] = camera.extent;
+        let n = w * h;
+        self.candidates = job.candidates;
+        self.transforms = job.transforms;
+        let transforms = &self.transforms;
+        let mut data = job.input_words;
         let mut words = layout.words;
         let base = data.len();
-        const FRAME_WORDS: u32 = 22;
+        const FRAME_WORDS: u32 = 28;
+        // Reserve the common case in one growth. Visibility produces a
+        // tightly sized header, then draw records, two transforms per draw
+        // and lighting data would otherwise repeatedly copy that header.
+        let extra = FRAME_WORDS as usize + draws.len() * (5 + MATERIAL_WORDS + 32);
+        let light = if lighting.is_some() {
+            32 + draws.len()
+        } else {
+            0
+        };
+        data.try_reserve(extra + light)
+            .map_err(|_| Invalid("frame input allocation"))?;
         data.resize(base + FRAME_WORDS as usize, 0);
+        data[base + 22] = self.coverage_samples;
         allocate(&mut words, FRAME_WORDS)?;
         let mut copies = Vec::new();
         let mut reserve = |buf, count: u32| {
@@ -396,16 +525,31 @@ impl<D: Device> Renderer<D> {
         data[base + 17] = allocate(&mut words, (draws.len() * MATERIAL_WORDS) as u32)?;
         let materials = data.len();
         data.resize(materials + draws.len() * MATERIAL_WORDS, 0);
-        for (i, (draw, (now, old))) in draws.iter().zip(transforms).enumerate() {
-            let matrix = if let Placement::Spline(id) = draw.placement {
-                spline_base + id * 16
+        let mut last_matrices = None;
+        for (i, (draw, &(now, old))) in draws.iter().zip(transforms.iter()).enumerate() {
+            // Adjacent parts of an object share both rigid transforms.
+            // Keep the meshlet and material IDs separate for cutout queries.
+            let (matrix, old_offset) = if let Some((a, b, offsets)) = last_matrices
+                && !matches!(draw.placement, Placement::Spline(_))
+                && now == a
+                && old == b
+            {
+                offsets
             } else {
-                let offset = allocate(&mut words, 16)?;
-                data.extend(now.to_cols_array().map(f32::to_bits));
-                offset
+                let matrix = if let Placement::Spline(id) = draw.placement {
+                    spline_base + id * 16
+                } else {
+                    let offset = allocate(&mut words, 16)?;
+                    data.extend(now.to_cols_array().map(f32::to_bits));
+                    offset
+                };
+                let old_offset = allocate(&mut words, 16)?;
+                data.extend(old.to_cols_array().map(f32::to_bits));
+                let offsets = (matrix, old_offset);
+                last_matrices = (!matches!(draw.placement, Placement::Spline(_)))
+                    .then_some((now, old, offsets));
+                offsets
             };
-            let old_offset = allocate(&mut words, 16)?;
-            data.extend(old.to_cols_array().map(f32::to_bits));
             let mip = match draw.mip {
                 Some(k) => *offsets.get(k).ok_or(Invalid("mip index"))?,
                 None => 0,
@@ -422,15 +566,33 @@ impl<D: Device> Renderer<D> {
                 mip,
             ]);
         }
-        // Per 16x16 tile: count, overflow list head and 128 packed keys.
+        // One tile per raster workgroup. Distant track details should
+        // not make three neighbouring workgroups scan the same list.
         // The shared spill pool lets a dense station or cab consume spare
         // capacity from sky tiles. Bound extra frame storage to 16 MiB.
-        let tile_count = w.div_ceil(16) * h.div_ceil(16);
+        let tile_count = w.div_ceil(8) * h.div_ceil(8);
         let tiles = allocate(&mut words, tile_count * 130)?;
         let triangles: u32 = draws.iter().map(|d| d.meshlet.index_count / 3).sum();
-        let spill_entries = (triangles.saturating_sub(128).min(1024) * tile_count).min(1 << 21);
+        let spill_entries = triangles
+            .saturating_sub(128)
+            .min(1024)
+            .saturating_mul(tile_count)
+            .min(1 << 21);
         data[base + 20] = allocate(&mut words, spill_entries * 2)?;
         data[base + 21] = words;
+        // One 64-byte clip record per binned triangle, shared by every
+        // covered tile and both passes. Fall back to transforming in the
+        // rasterizer once 8 MiB of records have been used.
+        data[base + 23] = allocate(&mut words, triangles.min(1 << 17) * 16)?;
+        data[base + 24] = words;
+        // Each visible triangle enqueues at most once per phase. The two
+        // phases reuse scratch space, with independent counters at 26, 27.
+        let wide_groups = if tile_count > 64 {
+            triangles.min(4096)
+        } else {
+            0
+        };
+        data[base + 25] = allocate(&mut words, wide_groups * 16)?;
         let raw = allocate(&mut words, n)?;
         let motion = allocate(&mut words, n * 2)?;
         let nearest = allocate(&mut words, n)?;
@@ -473,11 +635,15 @@ impl<D: Device> Renderer<D> {
         // Reserve the tail of the actual allocation, even when reusing
         // a larger spare. A fullscreen fragment shader can address this
         // metadata and the resolved image without copying the image.
+        let mut output = color;
         let tail = if self.presentation.is_empty() {
             0
         } else {
             let count = u32::try_from(self.presentation.len() + 1)
                 .map_err(|_| Invalid("presentation metadata"))?;
+            if self.output_words != 0 {
+                output = allocate(&mut words, self.output_words)?;
+            }
             allocate(&mut words, count)?;
             allocate(&mut words, self.atlas.len_words())?;
             count
@@ -485,19 +651,22 @@ impl<D: Device> Renderer<D> {
         // Ping-pong storage retains the previous image until all three
         // history copies finish. Upload only transforms and draw metadata.
         let buffer = match self.spare.take() {
-            Some(buf) if history.is_some() && buf.size_bytes() / 4 >= words => buf,
+            Some(buf) if buf.size_bytes() / 4 >= words => buf,
             _ => {
-                let mut zeros = Vec::new();
-                zeros
-                    .try_reserve_exact(words as usize)
-                    .map_err(|_| Invalid("frame allocation"))?;
-                zeros.resize(words as usize, 0);
-                device.create_buffer(BufferKind::Storage, &zeros)?
+                // Desktop HUD text and cab draws vary frame to frame. Leave
+                // room for them instead of replacing a multi-MiB buffer when
+                // a glyph or draw is added. Metadata stays at the actual end.
+                let words = if tail != 0 {
+                    (words + 2 * 1024 * 1024).min(u32::MAX / 4)
+                } else {
+                    words
+                };
+                device.create_zeroed_storage(words)?
             }
         };
         let input = device.create_buffer(BufferKind::Storage, &data)?;
         if tail != 0 {
-            self.presentation.push(color);
+            self.presentation.push(output);
             let metadata = device.create_buffer(BufferKind::Storage, &self.presentation)?;
             self.presentation.clear();
             self.atlas.copy(
@@ -552,33 +721,50 @@ impl<D: Device> Renderer<D> {
             [bins[0].max(tile_count.div_ceil(64)), 1, 1],
         )?;
         self.culler.early(&mut encoder, &buffer, &layout)?;
-        encoder.dispatch(&self.bin_early, &buffer, bins)?;
+        let count = (draws.len() as u32).max(1);
+        let meshlets = [count.min(65535), count.div_ceil(65535), 1];
+        encoder.dispatch(&self.bin_early, &buffer, meshlets)?;
+        if wide_groups != 0 {
+            encoder.dispatch(&self.bin_wide, &buffer, [wide_groups, 1, 1])?;
+        }
         let raster = self.materials.pipeline(device)?;
         encoder.dispatch(raster, &buffer, groups)?;
         self.culler.late(&mut encoder, &buffer, &layout)?;
-        encoder.dispatch(&self.bin_late, &buffer, bins)?;
+        encoder.dispatch(&self.bin_late, &buffer, meshlets)?;
+        if wide_groups != 0 {
+            encoder.dispatch(&self.bin_wide, &buffer, [wide_groups, 1, 1])?;
+        }
         encoder.dispatch(raster, &buffer, groups)?;
+        let rr = lighting.as_ref().is_some_and(|plan| plan.rr);
         if let Some(plan) = lighting {
             encoder = plan.execute(device, encoder, &buffer, groups, bins[0])?;
         }
-        encoder.dispatch(&self.taa, &buffer, groups)?;
+        if !rr {
+            encoder.dispatch(&self.taa, &buffer, groups)?;
+        }
         device.queue().submit(encoder)?;
+        self.input_words = data;
         self.phase = (phase + 1) % 16;
+        let reset_history = history.is_none();
+        self.history_valid = true;
         self.spare = self.last.take().map(|frame| frame.buffer);
         Ok(self.last.insert(Frame {
             buffer,
             raw,
             color,
+            output,
             view,
             depth: layout.current_depth,
             motion,
             nearest,
+            reset_history,
             lighting: lit.and_then(|l| l.history),
         }))
     }
 }
 
 pub(crate) struct FrameScene<'a, D: Device> {
+    pub prepared: Option<PreparedVisibility>,
     pub atlas: &'a GpuAtlas<D>,
     pub draws: &'a [Draw<'a>],
     pub runs: &'a [SplineRun],

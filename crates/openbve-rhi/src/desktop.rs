@@ -2,6 +2,15 @@
 use crate::{Result, RhiError};
 use windows::Win32::{Media::Audio::*, System::Com::*};
 
+/// Enumerate mounted drive letters without opening removable or network volumes.
+pub fn drive_roots() -> impl Iterator<Item = std::path::PathBuf> {
+    // SAFETY: GetLogicalDrives takes no pointers or handles and returns a bit mask.
+    let mask = unsafe { windows::Win32::Storage::FileSystem::GetLogicalDrives() };
+    (b'A'..=b'Z')
+        .filter(move |letter| mask & (1 << (letter - b'A')) != 0)
+        .map(|letter| std::path::PathBuf::from(format!("{}:\\", char::from(letter))))
+}
+
 /// A successful CoInitializeEx call must be balanced on the original thread.
 struct Apartment(std::marker::PhantomData<std::rc::Rc<()>>);
 

@@ -61,7 +61,7 @@ pub enum TextureOverride {
     Timetable,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ObjectBlock {
     pub position: DVec3,
     /// Null or blank slots are transparent states. Never compact the list.

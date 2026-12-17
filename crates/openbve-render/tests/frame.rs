@@ -27,6 +27,19 @@ fn scene<D: Device>(device: D) -> Result<()> {
         indices: vec![0, 1, 2, 2, 3, 0],
         ..Default::default()
     })?;
+    // TML tunnel objects include quads welded down to a single point.
+    // Use non-binary fractions so fused edge products can leave residues.
+    let collapsed = meshes.insert(&StaticMesh32 {
+        vertices: vec![
+            MeshVertex {
+                position: DVec3::new(0.137, -0.219, 0.),
+                ..Default::default()
+            };
+            4
+        ],
+        indices: vec![0, 1, 2, 2, 3, 0],
+        ..Default::default()
+    })?;
     let atlas = meshes.upload(&device)?;
     let meshlet = &batches[0].lods[0].meshlets[0];
     let camera = Camera {
@@ -45,7 +58,45 @@ fn scene<D: Device>(device: D) -> Result<()> {
     };
     let red = draw(0., 0.8, Surface::Opaque, [255, 0, 0, 255]);
     let blue = draw(0., 0.4, Surface::Opaque, [0, 0, 255, 255]);
+    // The two triangles cross more than 64 tiles each. Verify every
+    // interior pixel, including the shared edge and partial workgroups.
+    let large = Camera {
+        extent: [193, 181],
+        ..camera
+    };
+    for draws in [&[blue, red][..], &[blue][..]] {
+        let f = renderer.render(&device, large, &atlas, draws, &[], &[])?;
+        let words = device.queue().read_buffer(&f.buffer)?;
+        let base = words[0] as usize;
+        assert!(words[base + 26] + words[base + 27] >= 2);
+        let image = f.read(&device)?;
+        let expected = if draws.len() == 2 {
+            [255, 0, 0, 255]
+        } else {
+            [0, 0, 255, 255]
+        };
+        for y in 21..160 {
+            assert!(
+                image.current[y * 193 + 22..y * 193 + 171]
+                    .iter()
+                    .all(|&pixel| pixel == expected)
+            );
+        }
+        assert_eq!(image.current[0], [0; 4]);
+    }
+    renderer.reset();
     let p = 16 * 32 + 16;
+    let point = Draw {
+        meshlet: &collapsed[0].lods[0].meshlets[0],
+        ..red
+    };
+    let empty = renderer.render(&device, camera, &atlas, &[point], &[], &[])?;
+    let words = device.queue().read_buffer(&empty.buffer)?;
+    let base = words[0] as usize;
+    let bins = words[base + 3] as usize;
+    assert!((0..words[base + 15] as usize).all(|i| words[bins + 130 * i] == 0));
+    assert!(empty.read(&device)?.current.iter().all(|&p| p == [0; 4]));
+    renderer.reset();
     // BaseRenderer.cs 2153-2155 subtracts the eye in double precision.
     // Depth ties replace (Lequal in GL, GreaterEqual here).
     let render = |r: &mut Renderer<D>, draws: &[Draw<'_>]| -> Result<Readback> {
@@ -85,6 +136,20 @@ fn scene<D: Device>(device: D) -> Result<()> {
     let frame = render(&mut renderer, &[half])?;
     assert!((127..=128).contains(&frame.rgba[p][0]));
     assert_eq!(frame.depth[p], 0.0);
+    // Screen.cs passes the selected sample count to GraphicsMode. Check
+    // quantized coverage before TAA so history cannot hide a stale count.
+    let cutout = draw(0., 0.6, Surface::Cutout, [255, 255, 255, 100]);
+    for (samples, expected) in [(1, 0), (2, 128), (4, 128), (8, 96)] {
+        renderer.set_coverage_samples(samples)?;
+        let frame = render(&mut renderer, &[cutout])?;
+        assert!(
+            frame.current[p][0].abs_diff(expected) <= 1,
+            "{samples}x: {:?}",
+            frame.current[p]
+        );
+    }
+    assert!(renderer.set_coverage_samples(3).is_err());
+    renderer.set_coverage_samples(4)?;
     // OpenBVE/Graphics/NewRenderer.cs 234-249. Blended faces test depth
     // but never occlude geometry. WBOIT revealage = (1 - alpha)^2.
     let a = draw(0., 0.8, Surface::Glass, [255, 0, 0, 128]);
@@ -155,6 +220,61 @@ fn scene<D: Device>(device: D) -> Result<()> {
         assert_eq!([6, 7].map(|phase| words[words[phase] as usize + 1]), counts);
         assert_eq!(words[frame.color as usize + p].to_le_bytes(), expected);
     }
+    // At 1x, reuse the early depth winner even when the tile spills.
+    // The previous cover hides the blue draw, but the early red draws
+    // moved back, revealing it. An early glass pane remains in front.
+    renderer.set_coverage_samples(1)?;
+    let hidden = renderer.render(&device, perspective, &atlas, &[cover], &[], &[])?;
+    assert!(hidden.temporal_reset());
+    assert_eq!(hidden.output, hidden.color);
+    let early = Draw {
+        placement: Placement::Moving {
+            previous: pose(0., 0.5),
+            current: pose(0., 4.),
+        },
+        ..red
+    };
+    let pane = Draw {
+        placement: Placement::Moving {
+            previous: pose(0., 0.5),
+            current: pose(0., 1.),
+        },
+        ..b
+    };
+    let mut revealed = vec![early; 130];
+    revealed.push(pane);
+    revealed.push(Draw {
+        placement: Placement::Fixed(pose(0., 2.)),
+        ..blue
+    });
+    let frame = renderer.render(&device, perspective, &atlas, &revealed, &[], &[])?;
+    assert!(!frame.temporal_reset());
+    let words = device.queue().read_buffer(&frame.buffer)?;
+    assert_eq!(words[words[6] as usize + 131 * 5 + 1], 0);
+    assert_eq!(words[words[7] as usize + 131 * 5 + 1], 1);
+    let (raw, nearest, _) = frame.temporal_input();
+    let [r, g, b, a] = words[raw as usize + p].to_le_bytes();
+    assert_eq!([r, a], [0, 255]);
+    assert!(g.abs_diff(128) <= 1 && b.abs_diff(127) <= 1);
+    assert!(
+        f32::from_bits(words[nearest as usize + p])
+            > f32::from_bits(words[frame.depth as usize + p])
+    );
+    // A single tile can spill 1024 keys. After exhausting it, the
+    // unbinned fallback must still reject collapsed faces and break ties
+    // in input order, without replaying a partial early visibility list.
+    let mut crowded = vec![red; 600];
+    crowded.extend([green, point]);
+    let tiny = Camera {
+        extent: [1, 1],
+        ..camera
+    };
+    let frame = renderer.render(&device, tiny, &atlas, &crowded, &[], &[])?;
+    let words = device.queue().read_buffer(&frame.buffer)?;
+    let tiles = words[words[0] as usize + 3] as usize;
+    assert_ne!(words[tiles] & 0x8000_0000, 0);
+    assert_eq!(words[frame.color as usize].to_le_bytes(), green.color);
+    renderer.set_coverage_samples(4)?;
     // Exceed the 128-triangle tile budget. Replacement at equal depth
     // must still select the last input, regardless of atomic bin order.
     renderer.reset();

@@ -479,3 +479,11 @@ Workspace fmt check, all-target/all-feature check, strict Clippy and tests exite
 
 - Linux Wayland/X11 Vulkan and macOS MoltenVK share the launcher, driving window, SDL2 audio and controller input. The Windows ATS worker is unavailable on these platforms.
 - Windows format, check, Clippy and workspace tests passed with **374 passed, 0 failed, 0 ignored**. Linux x64 and Apple Silicon cross-target Clippy passed. Native macOS and Linux gameplay, drivers and packaging remain untested.
+
+## ModernBVE v1.14.1.4rs beta 2
+
+- Editable formMain folder navigation and logo alpha, preserved cab damping on page changes, paced DX12 streaming and RouteManager2/Events/Sound.cs track announcements.
+- Experimental Vulkan/DX12 hybrid path tracing. Optional Windows DX12 reconstruction and frame generation via the temporal bridge. The ZIP includes install-temporal.ps1 for pinned vendor runtimes.
+- Windows format, check, strict Clippy and workspace tests passed (418 passed, 0 failed, 0 ignored). Linux x64 and Apple Silicon cross-target Clippy passed. Unix gameplay remains untested.
+- RTX 5070 Ti DX12 validation exercised DLSS Quality Ray Reconstruction and resizing. TMLDN SP1900 ver2022 test reached 5,348 m with SelTrac at 0x6C900000, the 2,200 m PA cue and no reported scenery waits. See docs/beta2 and RELEASE_NOTES.md for captures and limits.
+- Windows portable package passed version and DX12 offscreen smoke tests.

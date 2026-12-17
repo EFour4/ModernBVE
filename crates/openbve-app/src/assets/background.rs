@@ -41,6 +41,7 @@ pub(super) fn load(
     route: &Route,
     vfs: &AssetVfs,
     center: f64,
+    viewing: super::ViewingDistance,
 ) -> Result<Vec<Part>> {
     let Some(bg) = active(route, center) else {
         return Ok(Vec::new());
@@ -95,12 +96,15 @@ pub(super) fn load(
     else {
         return Ok(Vec::new());
     };
-    let mesh = cylinder(material, repetitions, aspect, [image.width, image.height]);
+    let mut mesh = cylinder(material, repetitions, aspect, [image.width, image.height]);
+    for vertex in &mut mesh.vertices {
+        vertex.position *= viewing.sky_scale();
+    }
     textures.parts(atlas, &mesh, [false; 2])
 }
 
 // LibRender2/openGL/VertexArrayObject.cs:421-526. The cylinder radius is
-// arbitrary in the reference. Keep every corner inside the 1 km far plane.
+// arbitrary in the reference. The base model and 1 km far plane scale together.
 fn cylinder(
     material: Material,
     repetitions: f64,
@@ -230,7 +234,14 @@ mod tests {
         let mut textures = Textures::default();
         let mut atlas = MeshAtlas::default();
         let vfs = AssetVfs::new(folder)?;
-        let parts = load(&mut textures, &mut atlas, &route, &vfs, 49.)?;
+        let parts = load(
+            &mut textures,
+            &mut atlas,
+            &route,
+            &vfs,
+            49.,
+            Default::default(),
+        )?;
         assert_eq!(textures.images[0].rgba, [76, 143, 251, 255]);
         let eye = Pose {
             position: WorldPos64(DVec3::new(0., 3., 120_000.)),
@@ -251,7 +262,14 @@ mod tests {
         };
         assert_eq!(p.position.0, eye.position.0);
         assert_eq!(p.orientation.direction, DVec3::Z);
-        load(&mut textures, &mut atlas, &route, &vfs, 50.)?;
+        load(
+            &mut textures,
+            &mut atlas,
+            &route,
+            &vfs,
+            50.,
+            Default::default(),
+        )?;
         assert_eq!(textures.images[1].rgba, [0, 1, 2, 255]);
         Ok(())
     }

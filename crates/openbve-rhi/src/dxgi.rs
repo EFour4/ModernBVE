@@ -95,7 +95,7 @@ pub(crate) struct Chain {
     pub raw: IDXGISwapChain3,
     latency: HANDLE,
     flags: DXGI_SWAP_CHAIN_FLAG,
-    tearing: bool,
+    present: (u32, DXGI_PRESENT),
     extent: [u32; 2],
     _window: WindowHandle,
 }
@@ -104,13 +104,38 @@ impl Drop for Chain {
     fn drop(&mut self) {
         // SAFETY: DXGI transfers the waitable handle to this unique owner.
         unsafe {
-            let _ = CloseHandle(self.latency);
+            if !self.latency.is_invalid() {
+                let _ = CloseHandle(self.latency);
+            }
         }
     }
 }
 
+fn present_options(vsync: bool, tearing_supported: bool) -> (u32, DXGI_PRESENT) {
+    match (vsync, tearing_supported) {
+        (true, _) => (1, DXGI_PRESENT::default()),
+        (false, true) => (0, DXGI_PRESENT_ALLOW_TEARING),
+        (false, false) => (0, DXGI_PRESENT::default()),
+    }
+}
+
 impl Chain {
-    pub fn new(device_or_queue: &IUnknown, window: WindowHandle) -> Result<Self> {
+    pub fn new(device_or_queue: &IUnknown, window: WindowHandle, vsync: bool) -> Result<Self> {
+        Self::create(window, vsync, true, |factory, hwnd, desc| {
+            // SAFETY: DXGI validates the HWND and queue or D3D11 device.
+            Ok(unsafe {
+                factory
+                    .CreateSwapChainForHwnd(device_or_queue, hwnd, desc, None, None)?
+                    .cast()?
+            })
+        })
+    }
+    pub fn create(
+        window: WindowHandle,
+        vsync: bool,
+        waitable: bool,
+        create: impl FnOnce(&IDXGIFactory4, HWND, &DXGI_SWAP_CHAIN_DESC1) -> Result<IDXGISwapChain3>,
+    ) -> Result<Self> {
         let factory = factory()?;
         let hwnd = HWND(window.hwnd.get() as *mut _);
         let mut allow = 0i32;
@@ -124,8 +149,13 @@ impl Chain {
             .is_ok()
                 && allow != 0
         });
-        let mut flags = DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT;
-        if tearing {
+        let mut flags = if waitable {
+            DXGI_SWAP_CHAIN_FLAG_FRAME_LATENCY_WAITABLE_OBJECT
+        } else {
+            DXGI_SWAP_CHAIN_FLAG::default()
+        };
+        let present = present_options(vsync, tearing);
+        if present.1 == DXGI_PRESENT_ALLOW_TEARING {
             flags |= DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING;
         }
         let desc = DXGI_SWAP_CHAIN_DESC1 {
@@ -145,21 +175,23 @@ impl Chain {
         // SAFETY: DXGI validates the HWND and chooses its initial client size.
         // D3D11 supplies the device, D3D12 the direct queue. Stay windowed for VRR.
         unsafe {
-            let raw: IDXGISwapChain3 = factory
-                .CreateSwapChainForHwnd(device_or_queue, hwnd, &desc, None, None)?
-                .cast()?;
+            let raw = create(&factory, hwnd, &desc)?;
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
-            raw.SetMaximumFrameLatency(1)?;
             let desc = raw.GetDesc1()?;
-            let latency = raw.GetFrameLatencyWaitableObject();
-            if latency.is_invalid() {
+            let latency = if waitable {
+                raw.SetMaximumFrameLatency(1)?;
+                raw.GetFrameLatencyWaitableObject()
+            } else {
+                HANDLE::default()
+            };
+            if waitable && latency.is_invalid() {
                 return Err(RhiError::Driver("DXGI frame latency handle"));
             }
             Ok(Self {
                 raw,
                 latency,
                 flags,
-                tearing,
+                present,
                 _window: window,
                 extent: [desc.Width, desc.Height],
             })
@@ -167,6 +199,14 @@ impl Chain {
     }
 
     pub fn begin(&mut self, buffer: &impl Buffer, extent: [u32; 2]) -> Result<bool> {
+        self.begin_with(buffer, extent, || Ok(()))
+    }
+    pub fn begin_with(
+        &mut self,
+        buffer: &impl Buffer,
+        extent: [u32; 2],
+        before_resize: impl FnOnce() -> Result<()>,
+    ) -> Result<bool> {
         let [width, height] = extent;
         if extent.contains(&0) {
             return Ok(false);
@@ -180,9 +220,13 @@ impl Chain {
         // so an occluded window can service messages even when no frame is due.
         unsafe {
             if self.extent != extent {
+                before_resize()?;
                 self.raw
                     .ResizeBuffers(0, width, height, DXGI_FORMAT_UNKNOWN, self.flags)?;
                 self.extent = extent;
+            }
+            if self.latency.is_invalid() {
+                return Ok(true);
             }
             match WaitForSingleObject(self.latency, 100) {
                 WAIT_OBJECT_0 => Ok(true),
@@ -193,11 +237,7 @@ impl Chain {
     }
 
     pub fn flip(&self) -> Result<()> {
-        let (interval, flags) = if self.tearing {
-            (0, DXGI_PRESENT_ALLOW_TEARING)
-        } else {
-            (1, DXGI_PRESENT::default())
-        };
+        let (interval, flags) = self.present;
         // SAFETY: the current backbuffer is unbound and in PRESENT state.
         unsafe {
             self.raw.Present(interval, flags).ok()?;
@@ -213,6 +253,18 @@ mod tests {
         AdapterPreference, CommandEncoder, Device, Queue, Shader, TextureArray, dx11::Dx11Device,
         dx12::Dx12Device,
     };
+
+    #[test]
+    fn tearing_requires_support_and_unsynchronised_presentation() {
+        let no_flags = DXGI_PRESENT::default();
+        assert_eq!(present_options(true, true), (1, no_flags));
+        assert_eq!(present_options(true, false), (1, no_flags));
+        assert_eq!(
+            present_options(false, true),
+            (0, DXGI_PRESENT_ALLOW_TEARING)
+        );
+        assert_eq!(present_options(false, false), (0, no_flags));
+    }
 
     // Deliberately non-aligned rows and two differently colored layers.
     // Distinguish mip offsets from base level offsets and check all samplers.

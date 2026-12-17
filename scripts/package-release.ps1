@@ -7,8 +7,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$base = 'ModernBVE-v1.14.1.4rs-beta1-win64'
-$display = 'ModernBVE v1.14.1.4rs beta 1'
+$base = 'ModernBVE-v1.14.1.4rs-beta2-win64'
+$display = 'ModernBVE v1.14.1.4rs beta 2'
 $ref = (Resolve-Path -LiteralPath "$root\..\reference\OpenBVE-master").Path
 if (!$Api) { throw 'Supply -Api with the path to the full OpenBVE 1.14.1.4 OpenBveApi.dll.' }
 $Api = (Resolve-Path -LiteralPath $Api).Path
@@ -110,6 +110,15 @@ try {
     }
     New-ReleaseDirectory $stage
     Copy-ReleaseFile "$root\target\release\ModernBVE.exe" $stage
+    # Ship our bridge and notices. Vendor binaries come directly from the
+    # pinned upstream downloads when the player opts in.
+    & "$root\scripts\build-temporal.ps1" -Output "target/release"
+    if ($LASTEXITCODE) { throw 'DX12 temporal bridge build failed' }
+    New-ReleaseDirectory "$stage\temporal"
+    foreach ($file in 'ModernBVETemporal.dll','FidelityFX-license.txt','Streamline-license.txt','nis.license.txt','reflex.license.txt','nvngx_dlss.license.txt') {
+        Copy-ReleaseFile "$root\target\release\temporal\$file" "$stage\temporal"
+    }
+    Copy-Item -LiteralPath "$root\scripts\fetch-temporal.ps1" -Destination "$stage\install-temporal.ps1"
     & "$root\crates\openbve-plugin-host\worker\build.ps1" -Output "$stage\worker" -Api $Api
     if ($LASTEXITCODE) { throw 'x86 worker build failed' }
     foreach ($file in 'openbve-plugin-worker.exe','OpenBveApi.dll','RouteManager2.dll','TrainManager.dll','LibRender2.dll','OpenTK.dll') {

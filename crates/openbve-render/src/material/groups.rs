@@ -26,7 +26,10 @@ fn bounds(group: &[usize], sizes: &[Extent]) -> Extent {
 // unless the layer limit is reached. Reserve sufficient slots for all
 // oversized groups at every step.
 fn partition(sizes: &[Extent]) -> Vec<Vec<usize>> {
-    let mut groups = vec![(0..sizes.len()).collect::<Vec<_>>()];
+    split(sizes, vec![(0..sizes.len()).collect()])
+}
+
+fn split(sizes: &[Extent], mut groups: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
     while groups.len() < ARRAYS {
         let required: usize = groups.iter().map(|g| g.len().div_ceil(LAYERS)).sum();
         let mut best = None;
@@ -72,6 +75,58 @@ fn partition(sizes: &[Extent]) -> Vec<Vec<usize>> {
         groups.push(second);
     }
     groups
+}
+
+// A width or height split can strand a row of identical decals in a
+// panorama array. Reassign whole runs when this reduces the total padded
+// mip footprint. Bound the work independently of the number of images.
+fn compact(groups: &mut [Vec<usize>], sizes: &[Extent]) {
+    for _ in 0..32 {
+        let extents: Vec<_> = groups.iter().map(|g| bounds(g, sizes)).collect();
+        let lengths: Vec<_> = groups.iter().map(Vec::len).collect();
+        let mut saving = 0;
+        let mut best = None;
+        for (src, group) in groups.iter_mut().enumerate() {
+            let n = group.len();
+            if n < 2 {
+                continue;
+            }
+            group.sort_unstable_by_key(|&i| (sizes[i], i));
+            let mut suffix = vec![[1, 1]; n + 1];
+            for i in (0..n).rev() {
+                suffix[i] = union(sizes[group[i]], suffix[i + 1]);
+            }
+            let mut prefix = [1, 1];
+            let mut start = 0;
+            while start < n {
+                let size = sizes[group[start]];
+                let count = group[start..].partition_point(|&i| sizes[i] == size);
+                let end = start + count;
+                if count == n {
+                    break;
+                }
+                let freed = bytes(extents[src]) * n as u64
+                    - bytes(union(prefix, suffix[end])) * (n - count) as u64;
+                for (dst, &extent) in extents.iter().enumerate() {
+                    let len = lengths[dst];
+                    if src == dst || len + count > LAYERS {
+                        continue;
+                    }
+                    let cost = bytes(union(extent, size)) * (len + count) as u64
+                        - bytes(extent) * len as u64;
+                    if freed > cost + saving {
+                        saving = freed - cost;
+                        best = Some((src, dst, start..end));
+                    }
+                }
+                prefix = union(prefix, size);
+                start = end;
+            }
+        }
+        let Some((src, dst, range)) = best else { break };
+        let moved = groups[src].drain(range).collect::<Vec<_>>();
+        groups[dst].extend(moved);
+    }
 }
 
 // Keep small decals at their native resolution. Under pressure, remove
@@ -126,6 +181,9 @@ pub(super) fn allocate_arrays(
         return Err(Invalid("texture array dimensions"));
     }
     let mut groups = partition(sizes);
+    if groups.len() == ARRAYS && sizes.len() < ARRAYS * LAYERS {
+        compact(&mut groups, sizes);
+    }
     // Isolate cab images from equally sized scenery when sharing an array
     // would otherwise pin the entire group. Keep the eight-SRV limit.
     for i in 0..groups.len() {
@@ -138,7 +196,23 @@ pub(super) fn allocate_arrays(
             groups.push(cab);
         }
     }
-    let extents = fit(sizes, &groups, budget, pinned)?;
+    let extents = match fit(sizes, &groups, budget, pinned) {
+        Ok(extents) => extents,
+        Err(err) => {
+            // With all eight slots occupied, a few cab layers can force
+            // entire scenery arrays to stay at full resolution. Reserve
+            // disjoint slots for the pinned and pageable sets and retry.
+            let (cab, scenery): (Vec<_>, Vec<_>) = (0..sizes.len()).partition(|&i| pinned[i]);
+            if cab.is_empty()
+                || scenery.is_empty()
+                || cab.len().div_ceil(LAYERS) + scenery.len().div_ceil(LAYERS) > ARRAYS
+            {
+                return Err(err);
+            }
+            groups = split(sizes, vec![cab, scenery]);
+            fit(sizes, &groups, budget, pinned)?
+        }
+    };
     let mut assignments = vec![0; sizes.len()];
     let mut arrays = Vec::with_capacity(groups.len());
     for (index, group) in groups.iter().enumerate() {
@@ -198,6 +272,33 @@ pub(super) fn lookup_shader(count: usize) -> String {
 mod tests {
     use super::*;
     const TEST_BUDGET: u64 = 1 << 30;
+    #[test]
+    fn decals_move_out_of_panorama_arrays_without_losing_resolution() {
+        let sizes = [[4096, 256], [32, 32], [32, 32], [64, 64]];
+        let mut groups = vec![vec![0, 1, 2], vec![3]];
+        compact(&mut groups, &sizes);
+        assert_eq!(groups[0], [0]);
+        assert_eq!(groups[1].len(), 3);
+        assert_eq!(bounds(&groups[1], &sizes), [64, 64]);
+    }
+
+    #[test]
+    fn all_eight_arrays_can_repartition_for_pinned_instruments() -> Result<()> {
+        let mut sizes = Vec::new();
+        let mut pinned = Vec::new();
+        for i in 1..=8 {
+            sizes.extend([[16 * i, 16 * i]; 16]);
+            pinned.push(true);
+            pinned.extend([false; 15]);
+        }
+        let budget = 8 * bytes([128, 128]) + 120 * bytes([8, 8]);
+        let (arrays, ids) = super::allocate_arrays(&sizes, budget, &pinned)?;
+        for i in (0..sizes.len()).step_by(16) {
+            assert!(arrays[ids[i]].width >= sizes[i][0]);
+            assert!(arrays[ids[i]].height >= sizes[i][1]);
+        }
+        Ok(())
+    }
     fn allocate_arrays(sizes: &[Extent]) -> Result<(Vec<TextureArray>, Vec<usize>)> {
         super::allocate_arrays(sizes, TEST_BUDGET, &vec![false; sizes.len()])
     }

@@ -150,6 +150,7 @@ impl Loader {
         let device = owner.device.clone();
         let info = owner.info.clone();
         let caps = owner.caps;
+        let settings = owner.settings;
         let progress = Arc::new(Progress::default());
         progress.bytes.store(
             images.iter().map(|a| a.rgba.len() as u64).sum(),
@@ -161,16 +162,21 @@ impl Loader {
             .spawn(move || {
                 let mut resident = Vec::new();
                 let transfer = || -> Result<Vec<Array>> {
-                    let device = Dx12Device::queue_context(device, caps, info, None)?;
+                    let device = Dx12Device::queue_context(device, caps, info, None, settings)?;
                     let mut arrays = Vec::new();
+                    // A quota covers a redraw, not just one array. Small
+                    // texture groups must not each cost an entire frame.
+                    let mut budget = 0u64;
                     for image in images {
                         let levels = image.mip_levels;
                         let layers = image.layers;
                         let mut upload = ArrayUpload::new(image)?;
                         loop {
-                            let budget = budgets
-                                .recv()
-                                .map_err(|_| RhiError::Driver("page cancelled"))?;
+                            while budget == 0 {
+                                budget = budgets
+                                    .recv()
+                                    .map_err(|_| RhiError::Driver("page cancelled"))?;
+                            }
                             if state.cancelled.load(Ordering::Acquire) {
                                 return Err(RhiError::Driver("page cancelled"));
                             }
@@ -185,9 +191,15 @@ impl Loader {
                             }
                             let before = upload.remaining_bytes();
                             let next = upload.advance(&device, budget)?;
-                            state
-                                .bytes
-                                .fetch_sub(before - upload.remaining_bytes(), Ordering::Relaxed);
+                            let sent = before - upload.remaining_bytes();
+                            state.bytes.fetch_sub(sent, Ordering::Relaxed);
+                            // A partial transfer has less than one row of
+                            // credit left. Wait for the next frame's quota.
+                            budget = if next.is_some() {
+                                budget.saturating_sub(sent)
+                            } else {
+                                0
+                            };
                             if let Some(array) = next {
                                 let image = array
                                     .0
@@ -258,6 +270,34 @@ impl ArrayStream<Dx12Array> for Loader {
         }
         Ok(Some(result))
     }
+}
+
+#[test]
+fn one_quota_covers_multiple_small_arrays() -> Result<()> {
+    let device = Dx12Device::new(AdapterPreference::Warp)?;
+    let images = (0..4)
+        .map(|value| TextureArray {
+            width: 16,
+            height: 16,
+            layers: 1,
+            mip_levels: 1,
+            rgba: vec![value; 1024],
+        })
+        .collect();
+    let mut loader = Loader::start(device.0.clone(), images)?;
+    let start = std::time::Instant::now();
+    let mut quota = 4096;
+    loop {
+        if let Some(arrays) = loader.pump(quota)? {
+            assert_eq!(arrays.len(), 4);
+            assert_eq!(loader.remaining_bytes(), 0);
+            break;
+        }
+        quota = 0;
+        assert!(start.elapsed() < Duration::from_secs(5));
+        thread::sleep(Duration::from_millis(1));
+    }
+    Ok(())
 }
 
 #[test]

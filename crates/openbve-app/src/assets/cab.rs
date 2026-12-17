@@ -137,6 +137,7 @@ pub(super) fn draw<'a>(
                 previous,
             },
             &mut draws,
+            None,
         )?;
         if let Some(trace) = trace.as_deref_mut()
             && let Some(material) = draws.get(start).and_then(|draw| draw.material.as_ref())
@@ -301,6 +302,68 @@ mod tests {
                 .iter()
                 .all(|d| d.material.and_then(|m| m.day) == Some(super::super::ImageId(1)))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn page_switch_preserves_the_live_speed_and_damped_target_needles() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path();
+        std::fs::write(
+            path.join("panel.animated"),
+            "[Object]\nStates=speed.csv\nRotateXFunction=-3.678+abs[speedometer]*0.0945\n\
+             [Object]\nStates=target.csv\nRotateXFunction=-3.678+pluginstate[11]/5.16*0.14\nRotateXDamping=1,0.8",
+        )?;
+        for name in ["speed.csv", "target.csv"] {
+            std::fs::write(path.join(name), "CreateMeshBuilder\nCube,1,1,1")?;
+        }
+        let page = || -> Result<super::super::Playback> {
+            let mut assets = super::super::Assets::default();
+            assets.load_cab(&mut MeshAtlas::default(), path, true)?;
+            Ok(assets.playback())
+        };
+        let reference = page()?;
+        let mut active = page()?;
+        let mut panel = [0; 12];
+        panel[11] = 70;
+        for step in 0..=60 {
+            if step == 45 {
+                let mut next = page()?;
+                next.continue_cab(&mut active);
+                active = next;
+            }
+            let inputs = Inputs {
+                time: f64::from(step) / 10.,
+                speed: 20.,
+                panel: Some(&panel),
+                ..Default::default()
+            };
+            let sample = |scene: &super::super::Playback| -> Result<Vec<f64>> {
+                scene.cab(&inputs, centre(0.), centre(0.), None)?;
+                scene
+                    .cab
+                    .iter()
+                    .map(|part| {
+                        Ok(part
+                            .animation
+                            .as_ref()
+                            .context("animation")?
+                            .try_borrow()?
+                            .frame
+                            .context("frame")?
+                            .angles
+                            .x)
+                    })
+                    .collect()
+            };
+            let actual = sample(&active)?;
+            assert_eq!(actual, sample(&reference)?);
+            assert_eq!(actual.len(), 2);
+            assert!((actual[0] - (-3.678 + 20. * 0.0945)).abs() < 1e-9);
+            if step == 45 {
+                assert!(actual[1].abs() > 1.);
+            }
+        }
         Ok(())
     }
 

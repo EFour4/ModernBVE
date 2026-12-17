@@ -15,6 +15,9 @@ pub struct LoadedObject {
     pub declaration: Box<ObjectBlock>,
     /// One entry per state, including empty and unavailable prototypes.
     pub states: Vec<Option<StaticMesh32>>,
+    /// Resolved alongside states so includes with identical relative names
+    /// in different directories never alias the same geometry.
+    pub sources: Vec<Option<PathBuf>>,
 }
 
 #[derive(Debug)]
@@ -112,6 +115,7 @@ fn load(
                                 vec![Some(name)],
                             )),
                             states: vec![Some(mesh)],
+                            sources: vec![Some(file)],
                         });
                     }
                 }
@@ -119,11 +123,15 @@ fn load(
             AnimatedSection::Object(declaration) => {
                 let repeat = declaration.texture_repeat();
                 let mut states = Vec::with_capacity(declaration.states.len());
+                let mut sources = Vec::with_capacity(declaration.states.len());
                 for slot in &declaration.states {
+                    let mut source = None;
                     let mesh = slot.as_ref().and_then(|name| {
-                        match resolve(name)
-                            .and_then(|file| read_mesh_with_encoding(&file.0, encoding))
-                        {
+                        match resolve(name).and_then(|file| {
+                            let mesh = read_mesh_with_encoding(&file.0, encoding)?;
+                            source = Some(file.0);
+                            Ok(mesh)
+                        }) {
                             Ok(mut mesh) => {
                                 for batch in &mut mesh.batches {
                                     if repeat == [true, true] {
@@ -142,10 +150,12 @@ fn load(
                         }
                     });
                     states.push(mesh);
+                    sources.push(source);
                 }
                 result.objects.push(LoadedObject {
                     declaration,
                     states,
+                    sources,
                 });
             }
             AnimatedSection::Sound(declaration)

@@ -40,6 +40,7 @@ pub struct State {
     pub selected: usize,
     pub pause: bool,
     pub fast: bool,
+    pub waiting_for_scenery: bool,
     pub scroll: i32,
     pub elapsed: f64,
     pub paper: bool,
@@ -276,6 +277,7 @@ impl Overlay {
         ui.scale = sources.ui_scale.resolve(dpi).fit(extent, [400, 225]);
         let size = ui.scale.extent(extent);
         let w = size[0];
+        let diagnostics_height = fps.map_or(0, |_| 22 + 18 * hud.diagnostics.len() as i32);
         let c = view.controls;
         let brake = if c.emergency {
             "EB".to_string()
@@ -419,10 +421,15 @@ impl Overlay {
                     {
                         msgs.put(messages::Kind::Plugin, msg.clone(), 1.);
                     }
-                    let bottom = msgs.draw(ui, e, size, capture);
+                    let top = if e.alignment[1] == -1 {
+                        diagnostics_height
+                    } else {
+                        0
+                    };
+                    let bottom = msgs.draw(ui, e, size, capture, top);
                     if let Some((s, stop, d)) = station {
                         let x = e.position[0] as i32;
-                        let y = bottom.max(e.position[1] as i32) - 18;
+                        let y = bottom.max(top + e.position[1] as i32) - 18;
                         let ok = d <= stop.backward && d >= -stop.forward;
                         let col = if ok {
                             0x66ff80
@@ -562,7 +569,7 @@ impl Overlay {
             }
         }
         if let Some(fps) = fps {
-            ui.fill([0, 0, w, 22 + 18 * hud.diagnostics.len() as i32], 0, 175);
+            ui.fill([0, 0, w, diagnostics_height], 0, 175);
             shadow(
                 ui,
                 7,
@@ -581,6 +588,9 @@ impl Overlay {
         }
         if view.timetable && (!embedded || state.paper) {
             timetable(ui, route, sources, t, size, state);
+        }
+        if state.waiting_for_scenery {
+            shadow(ui, 8, size[1] - 52, "Loading scenery…", 16, 0xffffff);
         }
         if state.pause {
             shadow(ui, w / 2 - 32, 30, "Pause", 20, 0xffffff);

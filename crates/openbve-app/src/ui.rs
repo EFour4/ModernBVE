@@ -8,11 +8,34 @@ pub use scale::{Scale, ScaleChoice};
 use std::{
     collections::HashMap,
     path::{Path, PathBuf},
+    sync::{Arc, Weak},
 };
 
 fn brand_image() -> image::ImageResult<image::RgbaImage> {
-    image::load_from_memory(include_bytes!("../branding/ModernBVE-128.png"))
-        .map(image::DynamicImage::into_rgba8)
+    image::load_from_memory(include_bytes!(concat!(
+        env!("OUT_DIR"),
+        "/ModernBVE-128.png"
+    )))
+    .map(image::DynamicImage::into_rgba8)
+}
+
+#[test]
+fn brand_has_transparent_corners_and_a_white_antialiased_frame() -> Result<()> {
+    let img = brand_image()?;
+    assert_eq!(img.dimensions(), (128, 128));
+    for x in [0, 127] {
+        for y in [0, 127] {
+            assert_eq!(img[(x, y)][3], 0);
+            assert_eq!(img[(x ^ 2, y ^ 2)][3], 0);
+        }
+    }
+    assert_eq!(img[(64, 64)][3], 255);
+    assert!(img.pixels().any(|p| (1..255).contains(&p[3])));
+    assert!(
+        img.pixels()
+            .all(|p| p[3] == 255 || p.0[..3].iter().all(|c| *c > 235))
+    );
+    Ok(())
 }
 
 pub fn window_icon() -> Result<winit::window::Icon> {
@@ -155,14 +178,17 @@ struct Glyph {
     bearing: [i32; 2],
     advance: f32,
 }
+// Two panels can each append one 960 x 640 thumbnail per frame. Recycling
+// before the next frame keeps at most seven thumbnails (16.4 MiB) in use.
+const PREVIEW_LIMIT: usize = 6;
 pub struct Ui {
     pub scale: Scale,
     pub batch: Batch,
     pub pixels: Vec<u32>,
-    fonts: Vec<FontArc>,
+    fonts: &'static [FontArc],
     glyphs: HashMap<(char, i32, bool), Glyph>,
     images: HashMap<PathBuf, Option<Sprite>>,
-    bitmaps: HashMap<u64, Sprite>,
+    previews: Vec<(Weak<image::RgbaImage>, Sprite)>,
 }
 fn tint(c: u32, alpha: u8) -> u32 {
     (c << 8 | u32::from(alpha)).swap_bytes()
@@ -181,7 +207,7 @@ impl Ui {
             fonts,
             glyphs: HashMap::new(),
             images: HashMap::new(),
-            bitmaps: HashMap::new(),
+            previews: Vec::new(),
         })
     }
     pub fn begin(&mut self, size: [u32; 2]) {
@@ -202,6 +228,18 @@ impl Ui {
     }
     pub fn rect(&mut self, r: Rect, c: u32) {
         self.fill(r, c, 255)
+    }
+    pub fn rounded_button(&mut self, r: Rect, fill: u32, edge: u32) {
+        let [x, y, w, h] = self.scale.rect(r);
+        let radius = self.scale.physical(6).min(w / 4).min(h / 4);
+        let stroke = self.scale.physical(1).max(1);
+        self.batch
+            .rounded_rect([x, y, w, h], radius, tint(edge, 255));
+        self.batch.rounded_rect(
+            [x + stroke, y + stroke, w - stroke * 2, h - stroke * 2],
+            radius - stroke,
+            tint(fill, 255),
+        );
     }
     pub fn border(&mut self, [x, y, w, h]: Rect, c: u32) {
         for r in [
@@ -287,6 +325,22 @@ impl Ui {
             / self.scale.factor())
         .round() as i32
     }
+    /// Logical caret positions and UTF-8 byte offsets. Round each prefix once,
+    /// exactly as width() does, to avoid click drift on long paths.
+    pub fn text_stops(
+        &mut self,
+        origin: i32,
+        s: &str,
+        size: i32,
+        bold: bool,
+    ) -> impl Iterator<Item = (i32, usize)> {
+        let mut advance = 0.;
+        std::iter::once((origin, 0)).chain(s.char_indices().map(move |(pos, c)| {
+            advance += self.glyph(c, size, bold).advance;
+            let x = origin + (advance / self.scale.factor()).round() as i32;
+            (x, pos + c.len_utf8())
+        }))
+    }
     pub fn text(&mut self, x: i32, y: i32, s: &str, size: i32, bold: bool, color: u32) -> i32 {
         self.faded_text([x, y], s, size, bold, color, 255)
     }
@@ -342,21 +396,60 @@ impl Ui {
             self.sprite(r, s, u32::MAX);
         }
     }
-    pub fn rgba(&mut self, img: &image::RgbaImage, r: Rect) {
-        use std::hash::{Hash, Hasher};
-        let mut hasher = std::collections::hash_map::DefaultHasher::new();
-        img.dimensions().hash(&mut hasher);
-        hasher.write(img.as_raw());
-        let key = hasher.finish();
-        let sprite = if let Some(s) = self.bitmaps.get(&key) {
+    /// Only between launcher frames. Sprites and glyphs share one append-only
+    /// atlas, so every offset and the caller's upload cursor must reset together.
+    pub fn reset_previews_if_full(&mut self) -> bool {
+        if self.previews.len() < PREVIEW_LIMIT {
+            return false;
+        }
+        self.previews.clear();
+        self.images.clear();
+        self.glyphs.clear();
+        self.pixels.clear();
+        true
+    }
+    pub fn rgba(&mut self, img: &Arc<image::RgbaImage>, r: Rect) {
+        // The worker hands off immutable thumbnails. A weak identity avoids
+        // hashing every pixel on redraw without holding old pixel data alive.
+        let key = Arc::downgrade(img);
+        let sprite = if let Some((_, s)) = self.previews.iter().find(|(id, _)| id.ptr_eq(&key)) {
             *s
         } else {
             let s = self.store(img);
-            self.bitmaps.insert(key, s);
+            self.previews.push((key, s));
             s
         };
         self.sprite(r, sprite, u32::MAX);
     }
+}
+
+#[test]
+fn previews_reuse_pixels_and_reset_all_atlas_offsets_between_frames() -> Result<()> {
+    let mut ui = Ui::new()?;
+    let pinned = Arc::new(image::RgbaImage::from_pixel(1, 1, image::Rgba([88; 4])));
+    let rect = [0, 0, 1, 1];
+    let mut resets = 0;
+    for i in 0..PREVIEW_LIMIT * 3 {
+        if ui.reset_previews_if_full() {
+            resets += 1;
+            assert!(ui.glyphs.is_empty() && ui.images.is_empty() && ui.pixels.is_empty());
+        }
+        ui.begin([160, 160]);
+        ui.brand(0, 0, 128);
+        ui.text(0, 0, "A", 12, false, 0);
+        assert!(!ui.images.is_empty() && !ui.glyphs.is_empty());
+        ui.rgba(&pinned, rect);
+        let len = ui.pixels.len();
+        ui.rgba(&pinned, rect);
+        assert_eq!(ui.pixels.len(), len);
+        let pixel = [i as u8; 4];
+        let next = Arc::new(image::RgbaImage::from_pixel(1, 1, image::Rgba(pixel)));
+        ui.rgba(&next, rect);
+        assert_eq!(ui.pixels.get(len), Some(&u32::from_le_bytes(pixel)));
+        assert!(ui.previews.len() <= PREVIEW_LIMIT + 1);
+    }
+    assert!(resets >= 3);
+    Ok(())
 }
 
 /// Run the swapchain compositor as a compute entry point for PNG verification.
@@ -385,6 +478,33 @@ pub fn capture<D: Device>(
         .get(..(w * h) as usize)
         .context("short image")?
         .to_vec())
+}
+
+#[test]
+fn path_caret_stops_match_prefix_widths_at_fractional_dpi() -> Result<()> {
+    let mut ui = Ui::new()?;
+    let text = "LegacyContent/Railway/Route/東鐵線/2024 時刻表.csv";
+    for percent in [75, 100, 125, 175, 300] {
+        ui.scale = ScaleChoice::Percent(percent).resolve(1.);
+        let stops: Vec<_> = ui.text_stops(-42, text, 12, false).collect();
+        assert_eq!(stops.len(), text.chars().count() + 1);
+        for (x, pos) in stops {
+            assert!(text.is_char_boundary(pos));
+            assert_eq!(x, -42 + ui.width(&text[..pos], 12, false));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn ui_instances_share_fonts_but_rasterize_glyphs_independently() -> Result<()> {
+    let mut launcher = Ui::new()?;
+    let hud = Ui::new()?;
+    assert!(std::ptr::eq(launcher.fonts, hud.fonts));
+    assert!(launcher.width("ModernBVE", 14, false) > 0);
+    assert!(!launcher.pixels.is_empty());
+    assert!(hud.pixels.is_empty() && hud.glyphs.is_empty());
+    Ok(())
 }
 
 #[test]

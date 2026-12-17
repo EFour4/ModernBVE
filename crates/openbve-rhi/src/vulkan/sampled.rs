@@ -27,8 +27,16 @@ impl Drop for Sampled {
     }
 }
 
+pub(super) fn sampler_level(settings: crate::GraphicsSettings, supported: bool, limit: f32) -> f32 {
+    if supported {
+        f32::from(settings.sampler_level()).min(limit).max(1.)
+    } else {
+        1.
+    }
+}
+
 impl Native {
-    pub(super) fn init_sampled(&mut self) -> Result<()> {
+    pub(super) fn init_sampled(&mut self, anisotropy: f32) -> Result<()> {
         let address = |repeat| {
             if repeat {
                 vk::SamplerAddressMode::REPEAT
@@ -46,7 +54,8 @@ impl Native {
                     .descriptor_type(vk::DescriptorType::SAMPLED_IMAGE)
             })
             .collect();
-        // SAFETY: sampler anisotropy is enabled and the limits are device-specific.
+        // SAFETY: the requested level was capped at device creation and anisotropy
+        // was enabled on this logical device exactly when the level exceeds one.
         // Native owns every initialized handle even if a later creation fails.
         unsafe {
             for (index, sampler) in self.samplers.iter_mut().enumerate() {
@@ -57,8 +66,8 @@ impl Native {
                     .address_mode_u(address(index & 1 != 0))
                     .address_mode_v(address(index & 2 != 0))
                     .address_mode_w(address(false))
-                    .anisotropy_enable(true)
-                    .max_anisotropy(self.limits.max_sampler_anisotropy.min(16.0))
+                    .anisotropy_enable(anisotropy > 1.)
+                    .max_anisotropy(anisotropy)
                     .max_lod(vk::LOD_CLAMP_NONE);
                 *sampler = self.device.create_sampler(&info, None)?;
                 bindings.push(

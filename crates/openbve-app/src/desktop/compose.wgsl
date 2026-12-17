@@ -57,6 +57,14 @@ fn compose(id:vec2u)->u32 {
                 let xy=id-vec2u(data[k+8],data[k+9]);
                 let uv=xy*vec2u(tx,ty)/vec2u(data[k+10],data[k+11]);
                 src*=unpack4x8unorm(data[atlas+data[k+7]+uv.y*tx+uv.x]);
+            } else if ty==1u {
+                // One physical pixel of antialiasing along the rounded outline.
+                let radius=f32(data[k+7]);
+                let origin=vec2f(bitcast<vec2i>(vec2u(data[k+8],data[k+9])));
+                let extent=vec2f(f32(data[k+10]),f32(data[k+11]))*0.5;
+                let q=abs(vec2f(id)+0.5-origin-extent)-extent+radius;
+                let dist=length(max(q,vec2f(0.)))+min(max(q.x,q.y),0.)-radius;
+                src.a*=clamp(0.5-dist,0.,1.);
             } else if ty!=0u {
                 let p=vec2f(id)+0.5;
                 let a=vec2f(bitcast<vec2i>(vec2u(data[k+7],data[k+8])))-p;

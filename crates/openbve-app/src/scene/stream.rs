@@ -19,7 +19,75 @@ struct Request {
     exterior: bool,
 }
 
+/// Placements extend one viewing distance beyond the normal page margin.
+/// Spend that overlap on late uploads, never on unbounded fast-forward.
+pub struct PageCoverage {
+    pub(super) center: f64,
+    pub(super) viewing: f64,
+}
+
+impl PageCoverage {
+    fn hold_distance(&self) -> f64 {
+        crate::assets::page_reserve(self.viewing)
+    }
+
+    pub fn time_factor(&self, position: f64, speed: f64, requested: f64) -> f64 {
+        let distance = position - self.center;
+        if distance * speed <= 0. || distance.abs() < stride_margin(self.viewing) {
+            return requested;
+        }
+        if distance.abs() >= self.hold_distance() {
+            return 0.;
+        }
+        1.
+    }
+
+    /// Pages carry a single background. When the next Track.Back is just
+    /// beyond the normal target, prefetch across it instead of discarding a
+    /// freshly built page and rebuilding the same corridor at the boundary.
+    /// Keep some overlap in reserve, including for a short viewing distance.
+    fn sky_target(&self, route: &Route, position: f64, next: f64) -> f64 {
+        if next == position || (position - self.center).abs() >= self.hold_distance() {
+            return position;
+        }
+        let margin = stride_margin(self.viewing);
+        let radius = (2. * margin).min(self.hold_distance() - margin * 0.25);
+        let sign = (next - self.center).signum();
+        let end = self.center + sign * radius;
+        if (end - position) * sign <= 0. {
+            return position;
+        }
+        let events = &route.events;
+        let first = events.partition_point(|e| e.position.0 <= position.min(end));
+        let last = events.partition_point(|e| e.position.0 <= position.max(end));
+        let crossing = |e: &openbve_formats::route::PlacedEvent| {
+            if !matches!(e.kind, openbve_formats::route::Event::Background(_)) {
+                return None;
+            }
+            // The reference selects the new background at the event itself.
+            let z = if sign > 0. {
+                e.position.0
+            } else {
+                e.position.0.next_down()
+            };
+            sky_changed(route, position, z).then_some(z)
+        };
+        let mut nearby = events[first..last].iter();
+        let boundary = if sign > 0. {
+            nearby.find_map(crossing)
+        } else {
+            nearby.rev().find_map(crossing)
+        };
+        match boundary {
+            Some(z) if sky_changed(route, z, next) => z,
+            None if sky_changed(route, position, next) => end,
+            _ => next,
+        }
+    }
+}
+
 struct Prepared {
+    cache: crate::assets::PageCache,
     atlas: MeshAtlas,
     textures: PreparedTextures,
     assets: Playback,
@@ -34,7 +102,49 @@ struct Queued<D: AccelerationDevice> {
     total_bytes: u64,
 }
 
+/// The same per-frame quota cannot keep up at both 60 and 15 FPS. Track
+/// actual metres per redraw, including accelerated driving, rather than
+/// assuming a particular simulation tick or display refresh rate.
+#[derive(Default)]
+struct PagePace {
+    last: Option<f64>,
+    metres: f64,
+}
+
+impl PagePace {
+    // A DX12 batch is one upload and one asynchronous submission. Large
+    // commuter pages can need 19k builds. At 20 frames/s, 32 per frame
+    // would take 30 seconds, even before allowing for texture transfers.
+    const MAX_BATCH: usize = 256;
+
+    fn dx12_batch(keys: usize, frames_left: usize) -> usize {
+        // Keep one in four frames available for delayed fence completion.
+        let available = frames_left - frames_left / 4;
+        keys.div_ceil(available.max(1)).clamp(64, Self::MAX_BATCH)
+    }
+
+    fn observe(&mut self, position: f64) {
+        if let Some(previous) = self.last.replace(position) {
+            self.metres += ((position - previous).abs() - self.metres) * 0.125;
+        }
+    }
+
+    fn frames_left(&self, from: f64, to: f64, position: f64) -> usize {
+        // Aim to be ready at the midpoint of the overlap, keeping the
+        // remaining margin in reserve for occasional slow frames.
+        let distance = ((to - from) * 0.5 + (from - position)) * (to - from).signum();
+        if distance <= 0. {
+            1
+        } else if self.metres > 0. {
+            ((distance / self.metres) as usize).max(1)
+        } else {
+            usize::MAX
+        }
+    }
+}
+
 pub struct Streaming<D: AccelerationDevice> {
+    cache: crate::assets::PageCache,
     request: Option<Request>,
     loader: Option<Receiver<Result<Prepared>>>,
     staging: Option<(Prepared, PageUpload<D>)>,
@@ -42,10 +152,12 @@ pub struct Streaming<D: AccelerationDevice> {
     retired: Option<RoutePage<'static, D>>,
     old_materials: Option<TextureUpload<D>>,
     progress: Arc<AtomicU8>,
+    pace: PagePace,
 }
 impl<D: AccelerationDevice> Default for Streaming<D> {
     fn default() -> Self {
         Self {
+            cache: Default::default(),
             request: None,
             loader: None,
             staging: None,
@@ -53,6 +165,7 @@ impl<D: AccelerationDevice> Default for Streaming<D> {
             retired: None,
             old_materials: None,
             progress: Arc::default(),
+            pace: PagePace::default(),
         }
     }
 }
@@ -66,6 +179,7 @@ impl<D: AccelerationDevice> Drop for Streaming<D> {
 
 fn prepare<D: AccelerationDevice>(
     sources: Sources,
+    cache: crate::assets::PageCache,
     route: Arc<Route>,
     train: TrainDat,
     request: Request,
@@ -80,7 +194,8 @@ fn prepare<D: AccelerationDevice>(
         Ok(())
     };
     let mut atlas = MeshAtlas::default();
-    let mut assets = Assets::default();
+    let mut assets = Assets::with_viewing(sources.viewing);
+    assets.reuse_sources(cache, sources.page_target);
     update(2)?;
     if let Some(path) = &sources.route {
         assets.load_route(&mut atlas, &route, path, request.center)?;
@@ -113,8 +228,10 @@ fn prepare<D: AccelerationDevice>(
     }
     update(35)?;
     let images = assets.take_images();
+    let cache = assets.finish_sources();
     let count = images.len();
-    let textures = PreparedTextures::new(images, sources.budget, &pinned)?;
+    let textures =
+        PreparedTextures::with_target(images, sources.page_target, sources.budget, &pinned)?;
     update(50)?;
     textures.compile_for::<D>()?;
     update(55)?;
@@ -126,6 +243,7 @@ fn prepare<D: AccelerationDevice>(
         atlas.indices().len() / 3
     );
     Ok(Prepared {
+        cache,
         atlas,
         textures,
         assets: assets.playback(),
@@ -179,9 +297,10 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
     fn advance_stream(&mut self, train: &Train, exterior: bool, blocking: bool) -> Result<()> {
         let z = train.position();
         let stream = &mut self.streaming;
+        stream.pace.observe(z);
         if stream.old_materials.take().is_none()
             && let Some(page) = stream.retired.as_mut()
-            && page.retire(32)
+            && page.retire(PagePace::MAX_BATCH)
         {
             stream.retired = None;
         }
@@ -195,10 +314,19 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
                     if self.sources.route.is_none() {
                         return Ok(());
                     }
-                    let Some(next) = prefetch(active.center, z, train.speed()) else {
+                    let Some(next) = prefetch(
+                        active.center,
+                        z,
+                        train.speed(),
+                        stride_margin(self.sources.viewing.metres()),
+                    ) else {
                         return Ok(());
                     };
-                    center = next;
+                    center = PageCoverage {
+                        center: active.center,
+                        viewing: self.sources.viewing.metres(),
+                    }
+                    .sky_target(&self.route, z, next);
                 }
             }
             let request = Request { center, exterior };
@@ -209,13 +337,15 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             let progress = Arc::<AtomicU8>::default();
             stream.progress = progress.clone();
             let sources = self.sources.clone();
+            let cache = std::mem::take(&mut stream.cache);
             let spec = train.specification().clone();
             let route = self.route.clone();
             let inline = self.renderer.path() == LightingPath::Inline;
             std::thread::Builder::new()
                 .name("route-page".into())
                 .spawn(move || {
-                    let result = prepare::<D>(sources, route, spec, request, &progress, inline);
+                    let result =
+                        prepare::<D>(sources, cache, route, spec, request, &progress, inline);
                     let _ = tx.try_send(result);
                 })
                 .context("starting route page worker")?;
@@ -241,6 +371,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
                 }
             };
             stream.loader = None;
+            stream.cache = std::mem::take(&mut work.cache);
             if std::env::var_os("OPENBVE_PAGE_PROFILE").is_some() {
                 eprintln!("prepared center={:.1} at {z:.1} m", request.center);
             }
@@ -273,9 +404,20 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             }
         }
         let queued = stream.queued.as_mut().context("missing page upload")?;
+        let frames_left = self.resident.as_ref().map_or(1, |resident| {
+            stream.pace.frames_left(resident.center, request.center, z)
+        });
         // Bound peak staging even for a multi-GiB headless first page.
         let texture_budget = if queued.textures.transferring_on_worker() {
-            32 << 20
+            // Reserve time after texture copies for AS builds. DX12 uses
+            // an independent copy worker with 64 MiB staging slices.
+            let copies = queued.textures.remaining_bytes().div_ceil(32 << 20);
+            let builds = queued.keys.len().div_ceil(32);
+            if copies as usize + builds >= frames_left {
+                64 << 20
+            } else {
+                32 << 20
+            }
         } else {
             budget.min(32 << 20)
         };
@@ -293,7 +435,14 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         }
         // Do not record BLAS builds while the loader is submitting texture
         // copies. DX12 GPU validation serializes those queues under load.
-        let limit = if self.resident.is_none() { 128 } else { 32 };
+        let limit = if self.resident.is_none() {
+            128
+        } else if self.device.capabilities().feature_level == openbve_rhi::FeatureLevel::Vulkan13 {
+            // Vulkan submits individual builds. Keep those submissions bounded.
+            32
+        } else {
+            PagePace::dx12_batch(queued.keys.len(), frames_left)
+        };
         if !blocking && !self.device.uploads_ready()? {
             return Ok(());
         }
@@ -323,27 +472,42 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         // the train enters the overlap. Discard a stale result after a turn.
         if let Some(active) = &self.resident {
             let stale = self.sources.train.is_some() && request.exterior != exterior;
-            let reverse = (request.center - z).abs() > PAGE_MARGIN * 1.1
+            let reverse = (request.center - z).abs()
+                > stride_margin(self.sources.viewing.metres()) * 1.1
                 && (request.center - z) * train.speed() < 0.
                 && (active.center - z).abs() < (request.center - z).abs();
-            if stale || reverse {
+            // A pending page can target a different sky after we pass a
+            // short background section. Do not hold that page forever.
+            let changed = sky_changed(&self.route, active.center, z);
+            let incoming_differs = sky_changed(&self.route, request.center, z);
+            let coverage = PageCoverage {
+                center: active.center,
+                viewing: self.sources.viewing.metres(),
+            };
+            // The page can be ready before the upcoming sky starts. Keep
+            // it until the crossing, even after passing the nominal margin.
+            let missed_sky = incoming_differs
+                && (changed || (active.center - z).abs() >= coverage.hold_distance());
+            if stale || reverse || missed_sky {
                 stream.request = None;
                 stream.queued = None;
                 return Ok(());
             }
             if request.exterior == active.exterior
-                && !sky_changed(&self.route, active.center, z)
-                && ((request.center - z).abs() >= (active.center - z).abs()
-                    || sky_changed(&self.route, request.center, z))
+                && !changed
+                && ((request.center - z).abs() >= (active.center - z).abs() || incoming_differs)
             {
                 return Ok(());
             }
         }
-        let queued = stream.queued.take().context("prepared page")?;
+        let mut queued = stream.queued.take().context("prepared page")?;
         if std::env::var_os("OPENBVE_PAGE_PROFILE").is_some() {
             eprintln!("activate center={:.1} at {z:.1} m", request.center);
         }
         stream.old_materials = Some(self.renderer.swap_textures(queued.textures)?);
+        if let Some(previous) = &mut self.resident {
+            queued.page.assets.continue_cab(&mut previous.assets);
+        }
         if let Some(previous) = self.resident.replace(queued.page) {
             stream.retired = Some(previous.page);
             let _ = std::thread::Builder::new()
@@ -356,50 +520,130 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
     }
 }
 
-fn prefetch(center: f64, z: f64, speed: f64) -> Option<f64> {
+fn stride_margin(viewing: f64) -> f64 {
+    PAGE_MARGIN.max(viewing * 0.375)
+}
+
+fn prefetch(center: f64, z: f64, speed: f64, margin: f64) -> Option<f64> {
     let delta = z - center;
-    if delta.abs() > 2. * PAGE_MARGIN {
+    if delta.abs() > 2. * margin {
         return Some(z);
     }
-    // Start a new page immediately on entering the overlap, including
-    // when the active center is still ahead. Keep a full margin of
-    // lookahead if a slow decode already consumed part of the overlap.
+    // Both pages cover a full viewing distance for margin metres
+    // either side of their centers. Keep half a margin of shared coverage
+    // during steady travel, reducing repeated page builds by one third.
     if speed.abs() >= 1. {
         let direction = speed.signum();
-        let ahead = (delta * direction).clamp(0., PAGE_MARGIN);
-        return Some(center + direction * (PAGE_MARGIN + ahead));
+        let ahead = (delta * direction).clamp(margin * 0.5, margin);
+        return Some(center + direction * (margin + ahead));
     }
-    if delta.abs() > PAGE_MARGIN {
+    if delta.abs() > margin {
         return Some(z);
     }
     if delta.abs() < 0.5 {
-        return Some(
-            center
-                + if speed < 0. {
-                    -PAGE_MARGIN
-                } else {
-                    PAGE_MARGIN
-                },
-        );
+        return Some(center + if speed < 0. { -margin } else { margin });
     }
     if delta * speed <= 0. {
         return None;
     }
-    Some(center + delta.signum() * PAGE_MARGIN)
+    Some(center + delta.signum() * margin)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     #[test]
+    fn stage_next_background_before_old_coverage_expires() -> Result<()> {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("sky.csv");
+        let route = openbve_formats::route::parse_route(
+            &path,
+            "Texture.Background(13) day.png\nTexture.Background(14) night.png\nWith Track\n0,.Back 13\n2725,.Back 14\n4000,.Pitch 0",
+            1,
+        )?;
+        // On the approach to Siu Hong, the usual 375 m stride ends just
+        // before the background changes. Select the new sky ahead of time.
+        let page = PageCoverage {
+            center: 2301.6,
+            viewing: 600.,
+        };
+        let incoming = page.sky_target(&route, 2200., 2676.6);
+        assert!(sky_changed(&route, page.center, incoming));
+        assert!(incoming < page.center + page.hold_distance());
+        let reverse = PageCoverage {
+            center: 3150.,
+            viewing: 600.,
+        };
+        let incoming = reverse.sky_target(&route, 3200., 2775.);
+        assert!(sky_changed(&route, reverse.center, incoming));
+        assert!(incoming > reverse.center - reverse.hold_distance());
+        let short = PageCoverage {
+            center: 2350.,
+            viewing: 200.,
+        };
+        let incoming = short.sky_target(&route, 2300., 2725.);
+        assert!(!sky_changed(&route, short.center, incoming));
+        assert!(incoming < short.center + short.hold_distance());
+        Ok(())
+    }
+    #[test]
+    fn dense_rt_page_scales_builds_to_the_remaining_redraws() {
+        let keys = 19358;
+        assert_eq!(PagePace::dx12_batch(keys, usize::MAX), 64);
+        assert_eq!(PagePace::dx12_batch(keys, 1), 256);
+        // 20 Hz, 100 remaining frames: the late page must finish within 5s.
+        let mut remaining = keys;
+        for frames in (1..=100).rev() {
+            let count = PagePace::dx12_batch(remaining, frames);
+            remaining = remaining.saturating_sub(count);
+        }
+        assert_eq!(remaining, 0);
+    }
+    #[test]
+    fn accelerated_play_cannot_outrun_the_loaded_track() {
+        for sign in [-1., 1.] {
+            let mut page = PageCoverage {
+                center: 1000.,
+                viewing: 600.,
+            };
+            let speed = sign * 20.;
+            let mut position = page.center;
+            for _ in 0..180 {
+                position += speed * 0.25 * page.time_factor(position, speed, 5.);
+            }
+            assert_eq!(position, 1000. + sign * 550.);
+            assert_eq!(page.time_factor(position, -speed, 5.), 5.);
+            page.center += sign * 500.;
+            assert_eq!(page.time_factor(position, speed, 5.), 5.);
+        }
+    }
+    #[test]
+    fn pacing_responds_to_train_travel_and_keeps_forward_and_reverse_overlap() {
+        for sign in [-1., 1.] {
+            let mut pace = PagePace::default();
+            let center = 1000.;
+            let next = prefetch(center, center, sign * 20., PAGE_MARGIN).unwrap_or_default();
+            assert_eq!((next - center) * sign, 1.5 * PAGE_MARGIN);
+            let switch = (center + next) * 0.5;
+            assert!((switch - center).abs() < PAGE_MARGIN);
+            assert!((switch - next).abs() < PAGE_MARGIN);
+            pace.observe(center);
+            assert_eq!(pace.frames_left(center, next, center), usize::MAX);
+            for i in 1..=100 {
+                pace.observe(center + sign * f64::from(i));
+            }
+            assert_eq!(pace.frames_left(center, next, center + sign * 100.), 87);
+            assert_eq!(pace.frames_left(center, next, switch + sign), 1);
+        }
+    }
+    #[test]
     fn prefetch_tracks_direction_and_handles_teleports() {
-        assert_eq!(prefetch(1000., 1000., 0.), Some(1250.));
-        assert_eq!(prefetch(1000., 1100., 15.), Some(1350.));
-        assert_eq!(prefetch(1000., 1100., -15.), Some(750.));
-        assert_eq!(prefetch(1000., 900., -15.), Some(650.));
-        assert_eq!(prefetch(1000., 1200., 0.), None);
-        assert_eq!(prefetch(1000., 4800., 0.), Some(4800.));
-        assert_eq!(prefetch(1000., 4800., 15.), Some(4800.));
-        assert_eq!(prefetch(1250., 1125., 18.), Some(1500.));
+        assert_eq!(prefetch(1000., 1000., 0., PAGE_MARGIN), Some(1250.));
+        assert_eq!(prefetch(1000., 1100., 15., PAGE_MARGIN), Some(1375.));
+        assert_eq!(prefetch(1000., 1100., -15., PAGE_MARGIN), Some(625.));
+        assert_eq!(prefetch(1000., 900., -15., PAGE_MARGIN), Some(625.));
+        assert_eq!(prefetch(1000., 1200., 0., PAGE_MARGIN), None);
+        assert_eq!(prefetch(1000., 4800., 0., PAGE_MARGIN), Some(4800.));
+        assert_eq!(prefetch(1000., 4800., 15., PAGE_MARGIN), Some(4800.));
+        assert_eq!(prefetch(1250., 1125., 18., PAGE_MARGIN), Some(1625.));
     }
 }

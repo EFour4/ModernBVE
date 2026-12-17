@@ -1,4 +1,4 @@
-use super::input::{Bindings, Command};
+use super::input::{Bindings, Command, Mode};
 use crate::{Camera, Engine};
 use anyhow::{Context, Result};
 use openbve_rhi::{WindowHandle, desktop::controller_state};
@@ -10,10 +10,73 @@ use winit::{
     event::{KeyEvent, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     keyboard::PhysicalKey,
-    window::{Window, WindowId},
+    window::{Fullscreen, Window, WindowId},
 };
 
+// Graphics/Screen.cs selects a supported display mode by physical size.
+// Keep the native borderless mode for Auto and unavailable combinations.
+#[derive(Clone, Copy)]
+struct DisplayMode {
+    size: [u32; 2],
+    bits: u16,
+}
+impl DisplayMode {
+    fn read(options: &crate::Config) -> Self {
+        let value = |key| {
+            options
+                .get("display", key)
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0)
+        };
+        Self {
+            size: [value("fullscreenWidth"), value("fullscreenHeight")],
+            bits: u16::try_from(value("fullscreenBits")).unwrap_or(0),
+        }
+    }
+    fn rank(self, size: [u32; 2], bits: u16, refresh: u32) -> Option<(bool, u32)> {
+        (size == self.size).then_some((bits == self.bits, refresh))
+    }
+    fn resolve(self, window: &Window) -> Fullscreen {
+        if !self.size.contains(&0)
+            && let Some(monitor) = window.current_monitor()
+        {
+            if monitor.size() == self.size.into() {
+                return Fullscreen::Borderless(Some(monitor));
+            }
+            if let Some((_, mode)) = monitor
+                .video_modes()
+                .filter_map(|m| {
+                    let rank =
+                        self.rank(m.size().into(), m.bit_depth(), m.refresh_rate_millihertz())?;
+                    Some((rank, m))
+                })
+                .max_by_key(|(rank, _)| *rank)
+            {
+                return Fullscreen::Exclusive(mode);
+            }
+            eprintln!(
+                "Fullscreen {}x{} unavailable, using native resolution",
+                self.size[0], self.size[1]
+            );
+        }
+        Fullscreen::Borderless(None)
+    }
+}
+
+#[test]
+fn fullscreen_uses_matching_pixel_mode_and_prefers_requested_depth() {
+    let mode = DisplayMode::read(&crate::Config::parse(
+        "[display]\nfullscreenWidth = 1920\nfullscreenHeight = 1080\nfullscreenBits = 32",
+    ));
+    assert_eq!(mode.rank([1280, 720], 32, 144000), None);
+    let rank = |bits, hz| mode.rank([1920, 1080], bits, hz);
+    assert!(rank(32, 60000) > rank(24, 144000));
+    assert!(rank(32, 144000) > rank(32, 60000));
+    assert_eq!(DisplayMode::read(&crate::Config::default()).size, [0, 0]);
+}
+
 struct Simulator<'a> {
+    display_mode: DisplayMode,
     interval: Duration,
     low_cpu: bool,
     engine: Engine<'a>,
@@ -26,6 +89,7 @@ struct Simulator<'a> {
     next: crate::Next,
     last_frame: Instant,
     fps: f64,
+    frame_log: Option<std::io::BufWriter<std::fs::File>>,
 }
 
 impl Simulator<'_> {
@@ -34,9 +98,28 @@ impl Simulator<'_> {
             Command::Drive(action) => self.engine.input(action)?,
             Command::ToggleHud => self.hud = !self.hud,
             Command::Menu(key) => {
+                use crate::overlay::Menu;
+                use winit::keyboard::KeyCode::{Enter, Escape, NumpadEnter};
+                let enter = matches!(key, Enter | NumpadEnter);
+                let ui = &self.engine.ui;
+                if ui.menu == Menu::Assign && key != Escape {
+                    return Ok(());
+                }
+                if enter && ui.menu == Menu::Reset && ui.selected == 1 {
+                    self.input.config = Some(openbve_formats::interface::Controls::read(
+                        &crate::ui::asset().join("Controls/Default.controls"),
+                    )?);
+                    self.save_controls()?;
+                    self.engine.ui.menu = Menu::Controls;
+                    self.engine.ui.selected = 0;
+                    return Ok(());
+                }
+                let jumping = enter && ui.menu == Menu::Jump && ui.selected != 0;
                 if let Some(next) = self.engine.menu_key(key)? {
                     self.next = next;
                     event_loop.exit();
+                } else if jumping {
+                    self.loaded = false;
                 }
             }
             Command::Fullscreen => {
@@ -45,7 +128,7 @@ impl Simulator<'_> {
                         window
                             .fullscreen()
                             .is_none()
-                            .then_some(winit::window::Fullscreen::Borderless(None)),
+                            .then(|| self.display_mode.resolve(window)),
                     );
                 }
             }
@@ -71,10 +154,8 @@ impl Simulator<'_> {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_frame);
         self.last_frame = now;
-        if self.loaded
-            && !self.engine.ui.paused()
-            && self.window.as_ref().is_some_and(|w| w.has_focus())
-        {
+        if self.loaded && self.window.as_ref().is_some_and(|w| w.has_focus()) {
+            self.input.mode = Mode::from_ui(&self.engine.ui);
             let (buttons, axes) = controller_state().unwrap_or((0, [f32::NAN; 6]));
             for command in self.input.sample(buttons, axes, self.camera) {
                 self.execute(event_loop, command)?;
@@ -114,6 +195,24 @@ impl Simulator<'_> {
             })
             .context("presenting simulator frame")?;
         self.camera = frame.camera;
+        if let Some(log) = &mut self.frame_log {
+            use std::io::Write;
+            let (position, speed, waiting, presents) = self.engine.frame_stats()?;
+            writeln!(
+                log,
+                "{},{},{:.3},{:.3},{:.3},{},{presents},{}",
+                size.width,
+                size.height,
+                elapsed.as_secs_f64() * 1000.,
+                position,
+                speed,
+                u8::from(waiting),
+                self.engine.trial_rate().unwrap_or(1.)
+            )?;
+        }
+        if self.engine.trial_finished() {
+            event_loop.exit();
+        }
         Ok(())
     }
 
@@ -179,71 +278,9 @@ impl Simulator<'_> {
                         }
                         return Ok(());
                     }
-                    if matches!(code, Enter | NumpadEnter)
-                        && self.engine.ui.menu == Menu::Reset
-                        && self.engine.ui.selected == 1
-                    {
-                        self.input.config = Some(openbve_formats::interface::Controls::read(
-                            &crate::ui::asset().join("Controls/Default.controls"),
-                        )?);
-                        self.save_controls()?;
-                        self.engine.ui.menu = Menu::Controls;
-                        self.engine.ui.selected = 0;
-                        return Ok(());
-                    }
-                    if matches!(code, Escape | Pause | F9)
-                        || self.engine.ui.menu != crate::overlay::Menu::Hidden
-                    {
-                        if repeat && !matches!(code, ArrowUp | ArrowDown | PageUp | PageDown) {
-                            return Ok(());
-                        }
-                        let jumping = self.engine.ui.menu == Menu::Jump
-                            && self.engine.ui.selected != 0
-                            && matches!(code, Enter | NumpadEnter);
-                        if let Some(next) = self.engine.menu_key(code)? {
-                            self.next = next;
-                            event_loop.exit();
-                        } else if jumping {
-                            self.loaded = false;
-                        }
-                        return Ok(());
-                    }
-                    let ctrl = self.input.modifiers.control_key();
-                    match code {
-                        F3 if self.camera == Camera::Cab && !ctrl && !repeat => {
-                            self.engine.input(crate::Action::ToggleTimetable)?;
-                            return Ok(());
-                        }
-                        F3 if !repeat => {
-                            self.engine.input(crate::Action::FlyBy)?;
-                            return Ok(());
-                        }
-                        F4 | ArrowDown | ArrowUp
-                            if self.engine.timetable_open() && (code == F4 || ctrl) =>
-                        {
-                            let step = if code == ArrowUp || self.input.modifiers.shift_key() {
-                                -46
-                            } else {
-                                46
-                            };
-                            self.engine.ui.scroll = (self.engine.ui.scroll + step).max(0);
-                            return Ok(());
-                        }
-                        F4 if !repeat => {
-                            self.engine.input(crate::Action::PointOfInterest)?;
-                            return Ok(());
-                        }
-                        PageUp | PageDown if self.camera != Camera::Cab => {
-                            self.engine.input(crate::Action::Car(if code == PageUp {
-                                -1
-                            } else {
-                                1
-                            }))?;
-                            return Ok(());
-                        }
-                        _ => {}
-                    }
                 }
+                self.input.mode = Mode::from_ui(&self.engine.ui);
+                self.input.view = Some((self.camera, self.engine.timetable_open()));
                 if let Some(command) = self.input.keyboard(code, state.is_pressed(), repeat) {
                     self.execute(event_loop, command)?;
                 }
@@ -253,13 +290,16 @@ impl Simulator<'_> {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y.signum() as i32,
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y.signum() as i32,
                 };
+                if self.engine.ui.menu == crate::overlay::Menu::Assign {
+                    return Ok(());
+                }
                 if self.engine.ui.menu != crate::overlay::Menu::Hidden {
                     self.engine.menu_key(if sign > 0 {
                         winit::keyboard::KeyCode::ArrowUp
                     } else {
                         winit::keyboard::KeyCode::ArrowDown
                     })?;
-                } else {
+                } else if !self.engine.ui.paused() {
                     self.engine.input(crate::Action::Zoom(sign))?;
                 }
             }
@@ -289,12 +329,9 @@ impl ApplicationHandler for Simulator<'_> {
                 .clamp(300, 8192)
         };
         let attributes = Window::default_attributes()
-            .with_fullscreen(
-                (config.get("display", "mode") == Some("fullscreen"))
-                    .then_some(winit::window::Fullscreen::Borderless(None)),
-            )
             .with_title(crate::MODERNBVE_VERSION_DISPLAY)
             .with_window_icon(crate::ui::window_icon().ok())
+            .with_maximized(config.get("display", "maximized") == Some("true"))
             .with_inner_size(LogicalSize::new(
                 dimension("windowWidth", 960),
                 dimension("windowHeight", 600),
@@ -302,6 +339,12 @@ impl ApplicationHandler for Simulator<'_> {
             .with_min_inner_size(LogicalSize::new(540, 304));
         match event_loop.create_window(attributes) {
             Ok(window) => {
+                if config
+                    .get("display", "mode")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("fullscreen"))
+                {
+                    window.set_fullscreen(Some(self.display_mode.resolve(&window)));
+                }
                 self.last_frame = Instant::now();
                 window.request_redraw();
                 self.window = Some(Arc::new(window));
@@ -383,7 +426,22 @@ pub(super) fn run(
         .and_then(|v| v.parse::<u32>().ok())
         .filter(|v| *v > 0)
         .unwrap_or(120);
+    engine.start_trial()?;
     let mut simulator = Simulator {
+        frame_log: if preferences.get("quality", "frameLog") == Some("true") {
+            use std::io::Write;
+            let mut out = std::io::BufWriter::new(std::fs::File::create(
+                crate::ui::settings().join("frames.csv"),
+            )?);
+            writeln!(
+                out,
+                "width,height,interval_ms,metres,kmh,waiting,vendor_presents,trial_rate"
+            )?;
+            Some(out)
+        } else {
+            None
+        },
+        display_mode: DisplayMode::read(&preferences),
         low_cpu: false,
         interval: Duration::from_secs_f64(1. / f64::from(fps.min(1000))),
         engine,

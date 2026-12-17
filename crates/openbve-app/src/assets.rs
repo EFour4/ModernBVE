@@ -21,6 +21,36 @@ pub use instruments::Instruments;
 mod environment;
 mod placements;
 pub const PAGE_MARGIN: f64 = 250.;
+
+pub fn page_reserve(viewing: f64) -> f64 {
+    PAGE_MARGIN + viewing * 0.5
+}
+
+/// Track distance in metres. Options.cs defaults to 600 and enforces at
+/// least 200. Bound the streamed page to the launcher's largest preset.
+#[derive(Clone, Copy, Debug)]
+pub struct ViewingDistance(f64);
+impl ViewingDistance {
+    pub fn new(metres: u32) -> Self {
+        Self(f64::from(metres.clamp(200, 3200)))
+    }
+    pub fn metres(self) -> f64 {
+        self.0
+    }
+    // The sky model was sized for a 220 m corridor. Preserve its angular
+    // proportions and move the far plane with it for longer sight lines.
+    fn sky_scale(self) -> f64 {
+        (self.0 / 220.).max(1.)
+    }
+    pub fn far_plane(self) -> f64 {
+        1000. * self.sky_scale()
+    }
+}
+impl Default for ViewingDistance {
+    fn default() -> Self {
+        Self::new(600)
+    }
+}
 pub use environment::Inputs;
 #[cfg(test)]
 use environment::darkness;
@@ -33,6 +63,7 @@ use std::{
 
 #[derive(Default)]
 pub struct Assets {
+    viewing: ViewingDistance,
     background: Vec<Part>,
     cab: Vec<Instance>,
     models: HashMap<PathBuf, Vec<Arc<Model>>>,
@@ -44,6 +75,7 @@ pub struct Assets {
     cars: Vec<Option<(PathBuf, bool)>>,
 }
 
+#[derive(Clone)]
 struct Part {
     meshlet: Meshlet,
     color: [u8; 4],
@@ -84,9 +116,22 @@ struct Textures {
     report: LoadReport,
     images: Vec<RawImageRgba8>,
     ids: HashMap<TextureKey, Option<ImageId>>,
+    previous: PageCache,
+    current: PageCache,
+    prototypes: HashMap<(PathBuf, [bool; 2]), Vec<Part>>,
 }
 
-#[derive(Hash, Eq, PartialEq)]
+/// Decoded sources for the immediately adjacent page. Never shared between
+/// routes, and never retains page-local image IDs, GPU handles or animation.
+#[derive(Default)]
+pub(super) struct PageCache {
+    meshes: HashMap<PathBuf, StaticMesh32>,
+    images: HashMap<TextureKey, RawImageRgba8>,
+    bytes: usize,
+    limit: usize,
+}
+
+#[derive(Hash, Eq, PartialEq, Clone)]
 struct TextureKey {
     path: String,
     mask: Option<String>,
@@ -112,22 +157,33 @@ impl Textures {
                 .transparent_color
                 .filter(|_| !material.transparent_bmp_only || bmp),
         };
-        *self
-            .ids
-            .entry(key)
-            .or_insert_with(|| match material.load_texture(slot) {
-                Ok(Some(image)) => {
-                    let id = ImageId(self.images.len());
-                    self.images.push(image);
-                    Some(id)
+        if let Some(id) = self.ids.get(&key) {
+            return *id;
+        }
+        let loaded = match self.previous.images.remove(&key) {
+            Some(image) => Ok(Some(image)),
+            None => material.load_texture(slot),
+        };
+        let id = match loaded {
+            Ok(Some(image)) => {
+                let bytes = image.rgba.len();
+                if bytes <= self.current.limit.saturating_sub(self.current.bytes) {
+                    self.current.bytes += bytes;
+                    self.current.images.insert(key.clone(), image.clone());
                 }
-                Ok(None) => None,
-                Err(error) => {
-                    self.report.failed(name, &error);
-                    eprintln!("Skipping texture {name}: {error}");
-                    None
-                }
-            })
+                let id = ImageId(self.images.len());
+                self.images.push(image);
+                Some(id)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                self.report.failed(name, &error);
+                eprintln!("Skipping texture {name}: {error}");
+                None
+            }
+        };
+        self.ids.insert(key, id);
+        id
     }
 
     fn parts(
@@ -141,7 +197,7 @@ impl Textures {
         if mesh.indices.is_empty() {
             return Ok(parts);
         }
-        let batches = atlas.insert(mesh)?;
+        let batches = atlas.insert_full_detail(mesh)?;
         // OpenBveApi/Objects/Mesh.cs:89-126 checks every referenced UV.
         let mut inferred = [false; 2];
         for v in mesh
@@ -183,9 +239,21 @@ impl Textures {
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("animated"))
         {
+            let mesh = match self.previous.meshes.remove(path) {
+                Some(mesh) => mesh,
+                None => read_mesh(path)?,
+            };
+            let parts = self.parts(atlas, &mesh, [false; 2])?;
+            let bytes = std::mem::size_of_val(mesh.vertices.as_slice())
+                + std::mem::size_of_val(mesh.indices.as_slice())
+                + std::mem::size_of_val(mesh.batches.as_slice());
+            if bytes <= self.current.limit.saturating_sub(self.current.bytes) {
+                self.current.bytes += bytes;
+                self.current.meshes.insert(path.to_owned(), mesh);
+            }
             return Ok(vec![Model {
                 declaration: None,
-                states: vec![self.parts(atlas, &read_mesh(path)?, [false; 2])?],
+                states: vec![parts],
             }]);
         }
         let collection = load_animated(path, None)?;
@@ -212,11 +280,19 @@ impl Textures {
         for object in objects {
             let repeat = object.declaration.texture_repeat();
             let mut states = Vec::new();
-            for slot in object.states {
-                states.push(match slot {
-                    Some(mesh) => self.parts(atlas, &mesh, repeat)?,
-                    None => Vec::new(),
-                });
+            for (slot, source) in object.states.into_iter().zip(object.sources) {
+                let Some(mesh) = slot else {
+                    states.push(Vec::new());
+                    continue;
+                };
+                let key = (source.context("missing animated state source")?, repeat);
+                if let Some(parts) = self.prototypes.get(&key) {
+                    states.push(parts.clone());
+                } else {
+                    let parts = self.parts(atlas, &mesh, repeat)?;
+                    self.prototypes.insert(key, parts.clone());
+                    states.push(parts);
+                }
             }
             models.push(Model {
                 declaration: Some(object.declaration),
@@ -239,6 +315,21 @@ pub(crate) fn route_objects(path: &Path) -> Option<PathBuf> {
 }
 
 impl Assets {
+    pub(super) fn reuse_sources(&mut self, previous: PageCache, budget: u64) {
+        self.textures.previous = previous;
+        self.textures.current.limit = (budget / 8).min(512 << 20) as usize;
+    }
+
+    pub(super) fn finish_sources(&mut self) -> PageCache {
+        self.textures.previous = PageCache::default();
+        std::mem::take(&mut self.textures.current)
+    }
+    pub fn with_viewing(viewing: ViewingDistance) -> Self {
+        Self {
+            viewing,
+            ..Default::default()
+        }
+    }
     fn cache(&mut self, atlas: &mut MeshAtlas, path: &Path) -> bool {
         !self
             .models
@@ -282,7 +373,8 @@ impl Assets {
         let objects = route_objects(folder);
         let vfs = AssetVfs::new(objects.as_deref().unwrap_or(folder))?;
         placements::populate(self, atlas, r, &vfs, center)?;
-        self.background = background::load(&mut self.textures, atlas, r, &vfs, center)?;
+        self.background =
+            background::load(&mut self.textures, atlas, r, &vfs, center, self.viewing)?;
         self.objects = Some(vfs);
         self.scenery.sort_by(|a, b| a.0.total_cmp(&b.0));
         Ok(())
@@ -326,6 +418,9 @@ impl Assets {
             .cab
             .iter()
             .flat_map(|entry| entry.model.states.iter().flatten())
+            // The same horizon fills the screen across adjacent pages.
+            // Its angular size doesn't shrink with the viewing distance.
+            .chain(self.background.iter())
             .flat_map(|part| {
                 [
                     part.material.day,
@@ -341,11 +436,12 @@ impl Assets {
         pinned
     }
     pub fn prewarm_keys(&self) -> Vec<openbve_render::lighting::BlasKey> {
+        let mut seen = std::collections::HashSet::new();
         self.models
             .values()
             .flatten()
             .flat_map(|model| model.states.iter().flatten())
-            .filter(|part| part.color[3] == 255)
+            .filter(|part| part.color[3] == 255 && seen.insert(part.meshlet.first_index))
             .map(|part| openbve_render::lighting::BlasKey::new(&part.meshlet, Some(part.material)))
             .collect()
     }
@@ -368,6 +464,8 @@ impl Assets {
                 .collect::<Vec<_>>()
         };
         Playback {
+            draw_capacity: Default::default(),
+            viewing: self.viewing,
             report: std::mem::take(&mut self.textures.report),
             cab: std::mem::take(&mut self.cab),
             background: std::mem::take(&mut self.background),
@@ -405,6 +503,7 @@ impl Instance {
         ctx: &Inputs,
         placement: Placement,
         out: &mut Vec<Draw<'a>>,
+        volume: Option<&openbve_render::lighting::RayVolume>,
     ) -> Result<()> {
         let frame = if let Some(animation) = &self.animation {
             let mut state = animation
@@ -474,7 +573,14 @@ impl Instance {
             },
             other => other,
         };
+        let visible = match (volume, placement) {
+            (Some(volume), Placement::Fixed(pose)) => Some(volume.for_model(pose)),
+            _ => None,
+        };
         for part in parts {
+            if visible.as_ref().is_some_and(|test| !test(&part.meshlet)) {
+                continue;
+            }
             let mut material = part.material;
             material.night_blend = ctx.night;
             if let Some(frame) = frame {
@@ -509,6 +615,8 @@ pub struct CabGlyph {
     pub angle_x: f64,
 }
 pub struct Playback {
+    draw_capacity: std::cell::Cell<usize>,
+    viewing: ViewingDistance,
     pub report: LoadReport,
     timetable_paths: HashMap<usize, PathBuf>,
     background: Vec<Part>,
@@ -518,6 +626,17 @@ pub struct Playback {
     timetables: HashMap<i32, [Option<ImageId>; 2]>,
 }
 impl Playback {
+    /// A scenery page boundary is not a cab change. Keep the animation
+    /// clocks, previous script values and damping while using the new
+    /// page's geometry and texture IDs.
+    pub fn continue_cab(&mut self, previous: &mut Self) {
+        for (new, old) in self.cab.iter_mut().zip(&mut previous.cab) {
+            if new.model.declaration == old.model.declaration {
+                std::mem::swap(&mut new.animation, &mut old.animation);
+            }
+        }
+    }
+
     pub fn background(&self, eye: Pose) -> Vec<Draw<'_>> {
         background::draw(&self.background, eye)
     }
@@ -550,19 +669,36 @@ impl Playback {
         }
         inputs
     }
+    #[cfg(test)]
     pub fn scenery(&self, ctx: &Inputs) -> Result<Vec<Draw<'_>>> {
-        let mut draws = Vec::new();
-        let start = self.scenery.partition_point(|s| s.0 < ctx.position - 220.);
+        self.scenery_in(ctx, None)
+    }
+    pub fn scenery_in(
+        &self,
+        ctx: &Inputs,
+        volume: Option<&openbve_render::lighting::RayVolume>,
+    ) -> Result<Vec<Draw<'_>>> {
+        let mut draws = Vec::with_capacity(self.draw_capacity.get());
+        let distance = self.viewing.metres();
+        let start = self
+            .scenery
+            .partition_point(|s| s.0 < ctx.position - distance);
         for (z, pose, instances) in self
             .scenery
             .iter()
             .skip(start)
-            .take_while(|s| s.0 <= ctx.position + 220.)
+            .take_while(|s| s.0 <= ctx.position + distance)
         {
             for instance in instances {
-                instance.append(&ctx.at(*z, *pose), Placement::Fixed(*pose), &mut draws)?;
+                instance.append(
+                    &ctx.at(*z, *pose),
+                    Placement::Fixed(*pose),
+                    &mut draws,
+                    volume,
+                )?;
             }
         }
+        self.draw_capacity.set(draws.len().saturating_add(2048));
         Ok(draws)
     }
     pub fn car(
@@ -591,6 +727,7 @@ impl Playback {
                     previous: face(previous),
                 },
                 &mut draws,
+                None,
             )?;
         }
         Ok(Some(draws))
@@ -624,7 +761,10 @@ mod tests {
             1,
         )?;
         let mut assets = Assets::default();
-        assets.load_route(&mut MeshAtlas::default(), &r, &path, 0.)?;
+        let mut atlas = MeshAtlas::default();
+        assets.load_route(&mut atlas, &r, &path, 0.)?;
+        // Repeating a state should share the mesh while retaining both script slots.
+        assert_eq!(assets.textures.prototypes.len(), 1);
         r.settings.timetable_day.insert(0, "day.png".into());
         r.settings.timetable_night.insert(0, "night.png".into());
         assets.load_timetables(&r, Some(base))?;
@@ -668,7 +808,7 @@ mod tests {
             "With Structure\n.Rail(0) box.csv\n.Ground(0) box.csv\n.WallL(1) box.csv\n.FreeObj(1) box.csv\nWith Track\n0,.Height 4,.RailStart 1;5;1;0,.Wall 1;-1;1\n10,.FreeObj 1;1;2;3\n25,.Rail 1;5;1;0\n600,.Pitch 0",
             1,
         )?;
-        let mut assets = Assets::default();
+        let mut assets = Assets::with_viewing(ViewingDistance::new(220));
         assets.load_route(&mut MeshAtlas::default(), &r, &path, 0.)?;
         let positions = assets
             .scenery
@@ -685,7 +825,14 @@ mod tests {
             2
         );
         assert!(positions.contains(&DVec3::new(7., 4., 10.)));
-        assert!(positions.iter().all(|v| v.z <= PAGE_MARGIN + 220.));
+        // Include the furthest block when standing at the end of the
+        // overlap, without instantiating the rest of the route.
+        assert!(positions.iter().any(|v| v.z == 575.));
+        assert!(
+            positions
+                .iter()
+                .all(|v| v.z <= 220. + page_reserve(220.) + 16.)
+        );
         Ok(())
     }
 
@@ -729,11 +876,60 @@ mod tests {
         assert!(
             playback
                 .scenery(&Inputs {
-                    position: 500.,
+                    position: 631.,
                     ..Default::default()
                 })?
                 .is_empty()
         );
+        Ok(())
+    }
+
+    #[test]
+    fn late_page_preserves_two_kilometres_at_the_hold_boundary() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("post.csv"), "CreateMeshBuilder\nCube,1,2,1")?;
+        let path = dir.path().join("route.csv");
+        let route = openbve_formats::route::parse_route(
+            &path,
+            "Structure.FreeObj(1) post.csv\nWith Track\n0,.Pitch 0\n3250,.FreeObj 0;1\n3275,.FreeObj 0;1\n3500,.Pitch 0",
+            1,
+        )?;
+        let mut assets = Assets::with_viewing(ViewingDistance::new(2000));
+        assets.load_route(&mut MeshAtlas::default(), &route, &path, 0.)?;
+        assert_eq!(assets.scenery.len(), 1);
+        let playback = assets.playback();
+        assert!(playback.scenery(&Inputs::default())?.is_empty());
+        assert_eq!(
+            playback
+                .scenery(&Inputs {
+                    position: 1250.,
+                    ..Default::default()
+                })?
+                .len(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn viewing_distance_controls_both_resident_and_visible_objects() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(dir.path().join("post.csv"), "CreateMeshBuilder\nCube,1,2,1")?;
+        let path = dir.path().join("route.csv");
+        let route = openbve_formats::route::parse_route(
+            &path,
+            "Structure.FreeObj(1) post.csv\nWith Track\n0,.Pitch 0\n400,.FreeObj 0;1\n700,.FreeObj 0;1\n900,.Pitch 0",
+            1,
+        )?;
+        for (metres, loaded, visible) in [(200, 1, 0), (600, 2, 1), (800, 2, 2)] {
+            let mut assets = Assets::with_viewing(ViewingDistance::new(metres));
+            assets.load_route(&mut MeshAtlas::default(), &route, &path, 0.)?;
+            assert_eq!(assets.scenery.len(), loaded);
+            assert_eq!(
+                assets.playback().scenery(&Inputs::default())?.len(),
+                visible
+            );
+        }
         Ok(())
     }
 }

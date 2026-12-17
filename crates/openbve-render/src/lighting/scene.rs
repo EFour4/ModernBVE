@@ -7,6 +7,51 @@ use crate::{Placement, Surface};
 use openbve_rhi::{BufferKind, BufferUpload, Instance};
 use std::collections::HashMap;
 
+/// World-space half spaces for all possible inline-ray hits, expressed
+/// relative to the current eye. They include off-camera shadow casters.
+pub struct RayVolume {
+    origin: FloatingOrigin,
+    planes: [glam::Vec4; 5],
+}
+
+impl RayVolume {
+    pub fn new(camera: Camera, sun: Vec3, path_tracing: bool) -> Self {
+        let origin = FloatingOrigin::new(camera.eye.position);
+        let vp =
+            camera.projection * origin.view_matrix(camera.eye.position, camera.eye.orientation);
+        let [w, x, y] = [vp.row(3), vp.row(0), vp.row(1)];
+        // Include the entire jitter envelope, even on small viewports.
+        let a = w * (1. + 2. / camera.extent[0].max(1) as f32);
+        let b = w * (1. + 2. / camera.extent[1].max(1) as f32);
+        let planes = [w, a + x, a - x, b + y, b - y].map(|p| {
+            let n = p.truncate().normalize_or_zero();
+            // trace.{hlsl,wgsl}: 150 m glossy ray, or up to 3 x 40 m diffuse
+            // bounce followed by a 1 km sun ray. Allow 5 m of sun-disc
+            // spread plus 1 m of transform and surface-offset tolerance.
+            let margin = if path_tracing { 126. } else { 46. };
+            let reach = (margin + 1000. * (-n.dot(sun.normalize_or_zero())).max(0.)).max(151.);
+            n.extend(reach)
+        });
+        Self { origin, planes }
+    }
+
+    pub fn for_model(&self, pose: crate::Pose) -> impl Fn(&Meshlet) -> bool + use<> {
+        let transpose = self
+            .origin
+            .model_matrix(pose.position, pose.orientation)
+            .transpose();
+        let planes = self.planes.map(|p| transpose * p);
+        move |mesh| {
+            let center = mesh.min + mesh.max;
+            let span = mesh.max - mesh.min;
+            planes.iter().all(|p| {
+                let n = p.truncate();
+                n.dot(center) + n.abs().dot(span) + 2. * p.w >= 0.
+            })
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 struct Range(u32, u32, bool);
 
@@ -314,7 +359,41 @@ impl<D: AccelerationDevice> LitRenderer<D> {
         for run in scene.runs {
             transforms.extend(run.transforms(origin)?);
         }
-        let mut models = Vec::new();
+        // The desktop loader has already built immutable BLASes for every
+        // authored state. Borrow them directly while the page is unchanged,
+        // avoiding a second hash lookup and an intermediate matrix array.
+        if transforms.is_empty() && !page.fixed.is_empty() {
+            let mut instances = Vec::with_capacity(scene.draws.len());
+            let mut complete = true;
+            for (id, draw) in scene.draws.iter().enumerate() {
+                let (surface, state) = self.base.materials.pack(draw)?;
+                if matches!(surface, Surface::Glass) || state[2] & 32 != 0 {
+                    continue;
+                }
+                let mut range = Range::new(draw.meshlet);
+                range.2 = matches!(surface, Surface::Cutout);
+                let (Some(blas), Placement::Fixed(p) | Placement::Moving { current: p, .. }) =
+                    (page.fixed.get(&range), draw.placement)
+                else {
+                    complete = false;
+                    break;
+                };
+                let model = origin.model_matrix(p.position, p.orientation);
+                instances.push(Instance {
+                    blas,
+                    id: id as u32,
+                    mask: 255,
+                    transform: std::array::from_fn(|i| model.row(i).to_array()),
+                });
+            }
+            if complete {
+                return (!instances.is_empty())
+                    .then(|| device.build_tlas(&instances))
+                    .transpose()
+                    .map_err(Into::into);
+            }
+        }
+        let mut models = Vec::with_capacity(scene.draws.len());
         let mut active = 0;
         for (id, draw) in scene.draws.iter().enumerate() {
             let (surface, state) = self.base.materials.pack(draw)?;
@@ -324,7 +403,12 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             let mut range = Range::new(draw.meshlet);
             range.2 = matches!(surface, Surface::Cutout);
             let (handle, model) = match draw.placement {
-                Placement::Moving { current, .. } if !range.2 => {
+                // Rigid animation changes the instance transform, not the
+                // atlas geometry. Prefer a prewarmed BLAS for each state
+                // over extracting and remapping its vertices every frame.
+                Placement::Moving { current, .. }
+                    if !range.2 && !page.fixed.contains_key(&range) =>
+                {
                     self.pool
                         .acquire(device, active, range.extract(&page.source)?)?;
                     active += 1;
@@ -370,4 +454,37 @@ impl<D: AccelerationDevice> LitRenderer<D> {
         }
         Ok(Some(device.build_tlas(&instances)?))
     }
+}
+
+#[test]
+fn ray_volume_keeps_offscreen_casters_and_reflections() -> anyhow::Result<()> {
+    let eye = crate::Pose {
+        position: WorldPos64(glam::DVec3::Z * 150_000.),
+        orientation: openbve_math::Orientation64::IDENTITY,
+    };
+    let camera = Camera {
+        eye,
+        extent: [2388, 1579],
+        projection: openbve_math::perspective_lh(
+            openbve_math::Radians64(45f64.to_radians()),
+            1.51,
+            0.15,
+            9000.,
+            openbve_math::DepthMode::ReverseZ,
+        )?,
+    };
+    let volume = RayVolume::new(camera, Vec3::Y, false);
+    let visible = volume.for_model(eye);
+    let point = |p| Meshlet {
+        min: p,
+        max: p,
+        first_index: 0,
+        index_count: 3,
+        vertex_count: 3,
+    };
+    assert!(visible(&point(Vec3::Z * 2000.)));
+    assert!(visible(&point(Vec3::Y * 990.)));
+    assert!(visible(&point(-Vec3::Z * 149.)));
+    assert!(!visible(&point(-Vec3::Z * 500.)));
+    Ok(())
 }

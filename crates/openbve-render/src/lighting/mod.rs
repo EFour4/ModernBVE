@@ -1,8 +1,8 @@
-//! Hybrid lighting between the four-sample resolve and TAA. Both paths
+//! Hybrid lighting between the coverage resolve and TAA. Both paths
 //! consume the same camera-relative surface, motion and material buffers.
 mod fallback;
 mod scene;
-pub use scene::{BlasKey, PageUpload, RoutePage};
+pub use scene::{BlasKey, PageUpload, RayVolume, RoutePage};
 
 use crate::{
     Camera, Draw, Frame, RenderError, Renderer,
@@ -12,7 +12,9 @@ use crate::{
 use RenderError::Invalid;
 use glam::Vec3;
 use openbve_math::{FloatingOrigin, WorldPos64};
-use openbve_rhi::{AccelerationDevice, CommandEncoder, Device, Queue, RayTracingTier, Shader};
+use openbve_rhi::{
+    AccelerationDevice, Buffer, CommandEncoder, Device, Queue, RayTracingTier, Shader,
+};
 
 #[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RtMode {
@@ -20,6 +22,7 @@ pub enum RtMode {
     Auto,
     On,
     Off,
+    Path,
 }
 impl std::str::FromStr for RtMode {
     type Err = RenderError;
@@ -28,7 +31,8 @@ impl std::str::FromStr for RtMode {
             "auto" => Ok(Self::Auto),
             "on" => Ok(Self::On),
             "off" => Ok(Self::Off),
-            _ => Err(Invalid("--rt requires auto, on or off")),
+            "path" => Ok(Self::Path),
+            _ => Err(Invalid("--rt requires auto, on, path or off")),
         }
     }
 }
@@ -74,15 +78,16 @@ enum Passes<P> {
         light: P,
     },
     Inline {
-        generate: P,
-        bounce: P,
         temporal: P,
         first: P,
         second: P,
+        noisy: P,
     },
 }
 
 pub struct LitRenderer<D: AccelerationDevice> {
+    path_tracing: bool,
+    rr: bool,
     base: Renderer<D>,
     passes: Passes<D::Pipeline>,
     composite: D::Pipeline,
@@ -101,12 +106,16 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             LightingPath::Inline => {
                 let shader = [COMMON, include_str!("inline.wgsl")].join("\n");
                 Passes::Inline {
-                    generate: compile(&shader, "generate_rays")?,
-                    bounce: compile(&shader, "bounce_rays")?,
                     temporal: compile(&shader, "temporal")?,
                     first: compile(&shader, "wavelet_one")?,
                     second: compile(&shader, "wavelet_two")?,
+                    noisy: compile(&shader, "noisy")?,
                 }
+            }
+            LightingPath::Raster if mode == RtMode::Path => {
+                return Err(Invalid(
+                    "path tracing requires DXR 1.1 or Vulkan ray queries",
+                ));
             }
             LightingPath::Raster => Passes::Raster {
                 clear: compile(fallback::SHADOWS, "clear_shadows")?,
@@ -115,6 +124,8 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             },
         };
         Ok(Self {
+            path_tracing: mode == RtMode::Path,
+            rr: false,
             passes,
             base: Renderer::new(device)?,
             composite: compile(COMMON, "composite")?,
@@ -123,11 +134,28 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             route_light: None,
         })
     }
+    pub fn set_ray_reconstruction(&mut self, enabled: bool) -> Result<()> {
+        if enabled && self.path() != LightingPath::Inline {
+            return Err(Invalid("Ray Reconstruction requires hardware ray tracing"));
+        }
+        if enabled != self.rr {
+            self.base.invalidate_history();
+            self.rr = enabled;
+        }
+        Ok(())
+    }
+    pub fn ray_volume(&self, camera: Camera, sun: Vec3) -> Option<RayVolume> {
+        (self.path() == LightingPath::Inline)
+            .then(|| RayVolume::new(camera, sun, self.path_tracing))
+    }
     pub fn path(&self) -> LightingPath {
         match self.passes {
             Passes::Inline { .. } => LightingPath::Inline,
             Passes::Raster { .. } => LightingPath::Raster,
         }
+    }
+    pub fn set_coverage_samples(&mut self, count: u32) -> Result<()> {
+        self.base.set_coverage_samples(count)
     }
     pub fn set_shadow_resolution(&mut self, resolution: u32) -> Result<()> {
         if !(16..=4096).contains(&resolution) {
@@ -160,6 +188,9 @@ impl<D: AccelerationDevice> LitRenderer<D> {
     /// of the next frame buffer, ready for the swapchain fragment shader.
     pub fn set_presentation_metadata(&mut self, words: Vec<u32>) {
         self.base.presentation = words;
+    }
+    pub fn set_output_words(&mut self, words: u32) {
+        self.base.set_output_words(words);
     }
 
     /// Images are decoded and color-keyed by openbve-formats.
@@ -194,7 +225,7 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             .as_mut()
             .ok_or(Invalid("unfinished texture transfer"))?;
         std::mem::swap(&mut self.base.materials, active);
-        self.reset();
+        self.base.invalidate_history();
         Ok(upload)
     }
     pub fn render(
@@ -211,10 +242,33 @@ impl<D: AccelerationDevice> LitRenderer<D> {
         {
             return Err(Invalid("draw material table"));
         }
-        let tlas = if self.path() == LightingPath::Inline {
-            self.tlas(device, page, camera, &scene)?
+        let inline = self.path() == LightingPath::Inline;
+        let (tlas, prepared) = if inline && scene.runs.is_empty() && scene.draws.len() >= 8192 {
+            // Large corridor pages have tens of thousands of bounds. Only
+            // send immutable draw data and reusable CPU scratch to the worker.
+            let job = self
+                .base
+                .visibility_job(camera, page.gpu.indices.size_bytes() / 4)?;
+            let draws = scene.draws;
+            std::thread::scope(|scope| -> Result<_> {
+                let worker = std::thread::Builder::new()
+                    .name("visibility".into())
+                    .spawn_scoped(scope, move || job.run(draws, 0));
+                let tlas = self.tlas(device, page, camera, &scene);
+                let prepared = match worker {
+                    Ok(handle) => Some(
+                        handle
+                            .join()
+                            .map_err(|_| Invalid("visibility worker interrupted"))??,
+                    ),
+                    Err(_) => None,
+                };
+                Ok((tlas?, prepared))
+            })?
+        } else if inline {
+            (self.tlas(device, page, camera, &scene)?, None)
         } else {
-            None
+            (None, None)
         };
         let trace = |buffer: &D::Buffer, groups| {
             if let Some(tlas) = &tlas {
@@ -223,6 +277,8 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             Ok(())
         };
         let plan = LightingPlan {
+            rr: self.rr,
+            path_tracing: self.path_tracing,
             passes: &self.passes,
             composite: &self.composite,
             trace: &trace,
@@ -237,6 +293,7 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             device,
             camera,
             FrameScene {
+                prepared,
                 atlas: &page.gpu,
                 draws: scene.draws,
                 runs: scene.runs,
@@ -250,6 +307,8 @@ impl<D: AccelerationDevice> LitRenderer<D> {
 type Trace<'a, B> = dyn Fn(&B, [u32; 3]) -> Result<()> + 'a;
 
 pub(crate) struct LightingPlan<'a, D: Device> {
+    pub(crate) rr: bool,
+    path_tracing: bool,
     passes: &'a Passes<D::Pipeline>,
     composite: &'a D::Pipeline,
     trace: &'a Trace<'a, D::Buffer>,
@@ -282,7 +341,7 @@ impl<D: Device> LightingPlan<'_, D> {
     ) -> Result<Packed> {
         let n = data[1] * data[2];
         let input = data.len();
-        let mut header = [0u32; 22];
+        let mut header = [0u32; 23];
         if let Some(colors) = self.route_light {
             header[20..22].copy_from_slice(&colors);
         }
@@ -327,26 +386,37 @@ impl<D: Device> LightingPlan<'_, D> {
                     data.extend(p.irradiance.extend(0.).to_array().map(f32::to_bits));
                 }
                 header[7] = allocate(words, 4 * self.resolution * self.resolution)?;
+                header[0] = allocate(words, n)?;
             }
             Passes::Inline { .. } => {
-                data[14] = 4; // central and disk sun samples, cosine hemisphere, glossy
-                data[15] = allocate(words, n * 32)?;
+                // Private inline-lighting dispatch in trace.{wgsl,hlsl}. Trace
+                // the sun, diffuse path, bounce shadow and glossy path in one
+                // invocation. Keep only the six hit words used by SVGF.
+                data[14] = 0x8000_0004;
+                data[15] = allocate(words, n * 6)?;
                 header[17] = data[15];
-                header[18] = allocate(words, n * 8)?;
                 header[11] = phase;
-                let history_words = n * 8;
-                header[12] = allocate(words, history_words)?;
-                if let Some(last) = last {
-                    packed.copy = Some((last.0, header[12], history_words));
-                    header[16] = 1;
+                header[22] = u32::from(self.path_tracing);
+                if self.rr {
+                    // Linear RGB and world-space glossy hit distance, four f32s.
+                    // The native denoiser's two histories are unnecessary for RR.
+                    header[18] = allocate(words, 4 * n)?;
+                } else {
+                    let history_words = n * 8;
+                    header[12] = allocate(words, history_words)?;
+                    if let Some(last) = last {
+                        packed.copy = Some((last.0, header[12], history_words));
+                        header[16] = 1;
+                    }
+                    header[13] = allocate(words, history_words)?;
+                    packed.history = Some(LightingHistory(header[13]));
+                    // The temporal pass consumes previous history before the
+                    // wavelet passes need their intermediate RGB storage.
+                    header[14] = header[12];
                 }
-                header[13] = allocate(words, history_words)?;
-                packed.history = Some(LightingHistory(header[13]));
-                header[14] = allocate(words, n * 4)?;
                 header[15] = u32::from(self.empty);
             }
         }
-        header[0] = allocate(words, n)?;
         header[1] = allocate(words, n * 8)?;
         header[19] = allocate(words, n)?; // emission bypasses diffuse lighting and SVGF
         data[input..input + header.len()].copy_from_slice(&header);
@@ -371,26 +441,28 @@ impl<D: Device> LightingPlan<'_, D> {
                 encoder.dispatch(clear, buffer, [size, size, 4])?;
                 encoder.dispatch(shadows, buffer, [bins, 4, 16])?;
                 encoder.dispatch(light, buffer, groups)?;
+                encoder.dispatch(self.composite, buffer, groups)?;
             }
             Passes::Inline {
-                generate,
-                bounce,
                 temporal,
                 first,
                 second,
+                noisy,
             } => {
-                for pass in [generate, bounce] {
-                    encoder.dispatch(pass, buffer, groups)?;
+                if !self.empty {
                     device.queue().submit(encoder)?;
                     (self.trace)(buffer, groups)?;
                     encoder = device.create_encoder();
                 }
-                for pass in [temporal, first, second] {
-                    encoder.dispatch(pass, buffer, groups)?;
+                if self.rr {
+                    encoder.dispatch(noisy, buffer, groups)?;
+                } else {
+                    for pass in [temporal, first, second] {
+                        encoder.dispatch(pass, buffer, groups)?;
+                    }
                 }
             }
         }
-        encoder.dispatch(self.composite, buffer, groups)?;
         Ok(encoder)
     }
 }

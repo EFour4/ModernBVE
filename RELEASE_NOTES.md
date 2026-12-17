@@ -1,31 +1,47 @@
-# ModernBVE v1.14.1.4rs beta 1
+# ModernBVE v1.14.1.4rs beta 2
 
-**Beta 1 refresh.** This release includes the new orange ModernBVE logo, a Windows x64 build and experimental builds for Apple Silicon Macs and Linux x86_64. If you downloaded the first Windows ZIP, download its updated checksum as well.
+Beta 2 adds experimental **multi-bounce path tracing** on Vulkan and DX12, **NVIDIA Ray Reconstruction** on Windows DX12 and route announcements. It also fixes the launcher’s folder navigation and the speedometer needle dropping when scenery changes.
 
-**macOS and Linux gameplay is untested.** The builds check startup with `--version`. Rendering, audio, gamepads and driving have not been verified on either platform. Windows ATS plugins are unavailable, so plugin-dependent cab displays, train protection and automatic driving may be missing.
+![Tuen Ma Line viaduct from the SP1900 ver2022](https://raw.githubusercontent.com/EFour4/ModernBVE/v1.14.1.4rs-beta.2/docs/beta2/viaduct.jpg)
 
-ModernBVE is an independent project unaffiliated with the OpenBVE team. Expect bugs, parser edge cases and driver-specific rendering issues. Please [report problems to ModernBVE](https://github.com/EFour4/ModernBVE/issues/new/choose), separately from upstream OpenBVE.
+*Captured in ModernBVE on TMLDN 20144 with SP1900 ver2022. DX12, 2,000 m viewing distance, path tracing, DLSS Quality Ray Reconstruction, 2560 × 1369 output and frame generation off. Community routes and trains are separate downloads.*
 
-### Install
+## Try the new graphics modes
 
-Download the matching archive and its SHA-256 file. Verify the hash and extract the whole archive outside UserData. The GitHub source archives do not contain builds.
+- Choose **Path** under Ray Tracing on a supported Vulkan or DX12 GPU. The renderer rasterizes primary surfaces, then traces up to three diffuse segments with direct sunlight, emissive surfaces and a separate glossy ray. This costs more than standard RT. Use **Auto** to restore the default.
+- On Windows, native rendering works offline. To enable the optional DX12 features, close the simulator, review the notices in `temporal` and run the following in the extracted folder. The installer downloads NVIDIA and AMD components from their GitHub repositories and verifies their SHA-256 hashes.
 
-- **Windows x64** — extract the `win64.zip` archive to a writable folder and run `ModernBVE.exe`.
-- **macOS Apple Silicon** — install `brew install sdl2 molten-vk` and extract `macos-arm64.zip`. The app is ad hoc signed and has not been notarized.
-- **Linux x86_64** — extract `linux-x86_64.tar.gz`. Install SDL2 and a Vulkan 1.3 driver for Wayland or X11.
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install-temporal.ps1
+.\ModernBVE.exe --backend dx12 --rt path --upscaler dlss-rr --frame-generation off
+```
 
-See [installation commands](https://github.com/EFour4/ModernBVE#experimental-macos-and-linux-ports) for macOS and Linux.
+Choose **dlaa-rr** for native-resolution reconstruction on supported RTX cards. **dlss-rr** uses DLSS Quality. Other choices include DLSS 4, DLAA, FSR 3 Quality and FSR native AA. DLSS or FSR frame generation is optional and depends on driver and hardware support. **F10** shows the selected mode. See the [graphics guide](https://github.com/EFour4/ModernBVE/blob/v1.14.1.4rs-beta.2/README.md#experimental-dx12-reconstruction-and-frame-generation).
 
-Bring your own route and train. Set `MODERNBVE_CONTENT` to the folder containing Railway and Train if the launcher cannot find your installation. ModernBVE reads installed add-ons without modifying them. The Windows x86 worker needs .NET Framework 4.8. Plugins receive temporary train copies and run with your permissions. Use trusted plugins only.
+![Tunnel lights and supports visible in the enclosed section outside Tuen Mun](https://raw.githubusercontent.com/EFour4/ModernBVE/v1.14.1.4rs-beta.2/docs/beta2/tunnel.jpg)
 
-### Try in this build
+*Enclosed tracks now retain the route’s ambient lighting, including lamps painted into the scenery.*
 
-- The classic launcher, route maps and profiles, 75–300% DPI scaling, localized HUD, cab timetables and wipers.
-- Vulkan 1.3, DirectX 12 SM 6.6 and DirectX 11. Hardware ray queries include cutout shadows and one-bounce RTGI. Try `--backend dx11 --rt off` if you encounter a driver issue.
-- Native 64-bit simulation with a 32-bit helper for compatible Win32 and managed ATS plugins.
+## Fixes since beta 1
 
-### Validation and limits
+- **Route and train selection** — type or paste a path, press Enter to navigate, or Esc to cancel. Move up beyond the default folders, switch drives and keep separate route and train locations.
+- **Launcher** — removed black corners from the rounded logo, rounded buttons and corrected click positions in the scaled display menu.
+- **Cab instruments** — kept speed and target needle animation state across scenery page changes to prevent sudden drops.
+- **Sound** — restored supported track-triggered announcements. Jumping to another location resets the cues.
+- **Scenery** — adjusted background prefetch, texture residency and DX12 ray tracing preparation to train movement. This reduces late scenery loads during fast travel.
 
-Local tests on an RTX 5070 Ti included cab display comparisons at 18 km/h and separate active-plugin simulations covering 15/15 EAL2024 stops and 27/27 TMLDN stops with each tested SP1900. These community trains and routes are not bundled. The simulator still reports genuinely missing sounds.
+![F10 showing DX12 Path, DLSS Ray Reconstruction, frame generation off and active ATS](https://raw.githubusercontent.com/EFour4/ModernBVE/v1.14.1.4rs-beta.2/docs/beta2/diagnostics.jpg)
 
-This beta has no DLSS, FSR, NVIDIA Ray Reconstruction or frame generation. Some specialist controls, UI translations and add-on behaviors remain incomplete. Full-line simulations did not render every frame. Include F9 messages, F10 diagnostics and reproduction steps in reports. Remove personal paths and avoid uploading private content.
+*F10 during accelerated driving. The displayed FPS is an instantaneous reading.*
+
+## Install and test
+
+Download the archive for your system and verify its matching SHA-256 file. Extract into a writable directory outside your content folders. Bring your own routes and trains.
+
+- **Windows x64** — run `ModernBVE.exe`. The x86 ATS worker needs .NET Framework 4.8. Plugins run against temporary copies with your account permissions. Only load trusted plugins.
+- **macOS Apple Silicon** — install SDL2 and MoltenVK. The app is ad hoc signed and has not been notarized.
+- **Linux x86_64** — install SDL2 and a Vulkan 1.3 driver. Both Unix ports are experimental, with gameplay untested and no Windows ATS worker.
+
+All 418 local workspace tests passed. A short RTX 5070 Ti run covered Tuen Mun through Siu Hong and beyond, including the announcement at 2,200 m. It logged zero scenery waits across 7,286 frames. The 4,948 moving frames at normal simulation speed and full window size had a median interval of 17.68 ms and a 99th percentile of 31.84 ms. This was a functional test during other verification work. Frame rates vary, and thin wires can still soften in motion.
+
+[Compare the changes with beta 1](https://github.com/EFour4/ModernBVE/compare/v1.14.1.4rs-beta.1...v1.14.1.4rs-beta.2) · [Report a problem](https://github.com/EFour4/ModernBVE/issues/new/choose). Please include F9 messages, F10 diagnostics and the track position. Remove private paths. ModernBVE is an independent project.

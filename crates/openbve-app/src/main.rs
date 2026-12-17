@@ -7,7 +7,7 @@ compile_error!("The ModernBVE desktop application requires a 64-bit target.");
 // debug devices on the same Windows adapter. Keep their lifetimes disjoint.
 #[cfg(all(test, windows))]
 static GPU_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-const MODERNBVE_VERSION_DISPLAY: &str = "ModernBVE v1.14.1.4rs beta 1";
+const MODERNBVE_VERSION_DISPLAY: &str = "ModernBVE v1.14.1.4rs beta 2";
 mod assets;
 mod launcher;
 mod overlay;
@@ -54,6 +54,80 @@ fn demo_route() -> Result<Route> {
 }
 fn demo_train() -> Result<TrainDat> {
     Ok(parse_train_dat(include_str!("../demo/train.dat"))?)
+}
+
+type Config = openbve_formats::interface::Options;
+
+fn device_settings(config: &Config) -> openbve_rhi::GraphicsSettings {
+    let level = |key| {
+        config
+            .get("quality", key)
+            .and_then(|s| s.parse::<u32>().ok())
+            .unwrap_or(0)
+            .min(16) as u8
+    };
+    let requested = level("anisotropicFilteringLevel");
+    let anisotropic = config
+        .get("quality", "interpolation")
+        .map_or(requested > 1, |v| {
+            v.eq_ignore_ascii_case("AnisotropicFiltering")
+        });
+    let limit = match level("anisotropicFilteringMaximum") {
+        0 => 16,
+        n => n,
+    };
+    let anisotropy = match (anisotropic, requested) {
+        (false, _) => 1,
+        (true, 0) => limit,
+        (true, n) => n.min(limit),
+    };
+    openbve_rhi::GraphicsSettings {
+        vsync: !config
+            .get("display", "vsync")
+            .is_some_and(|v| v.eq_ignore_ascii_case("false") || v == "0"),
+        anisotropy,
+    }
+}
+
+fn scene_settings(config: &Config) -> (assets::ViewingDistance, u32) {
+    let viewing = config
+        .get("quality", "viewingDistance")
+        .or_else(|| config.get("display", "viewingDistance"))
+        .and_then(|s| s.parse().ok())
+        .map(assets::ViewingDistance::new)
+        .unwrap_or_default();
+    let samples = match config
+        .get("quality", "antiAliasingLevel")
+        .and_then(|v| v.parse::<u32>().ok())
+    {
+        Some(2..=3) => 2,
+        Some(4..=7) => 4,
+        Some(8..) => 8,
+        _ => 1,
+    };
+    (viewing, samples)
+}
+
+#[test]
+fn classic_graphics_settings_drive_device_and_scene() {
+    let config = Config::parse(
+        "[display]\nvsync = false\n[quality]\nviewingDistance = 1600\nantiAliasingLevel = 8\nanisotropicFilteringLevel = 8\nanisotropicFilteringMaximum = 4",
+    );
+    let prefs = device_settings(&config);
+    assert!(!prefs.vsync);
+    assert_eq!(prefs.anisotropy, 4);
+    let (viewing, samples) = scene_settings(&config);
+    assert_eq!((viewing.metres(), samples), (1600., 8));
+    let defaults = Config::default();
+    assert!(device_settings(&defaults).vsync);
+    assert_eq!(device_settings(&defaults).anisotropy, 1);
+    assert_eq!(scene_settings(&defaults).0.metres(), 600.);
+    assert_eq!(scene_settings(&defaults).1, 1);
+    let legacy = Config::parse(
+        "[display]\nviewingDistance = 40\n[quality]\ninterpolation = AnisotropicFiltering\nanisotropicFilteringLevel = 0",
+    );
+    assert_eq!(scene_settings(&legacy).0.metres(), 200.);
+    assert_eq!(device_settings(&legacy).anisotropy, 16);
 }
 
 fn run<D: AccelerationDevice + desktop::DesktopDevice>(
@@ -112,6 +186,12 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         return Ok(Next::Exit);
     }
     let config = ui::options()?;
+    let (viewing, samples) = scene_settings(&config);
+    renderer.set_coverage_samples(samples)?;
+    eprintln!(
+        "Viewing distance {} m, coverage samples {samples}",
+        viewing.metres()
+    );
     let encoding = |key| {
         use openbve_formats::encoding::TextEncoding::*;
         let path = if key == "route" {
@@ -174,6 +254,9 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         )
     };
     let mut sound = sound::Soundscape::new(opts.train.as_deref())?;
+    if let Some(path) = &opts.route {
+        sound.load_announcements(&route, path)?;
+    }
     sound.report.warnings.extend(plugin_warning);
     let sound_report = std::sync::Arc::new(sound.report.clone());
     if opts.frames.is_none() {
@@ -192,7 +275,19 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         _ => 512,
     };
     renderer.set_shadow_resolution(if headless { 64 } else { resolution })?;
-    let label = format!("{backend:?} {:?}", renderer.path());
+    let temporal = opts.temporal()?;
+    renderer.set_ray_reconstruction(temporal.ray_reconstruction())?;
+    let mut label = format!("{backend:?} {:?}", renderer.path());
+    if opts.rt == openbve_render::lighting::RtMode::Path {
+        label.push_str(" Path");
+        eprintln!("Path tracing: 3 diffuse segments, direct sun sampling, glossy rays");
+    }
+    if temporal.enabled() {
+        label.push_str(&format!(
+            " {:?} FG:{:?}",
+            temporal.reconstruction, temporal.generation
+        ));
+    }
     // Existing headless journeys start at the requested track coordinate
     // (zero by default). Interactive launches and UI captures start in service.
     let initial =
@@ -221,9 +316,16 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         streaming: Default::default(),
         overlay: Default::default(),
         sources: Sources {
+            temporal,
+            viewing,
             sounds: sound_report,
             ui_scale: ui::ScaleChoice::read(&config),
             live_panel: plugin.is_some(),
+            page_target: if !headless && opts.budget.unwrap_or_default() == 0 {
+                budget / 2
+            } else {
+                budget
+            },
             budget,
             route: opts.route,
             train: opts.train,
@@ -273,35 +375,14 @@ fn main() -> Result<()> {
         return Ok(());
     }
     let mut event_slot = None;
-    let cli = Options::parse(args.clone())?;
-    let flags: Vec<_> = args
-        .iter()
-        .filter(|s| {
-            *s == "--gpu-validation" || *s == "--require-hardware-gpu" || *s == "--no-plugins"
-        })
-        .cloned()
-        .collect();
+    let mut next = Options::parse(args)?;
+    let flags = next.session_flags();
     let mut customize = false;
-    let mut next = cli;
-    let mut explicit_rt = args.iter().any(|s| s == "--rt");
     loop {
-        let graphics = ui::options()?.graphics();
-        if next.backend.is_none() && ui::settings().join("options.cfg").exists() {
-            next.backend = match graphics.backend.as_str() {
-                "Vulkan 1.3" => Some(Backend::Vulkan),
-                "DirectX 12" if cfg!(windows) => Some(Backend::Dx12),
-                "DirectX 11" if cfg!(windows) => Some(Backend::Dx11),
-                _ => None,
-            };
-        }
-        if !explicit_rt {
-            next.rt = graphics.ray_tracing.to_ascii_lowercase().parse()?;
-        }
-        next.budget.get_or_insert(graphics.vram_mib);
-        next.adapter = next.adapter.or_else(|| graphics.adapter.parse().ok());
-        let transition = launch(next, &mut event_slot, customize)?;
-        next = Options::parse(flags.clone())?;
-        explicit_rt = false;
+        let config = ui::options()?;
+        next.apply_preferences(&config)?;
+        let transition = launch(next, &config, &mut event_slot, customize)?;
+        next = flags.session_flags();
         customize = false;
         match transition {
             Next::Exit => return Ok(()),
@@ -313,7 +394,54 @@ fn main() -> Result<()> {
         }
     }
 }
-fn launch(opts: Options, events_slot: &mut Events, customize: bool) -> Result<Next> {
+
+// A saved device can disappear after undocking or a driver change. A device
+// index supplied explicitly on the command line must still fail if unavailable.
+fn open_device<D>(
+    preference: AdapterPreference,
+    saved: Option<u32>,
+    open: impl Fn(AdapterPreference) -> openbve_rhi::Result<D>,
+) -> openbve_rhi::Result<D> {
+    if let Some(index) = saved
+        && !matches!(preference, AdapterPreference::HardwareIndex(_))
+    {
+        match open(AdapterPreference::HardwareIndex(index)) {
+            Ok(device) => return Ok(device),
+            Err(e) => eprintln!("Saved GPU {index} unavailable ({e}), trying {preference:?}"),
+        }
+    }
+    open(preference)
+}
+
+#[test]
+fn stale_saved_adapter_recovers_without_ignoring_explicit_gpu() -> Result<()> {
+    use openbve_rhi::{AdapterPreference::*, RhiError};
+    let open = |preference| match preference {
+        HardwareIndex(7) => Err(RhiError::Unavailable("removed".into())),
+        other => Ok(other),
+    };
+    assert_eq!(open_device(Hardware, Some(7), open)?, Hardware);
+    assert_eq!(open_device(Auto, Some(0), open)?, HardwareIndex(0));
+    assert!(open_device(HardwareIndex(7), Some(0), open).is_err());
+    Ok(())
+}
+
+fn launch(
+    opts: Options,
+    config: &Config,
+    events_slot: &mut Events,
+    customize: bool,
+) -> Result<Next> {
+    let saved = config
+        .get("display", "GPU Adapter")
+        .and_then(|s| s.parse().ok());
+    let settings = device_settings(config);
+    #[cfg(windows)]
+    let temporal = if opts.route.is_some() || opts.train.is_some() {
+        opts.temporal()?
+    } else {
+        Default::default()
+    };
     let pref = if let Some(index) = opts.adapter {
         AdapterPreference::HardwareIndex(index)
     } else if opts.require_hardware_gpu {
@@ -324,11 +452,9 @@ fn launch(opts: Options, events_slot: &mut Events, customize: bool) -> Result<Ne
     let validate = opts.gpu_validation;
     let vulkan = || {
         use openbve_rhi::vulkan::VulkanDevice;
-        if validate {
-            VulkanDevice::new_with_validation(pref)
-        } else {
-            VulkanDevice::new(pref)
-        }
+        open_device(pref, saved, |p| {
+            VulkanDevice::new_with_settings(p, validate, settings)
+        })
     };
     #[cfg(windows)]
     let dx12 = || {
@@ -338,20 +464,16 @@ fn launch(opts: Options, events_slot: &mut Events, customize: bool) -> Result<Ne
             pref
         };
         use openbve_rhi::dx12::Dx12Device;
-        if validate {
-            Dx12Device::new_with_validation(pref)
-        } else {
-            Dx12Device::new(pref)
-        }
+        open_device(pref, saved, |p| {
+            Dx12Device::with_temporal(p, validate, settings, temporal)
+        })
     };
     #[cfg(windows)]
     let dx11 = || {
         use openbve_rhi::dx11::Dx11Device;
-        if validate {
-            Dx11Device::new_with_validation(pref)
-        } else {
-            Dx11Device::new(pref)
-        }
+        open_device(pref, saved, |p| {
+            Dx11Device::new_with_settings(p, validate, settings)
+        })
     };
     match opts.backend {
         #[cfg(windows)]

@@ -34,12 +34,10 @@ fn covered(id:u32,primitive:u32,bary:vec2f)->bool{
     return t.z*unpack4x8unorm(data[frame(2)+5*id+3]).a*mask>0.5;
 }
 
-fn trace(i:u32)->vec3u {
-    let a=bitcast<vec4f>(vec4u(data[i],data[i+1],data[i+2],data[i+3]));
-    let b=bitcast<vec4f>(vec4u(data[i+4],data[i+5],data[i+6],data[i+7]));
+fn trace(a:vec4f,b:vec4f,flags:u32)->vec4u {
     if a.w>=0. && b.w>a.w && b.w<=1e30 && all(abs(a.xyz)<=vec3f(1e30)) && all(abs(b.xyz)<=vec3f(1e30)) {
         var query:ray_query;
-        rayQueryInitialize(&query,scene,RayDesc(0u,255u,a.w,b.w,a.xyz,b.xyz));
+        rayQueryInitialize(&query,scene,RayDesc(flags,255u,a.w,b.w,a.xyz,b.xyz));
         while rayQueryProceed(&query) {
             let candidate=rayQueryGetCandidateIntersection(&query);
             if candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE &&
@@ -49,10 +47,153 @@ fn trace(i:u32)->vec3u {
         }
         let hit=rayQueryGetCommittedIntersection(&query);
         if hit.kind!=RAY_QUERY_INTERSECTION_NONE {
-            return vec3u(hit.instance_custom_data,bitcast<u32>(hit.t),hit.primitive_index);
+            return vec4u(hit.instance_custom_data,bitcast<u32>(hit.t),hit.primitive_index,pack2x16unorm(hit.barycentrics));
         }
     }
-    return vec3u(0xffffffffu,0u,0u);
+    return vec4u(0xffffffffu,0u,0u,0u);
+}
+
+fn reflected(hit:vec4u)->u32 {
+    let id=hit.x;
+    if id>=data[3] {return 0xffffffffu;}
+    let color=data[frame(2)+5*id+3]&0xffffffu;
+    let m=frame(17)+10*id;
+    let flags=data[m+2];
+    let tile=flags>>8u;
+    if tile==0u {return color;}
+    let bary=unpack2x16unorm(hit.w);
+    let i=frame(1)+data[48+17*id+14]+3*hit.z;
+    let tc=uva(data[i]).xy*(1.-bary.x-bary.y)+uva(data[i+1]).xy*bary.x+uva(data[i+2]).xy*bary.y+bitcast<vec2f>(vec2u(data[m+3],data[m+4]));
+    let xy=min(vec2u(16.*select(saturate(tc),fract(tc),(vec2u(flags)&vec2u(1,2))!=vec2u(0))),vec2u(15));
+    let texel=data[frame(19)+(tile-1)*256+16*xy.y+xy.x];
+    let shift=vec3u(0,8,16);
+    let rgb=(((vec3u(color)>>shift)&vec3u(255))*((vec3u(texel)>>shift)&vec3u(255)))/255u;
+    return rgb.x|(rgb.y<<8u)|(rgb.z<<16u);
+}
+
+// Match trace.hlsl. Direction sampling uses exactly the same seeds for
+// primary lighting and GI regardless of whether the surface sees the sun.
+fn random01(k:u32)->f32 {
+    var v=k*747796405u+2891336453u;
+    v=((v>>((v>>28u)+4u))^v)*277803737u;
+    return f32((v>>22u)^v)/4294967296.;
+}
+fn disk(n:vec3f,k:u32)->vec3f {
+    let axis=select(vec3f(1,0,0),vec3f(0,1,0),abs(n.x)>0.8);
+    let x=normalize(cross(axis,n));
+    let angle=6.2831853*random01(k);
+    return (cos(angle)*x+sin(angle)*cross(n,x))*sqrt(random01(k+1));
+}
+fn load3f(i:u32)->vec3f {
+    return bitcast<vec3f>(vec3u(data[i],data[i+1],data[i+2]));
+}
+fn hit_normal(id:u32,primitive:u32,d:vec3f)->vec3f {
+    let i=frame(1)+data[48+17*id+14]+3*primitive;
+    let v=frame(0);
+    let a=load3f(v+9*data[i]);
+    let b=load3f(v+9*data[i+1]);
+    let c=load3f(v+9*data[i+2]);
+    let m=data[frame(2)+5*id];
+    let axes=mat3x3f(load3f(m),load3f(m+4),load3f(m+8));
+    let n=normalize(cross(axes*(b-a),axes*(c-a)));
+    return select(n,-n,dot(n,d)>0.);
+}
+fn shadow(p:vec3f,sun:vec3f)->u32 {
+    // RayFlagsTerminateOnFirstHitKHR still visits non-opaque candidates.
+    return trace(vec4f(p,0.0001),vec4f(sun,1000.),4u).x;
+}
+// Match diffusePath in trace.hlsl. Sample a cosine hemisphere and the
+// solar disk separately at each of three textured diffuse intersections.
+fn diffuse_path(origin:vec3f,direction:vec3f,sun:vec3f,seed:u32,light:u32)->vec3f {
+    var p=origin;
+    var d=direction;
+    let ambient=data[light+20];
+    let sky=select(vec3f(0.5,0.6,0.75),unpack4x8unorm(ambient).rgb,ambient!=0u);
+    let sunlight=select(vec3f(0.75),unpack4x8unorm(data[light+21]).rgb,ambient!=0u);
+    var throughput=vec3f(1.);
+    var radiance=vec3f(0.);
+    for(var j=0u;j<3u;j++) {
+        let h=trace(vec4f(p,0.0001),vec4f(d,40.),0u);
+        if h.x>=data[3] {
+            radiance+=throughput*pow(sky,vec3f(2.2));
+            break;
+        }
+        let n=hit_normal(h.x,h.z,d);
+        p+=d*bitcast<f32>(h.y)+n*0.0005;
+        let m=frame(17)+10*h.x;
+        let emit=select(unpack4x8unorm(data[m+7]).rgb,vec3f(1.),(data[m+2]&4u)!=0u);
+        throughput*=pow(unpack4x8unorm(reflected(h)).rgb,vec3f(2.2));
+        radiance+=throughput*emit;
+        throughput*=vec3f(1.)-emit;
+        if !any(throughput>vec3f(0.)) {break;}
+        let k=seed+6u+j*4u;
+        let l=normalize(sun+0.00465*disk(sun,k));
+        let cosine=saturate(dot(n,l));
+        if cosine>0. && shadow(p,l)==0xffffffffu {
+            radiance+=throughput*pow(sunlight,vec3f(2.2))*cosine;
+        }
+        let xy=disk(n,k+2u);
+        d=xy+n*sqrt(max(0.,1.-dot(xy,xy)));
+    }
+    return radiance;
+}
+fn lighting(pixel:u32,dst:u32) {
+    let miss=0xffffffffu;
+    if data[frame(6)+pixel]==0u {return;}
+    let light=frame(16);
+    let g=data[light+1]+8*pixel;
+    let rough=bitcast<f32>(data[g+7]);
+    if (data[frame(4)+pixel]&0xffffffu)==0u && rough>=0.45 {return;}
+    let path=data[light+22]!=0u;
+    let seed=(pixel*16+data[light+11])*select(6u,18u,path);
+    let pos=load3f(g);
+    let n=load3f(g+4);
+    let sun=load3f(light+2);
+    let p=pos+n*0.0005;
+    var center=miss;
+    var soft=miss;
+    if dot(n,sun)>0. {
+        center=shadow(p,sun);
+        soft=shadow(p,normalize(sun+0.00465*disk(sun,seed)));
+    }
+    data[dst]=center;
+    data[dst+1]=soft;
+    let xy=disk(n,seed+2);
+    let d=xy+n*sqrt(max(0.,1.-dot(xy,xy)));
+    if path {
+        let value=bitcast<vec3u>(diffuse_path(p,d,sun,seed,light));
+        data[dst+2]=value.x;
+        data[dst+3]=value.y;
+        data[dst+4]=value.z;
+    } else {
+        let hit=trace(vec4f(p,0.0001),vec4f(d,40.),0u);
+        var lit=0.;
+        if hit.x<data[3] {
+            let normal=hit_normal(hit.x,hit.z,d);
+            let cosine=saturate(dot(normal,sun));
+            if cosine>0. {
+                let bounce=p+d*bitcast<f32>(hit.y)+normal*0.0005;
+                if shadow(bounce,sun)==miss {lit=cosine;}
+            }
+        }
+        data[dst+2]=reflected(hit);
+        data[dst+3]=hit.y;
+        data[dst+4]=bitcast<u32>(lit);
+    }
+    var glossy=miss;
+    var distance_bits=0u;
+    if rough<0.45 {
+        let r=reflect(normalize(pos),n);
+        let lobe=normalize(r+rough*rough*disk(r,seed+4));
+        if dot(lobe,n)>0. {
+            let h=trace(vec4f(p,0.0001),vec4f(lobe,150.),0u);
+            glossy=reflected(h);
+            distance_bits=h.y;
+        }
+    }
+    let rr=data[light+18];
+    if rr!=0u {data[rr+4*pixel+3]=distance_bits;}
+    data[dst+5]=glossy;
 }
 
 @compute @workgroup_size(8,8)
@@ -61,11 +202,18 @@ fn trace_main(@builtin(global_invocation_id) id:vec3u) {
     if size<16 {return;}
     let w=data[1]; let h=data[2]; let count=data[14]; let start=data[15];
     if id.x>=w || id.y>=h || count==0 || start<16 || start>=size {return;}
+    if count==0x80000004u {
+        if (size-start)/6/w>=h && data[0]!=0 && frame(16)!=0 {
+            lighting(id.y*w+id.x,start+6*(id.y*w+id.x));
+        }
+        return;
+    }
     if (size-start)/8/count/w<h {return;}
     let base=start+8*count*(id.y*w+id.x);
     for(var k=0u;k<count;k++){
         let i=base+k*8;
-        let result=trace(i);
+        let result=trace(vec4f(load3f(i),bitcast<f32>(data[i+3])),
+                         vec4f(load3f(i+4),bitcast<f32>(data[i+7])),0u);
         data[i]=result.x;
         data[i+1]=result.y; data[i+2]=result.z;
     }

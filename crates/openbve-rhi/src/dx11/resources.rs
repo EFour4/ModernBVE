@@ -340,13 +340,18 @@ impl Native {
                 D3D11_TEXTURE_ADDRESS_CLAMP
             }
         };
+        let level = self.settings.sampler_level();
         for (mask, sampler) in samplers.iter_mut().enumerate() {
             let desc = D3D11_SAMPLER_DESC {
-                Filter: D3D11_FILTER_ANISOTROPIC,
+                Filter: if level > 1 {
+                    D3D11_FILTER_ANISOTROPIC
+                } else {
+                    D3D11_FILTER_MIN_MAG_MIP_LINEAR
+                },
                 AddressU: address(mask & 1 != 0),
                 AddressV: address(mask & 2 != 0),
                 AddressW: address(false),
-                MaxAnisotropy: 16,
+                MaxAnisotropy: u32::from(level),
                 MaxLOD: f32::MAX,
                 ComparisonFunc: D3D11_COMPARISON_NEVER,
                 ..Default::default()

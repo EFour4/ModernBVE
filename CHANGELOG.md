@@ -1,5 +1,23 @@
 # Changelog
 
+## ModernBVE v1.14.1.4rs beta 2
+
+Git tag `v1.14.1.4rs-beta.2`, Cargo version `1.14.1-rs.4.beta.2`.
+
+### Added
+
+- Experimental multi-bounce diffuse path tracing on Vulkan and DX12.
+- Optional DX12 DLSS 4, DLAA, NVIDIA Ray Reconstruction, FSR 3 and frame generation. The Windows ZIP includes an installer for the vendor runtimes.
+- F10 graphics mode reporting, frame timing logs and adjustable scenery streaming rates.
+
+### Fixed
+
+- Route and train address editing, drive navigation, folder history, logo corners and scaled menu hit testing.
+- Missing track announcements, stale announcement state after jumps and needle resets at scenery boundaries.
+- Late background changes, excessive ray tracing preparation work and loss of ambient lighting inside path-traced tunnels.
+
+See the [release notes](RELEASE_NOTES.md) for screenshots, measurements and limitations.
+
 ## ModernBVE v1.14.1.4rs beta 1
 
 First public beta. Git tag `v1.14.1.4rs-beta.1`, Cargo version `1.14.1-rs.4.beta.1`.

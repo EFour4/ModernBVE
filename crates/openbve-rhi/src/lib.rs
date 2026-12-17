@@ -3,6 +3,8 @@
 //! Native graphics calls and their safety invariants belong inside this crate.
 
 mod api;
+mod temporal;
+pub use temporal::*;
 #[cfg(windows)]
 pub mod desktop;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -17,6 +19,8 @@ mod dxgi;
 pub mod graph;
 #[cfg(test)]
 mod ray_tests;
+#[cfg(test)]
+mod settings_tests;
 pub mod shader;
 mod validate;
 pub mod vulkan;

@@ -33,6 +33,30 @@ pub enum RhiError {
     Native(#[from] windows::core::Error),
 }
 
+/// Immutable presentation and material sampling choices for one device.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct GraphicsSettings {
+    pub vsync: bool,
+    /// 0 or 1 selects trilinear filtering. Larger values request up to 16x
+    /// anisotropy, subject to the physical device's sampler limits.
+    pub anisotropy: u8,
+}
+
+impl Default for GraphicsSettings {
+    fn default() -> Self {
+        Self {
+            vsync: false,
+            anisotropy: 16,
+        }
+    }
+}
+
+impl GraphicsSettings {
+    pub(crate) fn sampler_level(self) -> u8 {
+        self.anisotropy.clamp(1, 16)
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AdapterPreference {
     /// Try hardware first and fall back to software.
@@ -217,6 +241,19 @@ pub trait Device: Sized {
         arrays: Vec<Self::Uploaded>,
     ) -> Result<Self::Pipeline>;
     fn create_buffer(&self, kind: BufferKind, words: &[u32]) -> Result<Self::Buffer>;
+    /// Allocate initialized storage without requiring the caller to stage
+    /// a frame-sized CPU upload on devices with a native GPU clear.
+    fn create_zeroed_storage(&self, words: u32) -> Result<Self::Buffer> {
+        if words == 0 || words > u32::MAX / 4 {
+            return Err(RhiError::Invalid("invalid storage size"));
+        }
+        let mut zeros = Vec::new();
+        zeros
+            .try_reserve_exact(words as usize)
+            .map_err(|_| RhiError::Invalid("storage allocation"))?;
+        zeros.resize(words as usize, 0);
+        self.create_buffer(BufferKind::Storage, &zeros)
+    }
     #[doc(hidden)]
     fn upload_words(&self, part: BufferPart<'_, Self::Buffer>) -> Result<()>;
     /// Upload one batch in draw order. Records share the same index buffer
@@ -694,6 +731,35 @@ impl WindowHandle {
 
 pub trait PresentDevice: Device {
     type Swapchain;
+    /// Frames reported by a generation provider for the last present.
+    /// Zero when the provider does not expose an actual present count.
+    fn vendor_presents(&self) -> u32 {
+        0
+    }
+    fn begin_simulation(&self) -> Result<()> {
+        Ok(())
+    }
+    fn begin_render(&self) -> Result<()> {
+        Ok(())
+    }
+    fn create_temporal_chain(
+        &self,
+        _window: WindowHandle,
+        _fragment: Shader<'static>,
+        _options: crate::TemporalOptions,
+    ) -> Result<Self::Swapchain> {
+        Err(RhiError::Invalid(
+            "vendor temporal rendering requires Windows DirectX 12",
+        ))
+    }
+    fn reconstruct(
+        &self,
+        _chain: &mut Self::Swapchain,
+        _buffer: &Self::Buffer,
+        _frame: &crate::TemporalFrame,
+    ) -> Result<()> {
+        Err(RhiError::Invalid("reconstruction unavailable"))
+    }
     /// The fragment shader receives pixel coordinates via builtin(position)
     /// and reads the renderer's storage buffer at group zero, binding zero.
     fn create_swapchain(
