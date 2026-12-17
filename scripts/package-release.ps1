@@ -31,6 +31,7 @@ function Write-DependencyNotices {
     $dir = "$stage\licenses"
     New-ReleaseDirectory $dir
     Copy-ReleaseFile "$ref\licenses\OpenTK.txt" $dir
+    Copy-ReleaseFile "$root\LICENSE-Fidelity-MIT" $stage
     $notice = Get-ChildItem -LiteralPath "$Sdk\Licenses" -Directory |
         Where-Object { Test-Path -LiteralPath "$($_.FullName)\sdk_third_party_notices.rtf" } |
         Sort-Object { [version]$_.Name } -Descending | Select-Object -First 1
@@ -121,11 +122,16 @@ try {
         Copy-ReleaseFile "$root\$file" $stage
     }
     $assets = "$stage\assets"
+    New-ReleaseDirectory $assets
+    Copy-ReleaseFile "$root\crates\openbve-app\branding\ModernBVE-128.png" $assets
+    $readme = [IO.File]::ReadAllText("$stage\README.md").Replace("crates/openbve-app/branding/", "assets/")
+    [IO.File]::WriteAllText("$stage\README.md", $readme, $utf8)
     New-ReleaseDirectory "$assets\Compatibility"
     foreach ($sub in 'Languages','In-game','Controls','Menu','Compatibility\Windscreen') {
         $src = "$ref\assets\$sub"
         New-ReleaseDirectory "$assets\$sub"
         foreach ($file in Get-ChildItem -LiteralPath $src -Recurse -File) {
+            if ($file.Name -match '^(logo(_[0-9]+)?|banner)\.png$') { continue }
             if ($file.Extension -notin '.xlf','.png','.cfg','.controls','.wav') { continue }
             $path = "$assets\$sub\" + $file.FullName.Substring($src.Length+1)
             New-ReleaseDirectory (Split-Path -Parent $path)
@@ -135,7 +141,7 @@ try {
     foreach ($file in Get-ChildItem -LiteralPath "$ref\assets\Compatibility" -Filter 'needle_*.png' -File) {
         Copy-ReleaseFile $file.FullName "$assets\Compatibility"
     }
-    foreach ($file in 'Languages\en-US.xlf','Languages\zh-HK.xlf','Languages\zh-TW.xlf','Languages\ja-JP.xlf','Controls\Default.controls','In-game\Default\interface.cfg','Menu\logo.png') {
+    foreach ($file in 'Languages\en-US.xlf','Languages\zh-HK.xlf','Languages\zh-TW.xlf','Languages\ja-JP.xlf','Controls\Default.controls','In-game\Default\interface.cfg','Menu\icon_folder.png') {
         if (!(Test-Path -LiteralPath "$assets\$file" -PathType Leaf)) { throw "Missing UI file $file" }
     }
     Write-DependencyNotices

@@ -35,7 +35,13 @@ pub(super) fn name(path: &Path) -> String {
 }
 fn scan(root: &Path, dir: &Path, train: bool) -> Result<Vec<Item>> {
     let mut items = Vec::new();
-    for entry in fs::read_dir(dir)?.flatten() {
+    let entries = fs::read_dir(dir).with_context(|| {
+        format!(
+            "Cannot browse {}. Set MODERNBVE_CONTENT to the folder containing Railway and Train.",
+            dir.display()
+        )
+    })?;
+    for entry in entries.flatten() {
         let path = entry.path();
         let kind = entry.file_type()?;
         let directory = kind.is_dir();
@@ -245,6 +251,7 @@ pub(super) struct Browser {
     pub detail: Option<Preview>,
     pub detail_tab: usize,
     pub scroll: usize,
+    pub scan_error: String,
     pub error: String,
     pub loading: bool,
     scan: Worker<PathBuf, Vec<Item>>,
@@ -299,6 +306,7 @@ impl Browser {
             detail: None,
             detail_tab: 0,
             scroll: 0,
+            scan_error: String::new(),
             error: String::new(),
             loading: true,
             scan,
@@ -320,7 +328,7 @@ impl Browser {
         self.rows.clear();
         self.offset = 0;
         self.loading = true;
-        self.error.clear();
+        self.scan_error.clear();
         self.scan.queue(self.dir.clone());
     }
     pub fn clear_selection(&mut self) {
@@ -346,7 +354,7 @@ impl Browser {
             self.loading = false;
             match result {
                 Ok(items) => self.rows = items,
-                Err(e) => self.error = e.to_string(),
+                Err(e) => self.scan_error = e.to_string(),
             }
         }
         if let Some(result) = self.preview.poll() {

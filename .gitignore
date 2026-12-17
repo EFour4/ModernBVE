@@ -2,6 +2,7 @@
 /logs/
 /Settings/
 /.codex/
+/.codex-attachments/
 /dist/
 *.log
 run-overnight*.ps1

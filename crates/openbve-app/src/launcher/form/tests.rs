@@ -88,6 +88,21 @@ fn options_tabs_expose_each_scalar_from_reference_serializer() -> Result<()> {
 }
 
 #[test]
+fn missing_content_on_first_launch_keeps_details_hidden() -> Result<()> {
+    let mut form = Form::new(Options::default(), Controls::default())?;
+    let mut ui = Ui::new()?;
+    for pane in &mut form.panes {
+        pane.scan_error = "missing folder".to_owned();
+        pane.loading = false;
+    }
+    ui.begin([859, 661]);
+    form.draw(&mut ui, 859, 661)?;
+    assert_eq!(form.details, [[0; 4]; 2]);
+    assert!(form.panes.iter().all(|p| !p.scan_error.is_empty()));
+    Ok(())
+}
+
+#[test]
 fn runtime_sidebar_and_train_default_tab_match_formmain() -> Result<()> {
     let mut form = Form::new(Options::default(), Controls::default())?;
     let mut ui = Ui::new()?;

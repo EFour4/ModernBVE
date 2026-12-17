@@ -1,6 +1,8 @@
+<img src="crates/openbve-app/branding/ModernBVE-128.png" alt="ModernBVE" width="96" align="right">
+
 # ModernBVE · v1.14.1.4rs beta 1
 
-ModernBVE is a native 64-bit Rust re-implementation of OpenBVE for Windows. Drive existing routes with the classic launcher, a 120 Hz simulation and a choice of Vulkan 1.3, DirectX 12 or DirectX 11.
+ModernBVE is an independent, native 64-bit Rust re-implementation of OpenBVE for Windows. It is not affiliated with or endorsed by the OpenBVE project. Drive existing routes with the classic launcher, a 120 Hz simulation and a choice of Vulkan 1.3, DirectX 12 or DirectX 11.
 
 > [!WARNING]
 > **Public beta.** Expect bugs, parser edge cases and hardware or driver quirks. Please [report bugs and add-on compatibility problems here](https://github.com/EFour4/ModernBVE/issues/new/choose). Send ModernBVE reports to this project and keep them out of the upstream C# OpenBVE issue tracker.
@@ -85,4 +87,4 @@ cargo test --workspace
 
 ModernBVE takes [OpenBVE v1.14.1.4](https://github.com/leezer3/OpenBVE/tree/1.14.1.4) as its primary C# specification for simulator behavior, file formats, physics and user interface. Credit goes to Michelle Boucquemont, Anthony Bowden, Jens Rügenhagen, Christopher Lees (`leezer3`) and all [OpenBVE contributors](https://github.com/leezer3/OpenBVE). The portable build includes upstream UI resources and managed assemblies. See [LICENSE-OpenBVE-BSD](LICENSE-OpenBVE-BSD).
 
-Pure Rust utilities adapted from `openbve-route-studio` retain the [Studio MIT license](LICENSE-Studio-MIT). See [LICENSE](LICENSE) for ModernBVE and the bundled notices for third-party components. No community routes, trains or proprietary ATS plugins are included.
+Pure Rust utilities adapted from `openbve-route-studio` retain the [Studio MIT license](LICENSE-Studio-MIT). The motion conventions also reference the [Studio Fidelity module](LICENSE-Fidelity-MIT). See [LICENSE](LICENSE) for ModernBVE and the bundled notices for third-party components. No community routes, trains or proprietary ATS plugins are included.

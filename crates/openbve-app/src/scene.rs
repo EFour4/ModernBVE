@@ -230,14 +230,10 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         } else {
             128
         };
-        ui.image(
-            &art.join(format!("logo_{logo}.png")),
-            [
-                (w - logo) / 2,
-                (f64::from(h) * 0.381966) as i32 - logo / 2,
-                logo,
-                logo,
-            ],
+        ui.brand(
+            (w - logo) / 2,
+            (f64::from(h) * 0.381966) as i32 - logo / 2,
+            logo,
         );
         let blank = (h - h / 2) / 3;
         let top = h - blank;

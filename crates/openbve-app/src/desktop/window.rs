@@ -294,6 +294,7 @@ impl ApplicationHandler for Simulator<'_> {
                     .then_some(winit::window::Fullscreen::Borderless(None)),
             )
             .with_title(crate::MODERNBVE_VERSION_DISPLAY)
+            .with_window_icon(crate::ui::window_icon().ok())
             .with_inner_size(LogicalSize::new(
                 dimension("windowWidth", 960),
                 dimension("windowHeight", 600),

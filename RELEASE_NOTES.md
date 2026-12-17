@@ -1,6 +1,6 @@
 # ModernBVE v1.14.1.4rs beta 1
 
-**Windows x64 public pre-release.** Expect bugs, parser edge cases and driver-specific rendering issues. Please [report problems to ModernBVE](https://github.com/EFour4/ModernBVE/issues/new/choose), separately from upstream OpenBVE.
+**Windows x64 public pre-release.** ModernBVE is an independent project unaffiliated with the OpenBVE team. Expect bugs, parser edge cases and driver-specific rendering issues. Please [report problems to ModernBVE](https://github.com/EFour4/ModernBVE/issues/new/choose), separately from upstream OpenBVE.
 
 ### Install
 

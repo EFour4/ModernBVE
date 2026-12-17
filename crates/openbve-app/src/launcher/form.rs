@@ -313,7 +313,7 @@ impl Form {
         self.widgets.hits.clear();
         ui.rect([0, 0, w, h], WHITE);
         ui.rect([0, 0, 158, h], 0xc0c0c0);
-        ui.image(&menu("logo"), [16, 16, 128, 128]);
+        ui.brand(16, 16, 128);
         // formMain.cs:103-121 and UpdatePanelColor convert the designer
         // radio controls to centred buttons on the active title colour.
         ui.rect([0, 160, 158, 176], WHITE);

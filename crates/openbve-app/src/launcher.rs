@@ -126,6 +126,7 @@ impl<D: PresentDevice> Launcher<'_, D> {
             events.create_window(
                 Window::default_attributes()
                     .with_title(crate::MODERNBVE_VERSION_DISPLAY)
+                    .with_window_icon(Some(crate::ui::window_icon()?))
                     .with_visible(false),
             )?,
         );

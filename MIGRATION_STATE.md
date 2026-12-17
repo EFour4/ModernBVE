@@ -334,8 +334,8 @@ Two visibility passes consume previous and current reverse-Z pyramids. No CPU vi
 | Frustum and glass depth policy | LibRender2/Shadows/FrustumUtils.cs 14–35 and OpenBVE/Graphics/NewRenderer.cs 234–249 |
 | Keyed mip colors and coverage | OpenBveApi/Textures/Textures.Functions.cs 559–578, LibRender2/Textures/TextureManager.cs 792–814, BaseRenderer.cs 1325–1337 and ../assets/Shaders/default.frag 292–300 |
 
-Studio sources under LICENSE-Studio-MIT include bve-editor/src/{meshdata,culling,renderer}.rs,
-bve-mesh-ops/src/loft.rs and bve-fidelity/src/upscaler.rs for motion conventions.
+Studio sources under LICENSE-Studio-MIT include bve-editor/src/{meshdata,culling,renderer}.rs and
+bve-mesh-ops/src/loft.rs. Motion conventions reference bve-fidelity/src/upscaler.rs (LICENSE-Fidelity-MIT).
 Callers choose material, LOD, resident mip and repeat intervals. Safe collapses yield up to three LODs.
 Meshlets hold up to 64 vertices and 126 triangles. BC7 mode 6, BC5 and BC4 are sampled in WGSL.
 Four-sample alpha coverage, weighted blended glass and 16-phase jittered TAA are modern renderer choices.
@@ -472,4 +472,5 @@ Workspace fmt check, all-target/all-feature check, strict Clippy and tests exite
 
 - Tag `v1.14.1.4rs-beta.1`, Cargo `1.14.1-rs.4.beta.1`. Public history starts at a sanitized snapshot. Earlier milestone hashes refer to private development history. No community packages, developer settings, automation logs or private paths are shipped.
 - Executable-relative UI assets, Settings, x86 worker/API and DXC validator/compiler pair. Use `MODERNBVE_CONTENT` for nonstandard read-only content roots. Run `scripts/package-release.ps1 -Api <OpenBveApi.dll>` to stage the x64 ZIP and checksum.
-- Local workspace format, check, Clippy and tests passed with **369 passed, 0 failed, 0 ignored**. External-directory DX12 smoke passed with SDK fallback disabled. Extracted ZIP on RTX 5070 Ti rendered a DX11 launcher map and DX12 inline RT HUD with TGMT active on a private EAL copy.
+- The orange launcher icon and empty-install browser regression are covered by the Windows build. Format, check, Clippy and tests passed with **370 passed, 0 failed, 0 ignored**.
+- DX12 smoke passed with SDK fallback disabled. Extracted ZIP on RTX 5070 Ti rendered the DX11 launcher, DX12 RT EAL HUD with TGMT, and Vulkan RT TML HUD with SelTrac at 0x6C900000 on private copies. The Vulkan validation layer was unavailable.

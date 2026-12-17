@@ -294,10 +294,10 @@ impl Form {
         if items.is_empty() {
             let msg = if p.tab == 0 && p.loading {
                 "…"
-            } else if p.error.is_empty() {
+            } else if p.tab != 0 || p.scan_error.is_empty() {
                 "—"
             } else {
-                &p.error
+                &p.scan_error
             };
             paragraph(ui, [x + 8, top + 4, w - 16, y + h - top - 8], msg, 0);
         }

@@ -9,6 +9,22 @@ use std::{
     path::{Path, PathBuf},
 };
 
+fn brand_image() -> image::ImageResult<image::RgbaImage> {
+    image::load_from_memory(include_bytes!("../branding/ModernBVE-128.png"))
+        .map(image::DynamicImage::into_rgba8)
+}
+
+#[cfg(windows)]
+pub fn window_icon() -> Result<winit::window::Icon> {
+    let img = brand_image()?;
+    let (width, height) = img.dimensions();
+    Ok(winit::window::Icon::from_rgba(
+        img.into_raw(),
+        width,
+        height,
+    )?)
+}
+
 pub fn install_dir() -> PathBuf {
     std::env::current_exe()
         .ok()
@@ -164,6 +180,19 @@ impl Ui {
             [x + w - 1, y, 1, h],
         ] {
             self.rect(r, c)
+        }
+    }
+    pub fn brand(&mut self, x: i32, y: i32, size: i32) {
+        let key = Path::new("ModernBVE.png");
+        let sprite = if let Some(s) = self.images.get(key) {
+            *s
+        } else {
+            let s = brand_image().ok().map(|image| self.store(&image));
+            self.images.insert(key.to_owned(), s);
+            s
+        };
+        if let Some(s) = sprite {
+            self.sprite([x, y, size, size], s, u32::MAX);
         }
     }
     pub fn line(&mut self, a: [i32; 2], b: [i32; 2], c: u32) {
