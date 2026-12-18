@@ -262,6 +262,9 @@ pub trait Display {
     fn vendor_presents(&self) -> u32 {
         0
     }
+    fn recover_temporal(&mut self, _error: &anyhow::Error) -> bool {
+        false
+    }
     fn begin_simulation(&self) -> Result<()> {
         Ok(())
     }
@@ -345,6 +348,17 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
     fn vendor_presents(&self) -> u32 {
         self.device.vendor_presents()
     }
+    fn recover_temporal(&mut self, error: &anyhow::Error) -> bool {
+        if !self.sources.temporal.enabled() || !error.to_string().contains("temporal") {
+            return false;
+        }
+        self.presenter = None;
+        let _ = self.device.switch_temporal(Default::default());
+        self.sources.temporal = Default::default();
+        self.inspector.settings.render.disable_taa = false;
+        self.renderer.reset();
+        true
+    }
     fn begin_simulation(&self) -> Result<()> {
         Ok(self.device.begin_simulation()?)
     }
@@ -359,9 +373,9 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         &self.cab_draws
     }
     fn reposition(&mut self) {
-        if self.sources.temporal.enabled() {
-            self.presenter = None;
-        }
+        // The swapchain belongs to the window. A station jump invalidates
+        // camera history and page resources only.
+        self.renderer.reset();
         self.last_camera = None;
         self.previous.clear();
         self.overlay.reposition();
@@ -383,11 +397,16 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         if self.preload(t, camera != Camera::Cab, anchor)? {
             // Loading is a plain UI swapchain. Release it before creating the
             // vendor proxy for this HWND on the first driving frame.
-            if self.sources.temporal.enabled() {
+            if self.sources.temporal.enabled() && self.progress.is_some() {
                 self.presenter = None;
             }
             self.progress = None;
             return Ok(true);
+        }
+        if self.sources.temporal.enabled() && self.presenter.is_some() && self.progress.is_none() {
+            // Keep the last completed frame during the gate. The proxy needs
+            // reconstruction inputs which the UI-only pass cannot provide.
+            return Ok(false);
         }
         let size = window.inner_size();
         let extent = [size.width, size.height];
@@ -648,6 +667,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         let stock = view
             .world
             .detached(view.id)
+            .chain(view.world.interval_trains())
             .map(|(other, controls)| (other, inputs.detached(other, controls), false))
             .chain(std::iter::once((t, inputs, true)));
         for (t, inputs, player) in stock {

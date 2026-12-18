@@ -417,7 +417,7 @@ impl Form {
                     ui,
                     row,
                     native("reverseConsist"),
-                    self.options.get("train", "Reverse Consist") == Some("true"),
+                    self.reverse_consist,
                     true,
                 );
                 self.widgets.hit(row, Hit::Reverse);

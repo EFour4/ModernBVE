@@ -62,7 +62,6 @@
 010;cabSway|toppling|loadingsway;Controls body movement and cab motion during travel or boarding.;控制行駛或乘降時的車身及駕駛室晃動。;走行中や乗降時の車体と運転台の揺れを調整します。
 000;volume;Scales the mixed audio without changing mute.;調節整體音量，保留靜音狀態。;消音設定を保ったまま全体音量を変更します。
 020;number|range;Controls the number or reach of audible sources.;調節可聞音源數目或範圍。;聞こえる音源の数や範囲を調整します。
-000;Reverse Consist;Reverses car order, exteriors and driver car index at spawn.;載入時反轉車序、車身方向和司機車廂編號。;読込時に車両の順序と向き、運転車の位置を反転します。
 212;Graphics Backend|GPU Adapter;Selects the graphics API or device used to create the renderer.;選擇繪圖介面或使用的顯示卡。;描画に使う API または GPU を選びます。
 110;reflex;Reduces the queue between input and display.;縮短輸入與顯示之間的排隊時間。;入力から表示までの待ち時間を抑えます。
 111;capsuleFit|legacyGlow;Adjusts tube lighting and legacy glow sheets.;調整管狀燈光與舊式光暈。;蛍光灯と旧式の発光表現を調整します。

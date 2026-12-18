@@ -82,6 +82,7 @@ pub enum Query {
     Lights(f64, f64),
 }
 pub struct Inspector {
+    pub warning: Option<String>,
     pub settings: Settings,
     pub near: f32,
     pub pending: Option<(Request, Query)>,
@@ -141,6 +142,7 @@ impl Inspector {
             raw: get("denoiser") == "raw",
         };
         Self {
+            warning: None,
             near: f("nearclipscenery", f("nearclipbase", 0.15)).clamp(0.01, 5.),
             settings: Settings {
                 mode,
@@ -253,7 +255,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
     pub(super) fn apply_options(&mut self, c: &crate::Config) -> Result<String> {
         use openbve_render::lighting::{LightingPath, RtMode};
         let opts = crate::Options::live(c)?;
-        let temporal = opts.temporal()?;
+        let mut temporal = opts.temporal()?;
         let (viewing, samples) = crate::scene_settings(c, temporal.reconstruction);
         let hw = crate::hardware::current();
         let cap = hw
@@ -296,7 +298,12 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         };
         if self.sources.temporal != temporal {
             self.presenter = None;
-            self.device.switch_temporal(temporal)?;
+            if let Err(error) = self.device.switch_temporal(temporal) {
+                next.warning = Some(crate::temporal_warning(&error));
+                temporal = Default::default();
+                next.settings.render.disable_taa = false;
+                self.device.switch_temporal(temporal)?;
+            }
             self.sources.temporal = temporal;
         }
         if let Some(mut new) = replacement {

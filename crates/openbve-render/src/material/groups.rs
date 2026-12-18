@@ -371,7 +371,7 @@ pub(super) fn lookup_shader(count: usize) -> String {
         ));
     }
     shader.push_str(
-        "fn lookup(id:u32,flags:u32,uv:vec2f,dx:vec2f,dy:vec2f)->vec4f {
+        "fn sample_array(id:u32,flags:u32,uv:vec2f,dx:vec2f,dy:vec2f)->vec4f {
         if id==0 {return vec4f(1.);}
         let layer=i32((id-1)&2047u);
     ",

@@ -15,7 +15,7 @@ mod ui;
 enum Next {
     Exit,
     Menu(bool),
-    Start(std::path::PathBuf, std::path::PathBuf),
+    Start(std::path::PathBuf, std::path::PathBuf, bool),
 }
 type Events = Option<winit::event_loop::EventLoop<()>>;
 fn events(slot: &mut Events) -> Result<&mut winit::event_loop::EventLoop<()>> {
@@ -48,6 +48,12 @@ use openbve_sim::Train;
 use scene::{Graphics, Sources};
 use std::{env, path::Path};
 
+fn temporal_warning(error: &impl std::fmt::Display) -> String {
+    let message = format!("Temporal reconstruction disabled. Using native TAA ({error})");
+    debug::log(debug::Level::Warn, "rhi", &message);
+    message
+}
+
 fn demo_route() -> Result<Route> {
     Ok(parse_route(
         &env::current_exe()?.with_file_name("demo").join("route.csv"),
@@ -55,6 +61,9 @@ fn demo_route() -> Result<Route> {
         1,
     )?)
 }
+#[cfg(test)]
+#[path = "safety/traffic_tests.rs"]
+mod traffic_tests;
 fn demo_train() -> Result<TrainDat> {
     Ok(parse_train_dat(include_str!("../demo/train.dat"))?)
 }
@@ -246,7 +255,7 @@ Settings
         return Ok(
             match launcher::run(&device, backend, events(events_slot)?, customize)? {
                 launcher::Action::Close => Next::Exit,
-                launcher::Action::Start(r, t) => Next::Start(r, t),
+                launcher::Action::Start(r, t, reverse) => Next::Start(r, t, reverse),
             },
         );
     }
@@ -364,7 +373,7 @@ Settings
         } else {
             None
         };
-        if config.get("train", "Reverse Consist") == Some("true") {
+        if opts.reverse_consist {
             consist.reverse(&mut dat);
         }
         let mut train = Train::with_consist(dat, consist.clone(), opts.start_position, 0.)?;
@@ -588,6 +597,7 @@ Settings
             },
         )?;
     }
+    engine.ui.temporal_error = opts.temporal_warning.take();
     engine.preferences(config.clone());
     engine.debug.hold = opts.debug_hold;
     engine.profile_log = opts.profile_log;
@@ -683,7 +693,8 @@ fn start(args: Vec<std::ffi::OsString>) -> Result<()> {
         match transition {
             Next::Exit => return Ok(()),
             Next::Menu(edit) => customize = edit,
-            Next::Start(route, train) => {
+            Next::Start(route, train, reverse) => {
+                next.reverse_consist = reverse;
                 next.route = Some(route);
                 next.train = Some(train);
             }
@@ -773,7 +784,7 @@ fn launch(
         };
         use openbve_rhi::dx12::Dx12Device;
         open_device(pref, saved, |p| {
-            Dx12Device::with_temporal(p, validate, settings, temporal)
+            Dx12Device::new_with_settings(p, validate, settings)
         })
     };
     #[cfg(windows)]
@@ -786,7 +797,15 @@ fn launch(
     match opts.backend {
         #[cfg(windows)]
         Some(Backend::Dx12) | None => match dx12() {
-            Ok(device) => run(device, Backend::Dx12, opts, events_slot, customize),
+            Ok(device) => {
+                if temporal.enabled()
+                    && let Err(e) = openbve_rhi::PresentDevice::switch_temporal(&device, temporal)
+                {
+                    opts.temporal_warning = Some(temporal_warning(&e));
+                    opts.clear_temporal();
+                }
+                run(device, Backend::Dx12, opts, events_slot, customize)
+            }
             Err(error) if !opts.explicit_backend && !opts.explicit_temporal => {
                 debug::log(
                     debug::Level::Warn,

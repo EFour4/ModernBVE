@@ -146,10 +146,28 @@ pub struct Handles {
     pub hold_brake: bool,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(i32)]
+pub enum DoorInterlock {
+    #[default]
+    Unlocked,
+    Left,
+    Right,
+    Locked,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct Preceding {
+    pub rear: f64,
+    pub speed_mps: f64,
+}
+
 /// Location in metres and pressures in Pa. The worker converts speed and time
 /// to km/h and wrapped milliseconds only at the native ATS boundary.
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Frame {
+    pub preceding: Option<Preceding>,
+    pub interlock: DoorInterlock,
     pub location: f64,
     pub speed_mps: f64,
     pub bc: f64,
@@ -167,6 +185,7 @@ pub struct Frame {
 
 #[derive(Debug)]
 pub struct Output {
+    pub interlock: DoorInterlock,
     /// ElapseData.DisableTimeAcceleration is sampled on every plugin tick.
     pub disable_time_acceleration: bool,
     pub handles: Handles,

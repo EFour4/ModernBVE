@@ -18,6 +18,7 @@ struct Nvidia final : Vendor {
     bool native() const { return mode==2 || mode==6; }
     PFun_slDLSSDSetOptions* setRR = nullptr;
     PFun_slDLSSDGetState* getRR = nullptr;
+    ID3D12Device* bound = nullptr; // retained by Context until shutdown
     bool evaluated = false;
     uint32_t mode = 0, featureCount = 0;
     uint64_t presents = 0, rendered = 0;
@@ -46,13 +47,12 @@ struct Nvidia final : Vendor {
         mode = requested;
         fg = generate;
         if ((mode > 2 && !rr()) || (!mode && !fg)) throw std::runtime_error("Invalid DLSS mode");
-        if (mode) features[featureCount++] = sl::kFeatureDLSS;
-        if (rr()) features[featureCount++] = sl::kFeatureDLSS_RR;
-        if (fg || reflexMode) {
-            features[featureCount++] = sl::kFeatureReflex;
-            features[featureCount++] = sl::kFeaturePCL;
-            if (fg) features[featureCount++] = sl::kFeatureDLSS_G;
-        }
+        // Load once for this device. Live changes only select features.
+        features[featureCount++] = sl::kFeatureDLSS;
+        features[featureCount++] = sl::kFeatureDLSS_RR;
+        features[featureCount++] = sl::kFeatureReflex;
+        features[featureCount++] = sl::kFeaturePCL;
+        features[featureCount++] = sl::kFeatureDLSS_G;
         folder = path;
         pluginPath = folder.c_str();
         sl::Preferences prefs{};
@@ -74,13 +74,23 @@ struct Nvidia final : Vendor {
 
     IDXGISwapChain3* create(ID3D12Device* device, ID3D12CommandQueue* queue,
             IDXGIFactory4* factory, HWND hwnd, DXGI_SWAP_CHAIN_DESC1 desc) override {
-        check(slSetD3DDevice(device), "slSetD3DDevice");
+        if (!bound) {
+            bound=device;
+            check(slSetD3DDevice(device), "slSetD3DDevice");
+            fprintf(stderr,"ModernBVE temporal: Streamline device registered\n");
+        } else if (bound!=device) {
+            throw std::runtime_error("Streamline device changed");
+        }
         LUID luid = device->GetAdapterLuid();
         sl::AdapterInfo adapter{};
         adapter.deviceLUID = reinterpret_cast<uint8_t*>(&luid);
         adapter.deviceLUIDSizeInBytes = sizeof(luid);
         for (uint32_t i = 0; i < featureCount; ++i) {
             auto feature = features[i];
+            if ((feature==sl::kFeatureDLSS_RR && !rr()) ||
+                (feature==sl::kFeatureDLSS && !mode) ||
+                (feature==sl::kFeatureDLSS_G && !fg) ||
+                ((feature==sl::kFeaturePCL || feature==sl::kFeatureReflex) && !fg && !reflexMode)) continue;
             check(slIsFeatureSupported(feature, adapter),
                 feature == sl::kFeatureDLSS ? "DLSS" :
                 feature == sl::kFeatureDLSS_RR ? "DLSS Ray Reconstruction" :
@@ -119,6 +129,12 @@ struct Nvidia final : Vendor {
         return result.Detach();
     }
 
+    void detach() override {
+        created=false;
+        rendering=false;
+        token=nullptr;
+        tagged=nullptr;
+    }
     void beginFrame() override {
         if (!created || token) return;
         check(slGetNewFrameToken(token), "slGetNewFrameToken");

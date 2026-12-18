@@ -182,6 +182,21 @@ API int temporalOpen2(Context** out,uint32_t mode,uint32_t gen,const wchar_t* pa
 API int temporalOpen(Context** out,uint32_t mode,uint32_t gen,const wchar_t* path) {
     return temporalOpen2(out,mode,gen,path,nullptr);
 }
+// Called after the previous swapchain has drained and released its tags.
+API int temporalNvidiaOptions(Context* c,uint32_t mode,uint32_t generation,const uint32_t* options) {
+    return invoke([&] {
+        auto& v=static_cast<Nvidia&>(*c->vendor);
+        if(v.created || c->ready || generation>1 || mode==3 || mode==4 || mode>6)
+            throw std::runtime_error("invalid temporal mode transition");
+        c->mode=v.mode=mode;
+        v.fg=generation==1;
+        c->sdrHudless=c->rr() && v.fg;
+        v.profile=options[0]?options[0]:3;
+        v.model=options[1]; v.rrModel=options[2]; v.sharpness=options[3];
+        v.multiplier=options[4]?options[4]:2; v.reflexMode=options[5];
+        v.lastPresents=0;
+    });
+}
 API int temporalChain(Context* c,ID3D12Device* d,ID3D12CommandQueue* q,IDXGIFactory4* factory,
                       HWND hwnd,const DXGI_SWAP_CHAIN_DESC1* desc,IDXGISwapChain3** out) {
     return invoke([&] {

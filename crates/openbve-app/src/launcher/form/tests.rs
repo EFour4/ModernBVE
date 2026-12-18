@@ -486,7 +486,7 @@ fn reverse_spawn_parity() -> Result<()> {
     let last = consist.cars.len() - 1;
     let old = dat.cab.car.0;
     consist.reverse(&mut dat);
-    assert_eq!(dat.cab.car.0, last - old);
+    assert_eq!(dat.cab.car.0, old);
     assert_eq!(consist.cars[0].length, 22.);
     assert_eq!(consist.cars[0].body.axles, [-8., 6.]);
     assert_eq!(consist.cars[0].rear_bogie.axles, [-2., 1.]);
@@ -511,11 +511,7 @@ fn pause_options_gate_real_hit_targets_and_hold_edits_until_apply() -> Result<()
             .position(|s| s.key == key)
             .context("test field")
     };
-    let fixed = [
-        field("Graphics Backend")?,
-        field("Reverse Consist")?,
-        field("GPU Adapter")?,
-    ];
+    let fixed = [field("Graphics Backend")?, field("GPU Adapter")?];
     let pipeline = field("Graphics Mode")?;
     let rt = field("rtSun")?;
     let dlss = field("dlssPreset")?;
@@ -537,7 +533,8 @@ fn pause_options_gate_real_hit_targets_and_hold_edits_until_apply() -> Result<()
         for i in fixed {
             assert!(!visible(&f, Hit::Setting(i)));
         }
-        assert_eq!(f.options.get("train", "Reverse Consist"), Some("true"));
+        assert!(!f.reverse_consist);
+        assert!(!f.fields.iter().any(|v| v.key == "Reverse Consist"));
         assert_eq!(
             visible(&f, Hit::Preset(4)),
             crate::hardware::overdrive(f.hw)
@@ -561,5 +558,47 @@ fn pause_options_gate_real_hit_targets_and_hold_edits_until_apply() -> Result<()
     draw(&mut f, &mut ui)?;
     click_control(&mut f, Hit::Apply)?;
     assert!(f.apply);
+    Ok(())
+}
+
+/// Run separately in a portable test directory with a real route and DX11 options.
+#[cfg(windows)]
+#[test]
+fn dx11_form_to_driving() -> Result<()> {
+    use winit::platform::windows::EventLoopBuilderExtWindows;
+    let Some(path) = std::env::var_os("MBVE_DX11_ROUTE") else {
+        return Ok(());
+    };
+    let train = std::env::var_os("MBVE_DX11_TRAIN").context("train")?;
+    let cfg = crate::ui::options()?;
+    let mut form = Form::new(cfg.clone(), Controls::default())?;
+    form.preview(Path::new(&path), Path::new(&train), false)?;
+    let mut ui = Ui::new()?;
+    ui.begin([1100, 800]);
+    form.draw(&mut ui, 1100, 800)?;
+    click_control(&mut form, Hit::Start)?;
+    let Some(Action::Start(route, train, false)) = form.action else {
+        anyhow::bail!("Start Game unavailable")
+    };
+    let mut opts = crate::cli::Options::parse(vec!["--no-plugins".into()])?;
+    opts.route = Some(route);
+    opts.train = Some(train);
+    opts.apply_preferences(&cfg)?;
+    assert_eq!(opts.backend, Some(crate::Backend::Dx11));
+    assert!(!opts.temporal()?.enabled());
+    opts.explicit_start = true;
+    opts.start_position = std::env::var("MBVE_DX11_START")?.parse()?;
+    opts.profile_log = Some(std::env::current_exe()?.with_extension("csv"));
+    opts.profile_run = Some((opts.start_position + 10., 72.));
+    opts.capture_size = Some([1280, 720]);
+    let mut events = Some(
+        winit::event_loop::EventLoop::builder()
+            .with_any_thread(true)
+            .build()?,
+    );
+    assert!(matches!(
+        crate::launch(opts, &cfg, &mut events, false)?,
+        crate::Next::Exit
+    ));
     Ok(())
 }

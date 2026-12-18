@@ -15,6 +15,8 @@ mod door_tests;
 #[derive(Default, Clone, Copy)]
 pub struct Inputs<'a> {
     pub(super) detached: bool,
+    pub(super) reversed_body: bool,
+    pub(super) services: &'a [Option<openbve_sim::traffic::TrafficState>],
     pub(super) signals: &'a [openbve_sim::Signal],
     pub(super) initial_aspect: i32,
     pub(super) aspect: i32,
@@ -154,14 +156,16 @@ impl ScriptHost for Inputs<'_> {
             RightDoors | RightDoorsIndex => self.doors[1],
             // FunctionScripts.cs:794-850 reads the commanded end state
             // separately from the current door animation fraction.
-            LeftDoorsTarget | LeftDoorsTargetIndex => f64::from(
-                self.train
-                    .map_or(self.traffic_target[0], |t| t.doors.target()[0]),
-            ),
-            RightDoorsTarget | RightDoorsTargetIndex => f64::from(
-                self.train
-                    .map_or(self.traffic_target[1], |t| t.doors.target()[1]),
-            ),
+            LeftDoorsTarget | LeftDoorsTargetIndex => {
+                f64::from(self.train.map_or(self.traffic_target[0], |t| {
+                    t.doors.target()[usize::from(self.reversed_body)]
+                }))
+            }
+            RightDoorsTarget | RightDoorsTargetIndex => {
+                f64::from(self.train.map_or(self.traffic_target[1], |t| {
+                    t.doors.target()[usize::from(!self.reversed_body)]
+                }))
+            }
             LeftDoorButton => f64::from(self.train.is_some_and(|t| t.doors.buttons[0])),
             RightDoorButton => f64::from(self.train.is_some_and(|t| t.doors.buttons[1])),
             PlayerTrain => f64::from(!self.detached),
@@ -219,6 +223,8 @@ impl<'a> Inputs<'a> {
             .unwrap_or(f64::INFINITY);
         Self {
             detached: false,
+            reversed_body: false,
+            services: view.world.scripted(),
             signals,
             initial_aspect: view.world.initial_signal_aspect(),
             aspect: signals.get(next_section).map_or(0, |s| s.aspect),

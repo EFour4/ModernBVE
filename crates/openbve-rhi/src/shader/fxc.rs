@@ -25,6 +25,13 @@ fn bytes(blob: &ID3DBlob) -> &[u8] {
 }
 
 fn compile_hlsl(hlsl: shader::Hlsl, stage: Stage) -> Result<Vec<u8>> {
+    // FXC's level-3 inliner expands the generated texture-array switch
+    // at every gradient tap. Even 1,300 images took 97 s to compile.
+    let optimization = if hlsl.source.contains("sample_array") {
+        D3DCOMPILE_SKIP_OPTIMIZATION
+    } else {
+        D3DCOMPILE_OPTIMIZATION_LEVEL3
+    };
     let entry = CString::new(hlsl.entry).map_err(|_| RhiError::Invalid("invalid shader entry"))?;
     let target = match stage {
         Stage::Vertex => s!("vs_5_0"),
@@ -43,7 +50,7 @@ fn compile_hlsl(hlsl: shader::Hlsl, stage: Stage) -> Result<Vec<u8>> {
             None,
             PCSTR(entry.as_ptr().cast()),
             target,
-            D3DCOMPILE_ENABLE_STRICTNESS | D3DCOMPILE_OPTIMIZATION_LEVEL3,
+            D3DCOMPILE_ENABLE_STRICTNESS | optimization,
             0,
             &mut code,
             Some(&mut errors),

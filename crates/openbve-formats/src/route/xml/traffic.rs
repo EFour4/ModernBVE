@@ -156,3 +156,26 @@ fn parse(
         stops,
     })
 }
+
+impl ScriptedService {
+    /// Resolve the same rolling stock for both occupancy and drawing.
+    pub fn consist(&self) -> Result<crate::train::Consist, FormatError> {
+        use crate::{
+            train::{read_extensions_cfg, read_train_dat},
+            vfs::AssetVfs,
+        };
+        let fs = AssetVfs::new(&self.directory)?;
+        let file = |name| fs.file(Path::new("."), name).map(|v| v.0);
+        let path = match file("train.ai") {
+            Ok(p) if p.is_file() => p,
+            _ => file("train.dat")?,
+        };
+        let dat = read_train_dat(&path, None)?;
+        let ext = file("extensions.cfg")?;
+        if ext.is_file() {
+            read_extensions_cfg(&ext, None, &dat)
+        } else {
+            dat.consist()
+        }
+    }
+}

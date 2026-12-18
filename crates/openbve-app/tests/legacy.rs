@@ -180,6 +180,7 @@ fn legacy_driving() -> Result<()> {
             last_signal = b.distance;
             ats.beacon(b);
         }
+        ats.observe(world.preceding(id));
         world.tick_with(|id, t, s, c| {
             match ats.update(&route, id, t, s, c, time) {
                 Ok(a) => actual = a,
@@ -193,10 +194,9 @@ fn legacy_driving() -> Result<()> {
         if let Some(e) = error {
             return Err(e);
         }
-        world
-            .train_mut(id)
-            .context("train")?
-            .set_constant_speed(ats.returned.const_speed);
+        let player = world.train_mut(id).context("train")?;
+        player.doors.unlocked = ats.unlocked();
+        player.set_constant_speed(ats.returned.const_speed);
         if !old.is_empty() && old.iter().zip(&ats.panel).take(256).any(|(a, b)| a != b) {
             panels += 1;
         }

@@ -497,11 +497,7 @@ impl Form {
                             self.options.get("quality", "upscaler"),
                             Some("dlss4" | "fsr3")
                         ))
-                        || self.live
-                            && matches!(
-                                key,
-                                "Graphics Backend" | "GPU Adapter" | "Reverse Consist"
-                            );
+                        || self.live && matches!(key, "Graphics Backend" | "GPU Adapter");
                     let color = if blocked { 0x717771 } else { INK };
                     if blocked && key == "antiAliasingLevel" && contains(line, self.widgets.pointer)
                     {

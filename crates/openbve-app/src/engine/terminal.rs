@@ -73,6 +73,9 @@ impl Engine<'_> {
         v["fps"] = json!(self.debug.fps);
         let timing = self.timings;
         v["timings"] = json!({"passes":openbve_rhi::profile::LABELS,"cpu_ms":timing.cpu,"gpu_ms":timing.gpu.map(|(_,v)|v),"gpu_frame":timing.gpu.map(|(id,_)|id),"frame":timing.frame});
+        v["preceding"]=self.world.preceding(self.id).map(|p|json!({"rear_m":p.rear,"gap_m":p.rear-t.position(),"speed_mps":p.speed_mps,"rail":p.rail.0})).unwrap_or(Value::Null);
+        v["contacts"] = json!(self.world.contacts());
+        v["door_interlock"] = json!(self.plugin.as_ref().map(|p| format!("{:?}", p.interlock)));
         v["ats"] = json!({"worker":self.plugin.as_ref().map(|p|p.name()),"error":self.fault});
         Ok(v)
     }

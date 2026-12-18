@@ -2,6 +2,7 @@
 mod package;
 #[path = "safety/replay.rs"]
 pub mod replay;
+
 use anyhow::{Context, Result};
 use openbve_formats::{
     cab::read_ats,
@@ -138,9 +139,26 @@ pub struct Safety {
     pub sound: [i32; 256],
     pub calls: u64,
     pub returned: Handles,
+    pub preceding: Option<openbve_plugin_host::Preceding>,
+    pub interlock: openbve_plugin_host::DoorInterlock,
 }
 
 impl Safety {
+    pub fn observe(&mut self, train: Option<openbve_sim::traffic::Vehicle>) {
+        self.preceding = train.map(|v| openbve_plugin_host::Preceding {
+            rear: v.rear,
+            speed_mps: v.speed_mps,
+        });
+    }
+    pub fn unlocked(&self) -> Side {
+        use openbve_plugin_host::DoorInterlock::*;
+        match self.interlock {
+            Unlocked => Side::Both,
+            Left => Side::Left,
+            Right => Side::Right,
+            Locked => Side::None,
+        }
+    }
     pub fn name(&self) -> &str {
         self._session
             .plugin
@@ -181,9 +199,12 @@ impl Safety {
             sound: [0; 256],
             calls: 0,
             returned: Handles::default(),
+            preceding: None,
+            interlock: Default::default(),
         })
     }
     pub fn initialize(&mut self) {
+        self.interlock = Default::default();
         self.last = None;
         self.section = None;
         self.aspects.clear();
@@ -289,6 +310,8 @@ impl Safety {
         )?;
         let output = self.host.elapse(Frame {
             location: front,
+            preceding: self.preceding,
+            interlock: self.interlock,
             speed_mps: car.perceived_speed,
             bc: p.cylinder,
             mr: p.main,
@@ -310,6 +333,7 @@ impl Safety {
                 output.panel.len()
             );
         }
+        self.interlock = output.interlock;
         self.returned = output.handles;
         self.disable_time_acceleration = output.disable_time_acceleration;
         self.panel = output.panel;

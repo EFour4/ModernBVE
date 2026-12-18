@@ -146,6 +146,10 @@ fn encode(bytes: &mut Vec<u8>, request: Request) -> Result<(), HostError> {
             ] {
                 bytes.extend(value.to_le_bytes());
             }
+            // Plugin.cs uses the maximum finite double for an empty line.
+            bytes.extend(f.preceding.map_or(f64::MAX, |v| v.rear).to_le_bytes());
+            bytes.extend(f.preceding.map_or(0., |v| v.speed_mps).to_le_bytes());
+            bytes.extend((f.interlock as i32).to_le_bytes());
             let h = f.handles;
             for value in [
                 h.reverser,
@@ -201,7 +205,7 @@ fn decode_output(mut bytes: &[u8]) -> Result<Output, HostError> {
     if count > MAX_BYTES / 4
         || !matches!(
             bytes.len().checked_sub((count + sound.len()) * 4),
-            Some(0 | 1)
+            Some(0..=2)
         )
     {
         return Err(HostError::Protocol("invalid panel size"));
@@ -213,7 +217,22 @@ fn decode_output(mut bytes: &[u8]) -> Result<Output, HostError> {
     for sample in &mut sound {
         *sample = int(&mut bytes)?;
     }
+    use super::DoorInterlock;
+    let interlock = if let [flag, state] = bytes {
+        let state = *state;
+        bytes = std::slice::from_ref(flag);
+        match state {
+            0 => DoorInterlock::Unlocked,
+            1 => DoorInterlock::Left,
+            2 => DoorInterlock::Right,
+            3 => DoorInterlock::Locked,
+            _ => return Err(HostError::Protocol("invalid door interlock")),
+        }
+    } else {
+        DoorInterlock::Unlocked
+    };
     Ok(Output {
+        interlock,
         disable_time_acceleration: match bytes {
             [] | [0] => false,
             [1] => true,

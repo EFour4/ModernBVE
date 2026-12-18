@@ -230,10 +230,12 @@ internal sealed class Worker
             r.ReadDouble(), r.ReadDouble(), r.ReadDouble());
         var total = new Time(r.ReadDouble());
         var elapsed = new Time(r.ReadDouble());
+        double rear = r.ReadDouble();
+        var preceding = new PrecedingVehicleState(rear, rear - vehicle.Location, new Speed(r.ReadDouble()));
+        var interlock = (DoorInterlockStates)r.ReadInt32();
         var handles = new Handles(r.ReadInt32(), r.ReadInt32(), r.ReadInt32(), r.ReadInt32(),
             r.ReadInt32() != 0, r.ReadInt32() != 0);
-        var preceding = new PrecedingVehicleState(double.MaxValue, double.MaxValue - vehicle.Location, new Speed(0));
-        var data = new ElapseData(vehicle, preceding, handles, DoorInterlockStates.Unlocked, 0,
+        var data = new ElapseData(vehicle, preceding, handles, interlock, 0,
             total, elapsed, stations, CameraViewMode.NotDefined, "en-US", 0);
         plugin.Elapse(data);
         var h = data.Handles;
@@ -261,6 +263,7 @@ internal sealed class Worker
             if (sounds[i] == 1) sounds[i] = 2;
         }
         w.Write(data.DisableTimeAcceleration);
+        w.Write((byte)data.DoorInterlockState);
     }
 
     private SoundHandle Play(int index, double volume, double pitch, bool looped)

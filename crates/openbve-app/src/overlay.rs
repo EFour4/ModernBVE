@@ -38,6 +38,7 @@ pub struct State {
     pub options: Option<std::cell::RefCell<crate::launcher::Form>>,
     pub console: crate::debug::Console,
     pub audio_error: Option<String>,
+    pub temporal_error: Option<String>,
     pub load_log: std::sync::OnceLock<Vec<String>>,
     pub notice: Option<(f64, String)>,
     pub boarding_complete: Option<(usize, f64)>,
@@ -803,6 +804,7 @@ fn menu(ui: &mut Ui, skin: &Skin, s: &State, r: &Route, t: &Train, [w, h]: [i32;
             let mut log: Vec<_> = s
                 .audio_error
                 .iter()
+                .chain(s.temporal_error.iter())
                 .chain(s.load_log.get().into_iter().flatten())
                 .cloned()
                 .collect();

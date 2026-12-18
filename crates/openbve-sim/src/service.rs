@@ -115,6 +115,7 @@ impl Train {
         self.driver_body.reset();
         self.constant_speed = false;
         self.power = Default::default();
+        self.doors.unlocked = Side::Both;
         self.doors.target = doors;
         self.doors.buttons = [false; 2];
         self.station = StationState::Approaching;

@@ -1,6 +1,7 @@
 //! Timetable simulation. Each driver observes the same occupancy
 //! snapshot per tick. Route section IDs start at one (zero is the initial block).
 use super::*;
+mod intervals;
 mod switches;
 pub(crate) use switches::Follower;
 pub use switches::TrackSwitch;
@@ -69,6 +70,10 @@ pub struct World<'a> {
     switches: Vec<TrackSwitch>,
     signals: Vec<Signal>,
     traffic: Vec<Traffic>,
+    schedule: traffic::Timetable,
+    intervals: Vec<intervals::Service>,
+    pub collisions: bool,
+    contacts: u64,
     controls: Vec<(Controls, Controls)>,
     ticks: u64,
     remainder: u128,
@@ -99,6 +104,10 @@ impl<'a> World<'a> {
                 route.sections.len()
             ],
             traffic: Vec::new(),
+            schedule: traffic::Timetable::new(route),
+            intervals: Vec::new(),
+            collisions: false,
+            contacts: 0,
             controls: Vec::new(),
             ticks: 0,
             remainder: 0,
@@ -156,6 +165,10 @@ impl<'a> World<'a> {
             receiver,
             &mut destination,
         );
+        if id.0 == 0 {
+            self.intervals =
+                intervals::Service::spawn(self.route, &train, self.time(), &self.switches);
+        }
         self.traffic.push(Traffic {
             detached_from: None,
             receiver,
@@ -287,6 +300,9 @@ impl<'a> World<'a> {
         {
             self.start_time = time - self.ticks as f64 * STEP;
         }
+        self.schedule.relocate();
+        let receiver = t.receiver;
+        let front = t.train.position();
         self.remainder = 0;
         // Detection uses an open old endpoint, so travelling backward
         // automatically rearms events for a subsequent forward crossing.
@@ -298,17 +314,76 @@ impl<'a> World<'a> {
             t.receiver,
             &mut t.destination,
         );
+        if id.0 == 0 && !self.intervals.is_empty() {
+            self.intervals = intervals::Service::spawn(
+                self.route,
+                &self.traffic[0].train,
+                self.time(),
+                &self.switches,
+            );
+        }
+        self.refresh();
         detect(
             self.route,
             &self.signals,
             id,
             from,
-            t.receiver,
-            t.train.position(),
+            receiver,
+            front,
             &mut self.beacons,
         );
-        self.refresh();
         Ok(controls)
+    }
+    pub fn scripted(&self) -> &[Option<traffic::TrafficState>] {
+        &self.schedule.states
+    }
+    pub fn interval_trains(&self) -> impl Iterator<Item = (&Train, Controls)> {
+        self.intervals
+            .iter()
+            .filter(|s| s.active)
+            .map(|s| (&s.train, s.controls))
+    }
+    pub fn contacts(&self) -> u64 {
+        self.contacts
+    }
+    pub fn preceding(&self, id: TrainId) -> Option<traffic::Vehicle> {
+        let t = self.train(id)?;
+        self.traffic
+            .iter()
+            .enumerate()
+            .filter(|(n, _)| *n != id.0)
+            .map(|(_, v)| traffic::Vehicle::train(&v.train))
+            .chain(self.schedule.vehicles.iter().copied())
+            .chain(
+                self.interval_trains()
+                    .map(|(t, _)| traffic::Vehicle::train(t)),
+            )
+            .filter(|v| {
+                v.front > t.position() && v.rail == t.projected_rail(&self.switches, v.rear)
+            })
+            .min_by(|a, b| a.rear.total_cmp(&b.rear))
+    }
+
+    fn resolve_contacts(&mut self) {
+        for i in 0..self.traffic.len() {
+            let Some(v) = self.preceding(TrainId(i)) else {
+                continue;
+            };
+            let t = &mut self.traffic[i];
+            let overlap = t.train.position() - v.rear;
+            if overlap <= 0. || t.train.speed() <= v.speed_mps {
+                continue;
+            }
+            self.contacts += 1;
+            for car in &mut t.train.cars {
+                car.center -= overlap;
+                car.speed = v.speed_mps;
+                car.perceived_speed = v.speed_mps;
+            }
+            t.train.speed = v.speed_mps;
+            t.train.sync_ends();
+            t.receiver = receiver_position(&t.train);
+        }
     }
     pub fn signals(&self) -> &[Signal] {
         &self.signals
@@ -322,9 +397,17 @@ impl<'a> World<'a> {
             .first()
             .map_or(f64::INFINITY, |s| s.position.0);
         if self
-            .traffic
+            .schedule
+            .vehicles
             .iter()
-            .any(|t| t.train.position() - t.train.length() < end)
+            .any(|v| v.rail == RailId(0) && v.rear < end)
+            || self
+                .interval_trains()
+                .any(|(t, _)| t.position() - t.length() < end)
+            || self
+                .traffic
+                .iter()
+                .any(|t| t.train.position() - t.train.length() < end)
         {
             0
         } else {
@@ -502,6 +585,18 @@ impl<'a> World<'a> {
                 section_limit == 0.,
             );
         }
+        if self.collisions {
+            self.resolve_contacts();
+        }
+        for service in &mut self.intervals {
+            service.advance(
+                self.route,
+                time + STEP,
+                &self.switches,
+                &self.signals,
+                &self.traffic,
+            )?;
+        }
         self.ticks = self.ticks.saturating_add(1);
         self.refresh();
         Ok(())
@@ -510,6 +605,11 @@ impl<'a> World<'a> {
     // CurrentRoute.UpdateSection: propagate free-section counts and aspect
     // numbers independently, since index and value sections can alternate.
     fn refresh(&mut self) {
+        self.schedule.update(
+            self.route,
+            self.time(),
+            self.traffic.first().map(|t| &t.train),
+        );
         let mut free = None::<usize>;
         let mut next = None;
         let mut end = f64::INFINITY;
@@ -527,13 +627,27 @@ impl<'a> World<'a> {
                 .checked_sub(1)
                 .and_then(|i| self.route.sections.get(i))
                 .map_or(f64::NEG_INFINITY, |s| s.position.0);
-            let in_block = |t: &Traffic| {
-                t.train.position() >= start && t.train.position() - t.train.length() < end
-            };
-            let mut occupants = self.traffic.iter().enumerate().filter(|(_, t)| in_block(t));
-            let first = occupants.next().map(|(i, _)| TrainId(i));
-            sig.occupied = first.is_some();
-            sig.sole_occupant = if occupants.next().is_none() {
+            let in_block = |t: &Train| t.position() >= start && t.position() - t.length() < end;
+            let mut occupants = self
+                .traffic
+                .iter()
+                .enumerate()
+                .filter(|(_, t)| in_block(&t.train))
+                .map(|(i, _)| TrainId(i))
+                .chain(
+                    self.intervals
+                        .iter()
+                        .filter(|s| s.active && in_block(&s.train))
+                        .map(|s| s.id),
+                );
+            let first = occupants.next();
+            let scripted = self
+                .schedule
+                .vehicles
+                .iter()
+                .any(|v| v.rail == RailId(0) && v.front >= start && v.rear < end);
+            sig.occupied = scripted || first.is_some();
+            sig.sole_occupant = if !scripted && occupants.next().is_none() {
                 first
             } else {
                 None

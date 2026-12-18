@@ -42,6 +42,8 @@ pub struct Dx12Device(
     RefCell<stream::Transfers>,
     RefCell<Option<Rc<temporal::Session>>>,
     Rc<Frames>,
+    // Keep Streamline bound while native or FSR owns the presentation path.
+    RefCell<Option<temporal::Session>>,
 );
 pub struct Dx12Queue(Rc<Native>, Rc<Frames>);
 
@@ -277,6 +279,7 @@ impl Dx12Device {
                 material: Default::default(),
                 caps,
             }),
+            Default::default(),
             Default::default(),
             Default::default(),
             Default::default(),

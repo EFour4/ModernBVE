@@ -397,7 +397,7 @@ mod tests {
         }
         std::fs::write(
             dir.path().join("lamp.animated"),
-            "[Object]\nStates=red.csv,green.csv\nStateFunction=if[section == 4,1,0]",
+            "[Object]\nStates=red.csv,green.csv\nStateFunction=if[section == 4 & pluginstate[80] == 0,1,0]",
         )?;
         let route = parse_route(
             &path,
@@ -412,7 +412,10 @@ mod tests {
         let playback = assets.playback();
         let mut world = World::new(&route);
         let evaluate = |world: &World<'_>, time| -> Result<Vec<u8>> {
+            let mut panel = [0; 81];
+            panel[80] = i32::from(time == 2.);
             let inputs = Inputs {
+                panel: Some(&panel),
                 signals: world.signals(),
                 time,
                 ..Default::default()
@@ -430,6 +433,7 @@ mod tests {
         );
         assert_eq!(world.signals()[0].aspect_for(id), 4);
         assert_eq!(evaluate(&world, 1.)?, [255, 0]);
+        assert_eq!(evaluate(&world, 2.)?, [255, 255]);
         Ok(())
     }
 

@@ -81,18 +81,29 @@ impl PresentDevice for Dx12Device {
         if slot.as_ref().is_some_and(|s| Rc::strong_count(s) > 1) {
             return Err(RhiError::Invalid("temporal swapchain still in use"));
         }
-        // Each Streamline session owns process-global state. Close it before reinitializing.
-        let old = slot.take().map(|s| s.options);
+        if slot.as_ref().is_some_and(|s| s.options == next) {
+            return Ok(());
+        }
+        let mut parked = self.4.borrow_mut();
+        if let Some(old) = slot.take()
+            && temporal::Session::nvidia(old.options)
+        {
+            *parked =
+                Some(Rc::try_unwrap(old).map_err(|_| RhiError::Invalid("shared temporal device"))?);
+        }
         if next.enabled() {
-            match temporal::Session::open(next) {
-                Ok(s) => *slot = Some(Rc::new(s)),
-                Err(error) => {
-                    if let Some(previous) = old {
-                        *slot = Some(Rc::new(temporal::Session::open(previous)?));
-                    }
-                    return Err(error);
-                }
-            }
+            *slot = Some(Rc::new(
+                if temporal::Session::nvidia(next)
+                    && let Some(session) = parked.as_mut()
+                {
+                    session.configure(next)?;
+                    parked
+                        .take()
+                        .ok_or(RhiError::Invalid("lost temporal context"))?
+                } else {
+                    temporal::Session::open(next)?
+                },
+            ));
         }
         Ok(())
     }

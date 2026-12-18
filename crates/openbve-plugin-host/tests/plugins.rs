@@ -94,6 +94,8 @@ fn parity(plugin: &str) -> Result<()> {
         },
     ])?;
     let frame = Frame {
+        preceding: None,
+        interlock: DoorInterlock::Unlocked,
         location: 120043.25,
         speed_mps: 10.0,
         bc: 350000.0,
@@ -219,6 +221,23 @@ fn managed_station_data_persists_across_reinitialization() -> Result<()> {
     host.send(Event::Initialize(Initialization::OnService))?;
     let data = host.elapse(Frame::default())?;
     assert_eq!(&data.panel[25..30], &[1, 2, 4543, 1, 38009]);
+    Ok(host.unload()?)
+}
+
+#[test]
+fn managed_preceding_and_door_interlock_round_trip() -> Result<()> {
+    let mut host = load("Managed.dll")?;
+    let response = host.elapse(Frame {
+        location: 100.,
+        preceding: Some(Preceding {
+            rear: 225.,
+            speed_mps: 10.,
+        }),
+        interlock: DoorInterlock::Left,
+        ..Frame::default()
+    })?;
+    assert_eq!(&response.panel[30..34], &[225, 125, 36, 1]);
+    assert_eq!(response.interlock, DoorInterlock::Locked);
     Ok(host.unload()?)
 }
 

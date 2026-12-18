@@ -9,6 +9,7 @@ mod smoke;
 pub use openbve_rhi::PresentDevice as DesktopDevice;
 pub use present::FRAGMENT;
 
+#[derive(Clone)]
 pub enum Output {
     Readback,
     /// Service pending GPU queries without a redundant full-frame copy.

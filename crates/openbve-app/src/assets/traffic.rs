@@ -1,10 +1,7 @@
 //! Scripted track-following consists use their own animated state, rail and
 //! door inputs. Only the player's train is allowed to load an ATS worker.
 use super::*;
-use openbve_formats::{
-    route::ScriptedService,
-    train::{read_extensions_cfg, read_train_dat},
-};
+use openbve_formats::route::ScriptedService;
 use openbve_math::{TrackDistance, pivot_axles};
 use openbve_sim::traffic::{TrafficState, sample};
 use std::cell::Cell;
@@ -78,14 +75,7 @@ impl Assets {
         service: &ScriptedService,
         end: f64,
     ) -> Result<()> {
-        let fs = AssetVfs::new(&service.directory)?;
-        let file = |name| fs.file(Path::new("."), name).map(|v| v.0);
-        let path = match file("train.ai") {
-            Ok(p) if p.is_file() => p,
-            _ => file("train.dat")?,
-        };
-        let dat = read_train_dat(&path, None)?;
-        let mut train = read_extensions_cfg(&file("extensions.cfg")?, None, &dat)?;
+        let mut train = service.consist()?;
         let full_length = train
             .cars
             .iter()
@@ -224,7 +214,11 @@ impl Playback {
                 train.start.set(Some(t));
                 t
             };
-            let state = sample(s, ctx.time - start + s.start);
+            let state = ctx
+                .services
+                .get(train.index)
+                .copied()
+                .unwrap_or_else(|| sample(s, ctx.time - start + s.start));
             train.last.set(state);
             let Some(state) = state else { continue };
             let front = state.front.0;

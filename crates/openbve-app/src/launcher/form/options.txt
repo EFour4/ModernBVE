@@ -86,7 +86,6 @@ packages.mstsDirectory;folder;MSTS directory;MSTS 安裝目錄;MSTS インスト
 packages.compression;Zip|TarGZ|BZ2;Compression format;套件壓縮格式;圧縮形式
 @30;Backend and memory;圖形後端與記憶體;描画 API とメモリ
 display.Graphics Backend;Vulkan 1.3|DirectX 12|DirectX 11|Auto;Graphics backend;圖形後端;描画 API
-train.Reverse Consist;-;Reverse consist;反轉列車編組;編成を反転
 display.GPU Adapter;Auto|0|1|2|3|4|5|6|7;GPU adapter;顯示卡;GPU アダプター
 display.uiscalefactor;auto|75|90|100|110|125|150|175|200|225|250|300;UI scale;介面縮放;UI の拡大率
 quality.VRAM Budget;n0:65536:128:0;VRAM budget (MiB);顯示記憶體（MiB）;VRAM 予算（MiB）

@@ -7,59 +7,38 @@
 
 // groups.rs generates lookup() for the resident arrays in this scene.
 fn sample_layer(images:texture_2d_array<f32>, layer:i32, flags:u32, uv:vec2f, dx:vec2f, dy:vec2f)->vec4f {
-    // Native static samplers cannot be replaced on an in-flight pipeline.
-    // A live override integrates a bounded number of explicit samples along
-    // the major derivative with the minor footprint controlling level.
-    let override_level=frame(50);
-    if override_level!=0u && (flags&128u)==0u {
-        let extent=vec2f(textureDimensions(images,0));
-        let ax=length(dx*extent);
-        let ay=length(dy*extent);
-        let span=select(dy,dx,ax>ay);
-        let width=max(max(ax,ay)/f32(override_level),max(1.,min(ax,ay)));
-        let lod=log2(width);
-        let taps=clamp(u32(ceil(max(ax,ay)/width)),1u,override_level);
-        var sum=vec4f(0.);
-        for(var j=0u;j<taps;j++){
-            let tc=uv+span*((f32(j)+0.5)/f32(taps)-0.5);
-            switch flags&3u {
-                case 1u:{sum+=textureSampleLevel(images,repeat_x,tc,layer,lod);}
-                case 2u:{sum+=textureSampleLevel(images,repeat_y,tc,layer,lod);}
-                case 3u:{sum+=textureSampleLevel(images,repeat_xy,tc,layer,lod);}
-                default:{sum+=textureSampleLevel(images,clamp_xy,tc,layer,lod);}
-            }
-        }
-        return sum/f32(taps);
-    }
-    if (flags&128u)!=0u {
-        // A shifted glyph occupies a tiny slice of an atlas. Filter only
-        // premultiplied base texels so no neighbour from a coarse mip leaks.
-        let extent=vec2f(textureDimensions(images,0));
-        let du=dx*extent;
-        let dv=dy*extent;
-        // Integrate the pixel footprint for minified instrument text. A
-        // single centre sample can entirely miss a one-texel stroke. The
-        // four locations are fixed across TAA phases and stay in the pixel.
-        let taps=select(1u,4u,max(dot(du,du),dot(dv,dv))>1.0);
-        var sum=vec4f(0.);
-        for (var i=0u;i<taps;i++) {
-            let offset=vec2f(f32(i&1u),f32(i>>1u))*0.5-0.25;
-            let sample_uv=uv+select(vec2f(0.),dx*offset.x+dy*offset.y,taps>1u);
-            switch flags & 3u {
-                case 1u: {sum+=textureSampleLevel(images,repeat_x,sample_uv,layer,0.);}
-                case 2u: {sum+=textureSampleLevel(images,repeat_y,sample_uv,layer,0.);}
-                case 3u: {sum+=textureSampleLevel(images,repeat_xy,sample_uv,layer,0.);}
-                default: {sum+=textureSampleLevel(images,clamp_xy,sample_uv,layer,0.);}
-            }
-        }
-        return sum/f32(taps);
-    }
     switch flags & 3u {
         case 1u: {return textureSampleGrad(images,repeat_x,uv,layer,dx,dy);}
         case 2u: {return textureSampleGrad(images,repeat_y,uv,layer,dx,dy);}
         case 3u: {return textureSampleGrad(images,repeat_xy,uv,layer,dx,dy);}
         default: {return textureSampleGrad(images,clamp_xy,uv,layer,dx,dy);}
     }
+}
+
+// Keep the filtering loops outside the texture-array switch. FXC
+// expands resource arguments at every call site. Zero gradients force
+// the base level for premultiplied instrument glyphs.
+fn lookup(id:u32, flags:u32, uv:vec2f, dx:vec2f, dy:vec2f)->vec4f {
+    if id==0u {return vec4f(1.);}
+    let glyph=(flags&128u)!=0u;
+    let level=frame(50);
+    if !glyph && level==0u {return sample_array(id,flags,uv,dx,dy);}
+    let extent=resident_size(id);
+    let ax=length(dx*extent);
+    let ay=length(dy*extent);
+    let span=select(dy,dx,ax>ay);
+    let width=max(max(ax,ay)/f32(max(1u,level)),max(1.,min(ax,ay)));
+    let taps=select(clamp(u32(ceil(max(ax,ay)/width)),1u,max(1u,level)),
+        select(1u,4u,max(ax,ay)>1.),glyph);
+    let footprint=select(vec2f(width)/extent,vec2f(0.),glyph);
+    var sum=vec4f(0.);
+    for(var i=0u;i<taps;i++){
+        let offset=vec2f(f32(i&1u),f32(i>>1u))*0.5-0.25;
+        let delta=select(span*((f32(i)+0.5)/f32(taps)-0.5),
+            select(vec2f(0.),dx*offset.x+dy*offset.y,taps>1u),glyph);
+        sum+=sample_array(id,flags,uv+delta,vec2f(footprint.x,0.),vec2f(0.,footprint.y));
+    }
+    return sum/f32(taps);
 }
 
 struct Paint {

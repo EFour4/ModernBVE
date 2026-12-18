@@ -22,7 +22,7 @@ use winit::{
 
 pub enum Action {
     Close,
-    Start(PathBuf, PathBuf),
+    Start(PathBuf, PathBuf, bool),
 }
 pub struct Screen<D: Device> {
     pub ui: Ui,

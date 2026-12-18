@@ -45,7 +45,9 @@ impl Consist {
             return;
         }
         self.cars.reverse();
-        dat.cab.car.0 = (self.cars.len() - 1).saturating_sub(dat.cab.car.0);
+        // The player uses a single forward-facing cab model. Attach it to
+        // the corresponding leading position in the new formation.
+        dat.cab.car.0 = dat.cab.car.0.min(self.cars.len() - 1);
         for car in &mut self.cars {
             std::mem::swap(&mut car.front_bogie, &mut car.rear_bogie);
             for model in [&mut car.body, &mut car.front_bogie, &mut car.rear_bogie] {

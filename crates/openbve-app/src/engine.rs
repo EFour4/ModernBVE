@@ -186,6 +186,7 @@ impl<'a> Engine<'a> {
                 .get("simulation", key)
                 .is_some_and(|s| s.eq_ignore_ascii_case("false"))
         };
+        world.collisions = enabled("collisions");
         train.configure_roll(enabled("toppling"), enabled("derailments"));
         train.configure_loading_sway(
             settings
@@ -587,6 +588,9 @@ impl<'a> Engine<'a> {
             },
         );
         let time = self.world.time();
+        if let Some(plugin) = &mut self.plugin {
+            plugin.observe(self.world.preceding(self.id));
+        }
         self.world.tick_with(|id, t, signals, requested| {
             if id != self.id {
                 return requested;
@@ -618,10 +622,12 @@ impl<'a> Engine<'a> {
             effective
         })?;
         if let Some(plugin) = &self.plugin {
-            self.world
+            let player = self
+                .world
                 .train_mut(self.id)
-                .context("missing player train")?
-                .set_constant_speed(plugin.returned.const_speed);
+                .context("missing player train")?;
+            player.set_constant_speed(plugin.returned.const_speed);
+            player.doors.unlocked = plugin.unlocked();
         }
         for b in self.world.drain_beacons() {
             if b.train == self.id {
@@ -681,7 +687,9 @@ impl<'a> Engine<'a> {
         Ok(())
     }
     pub fn advance(&mut self, dt: f64) -> Result<()> {
-        self.display.begin_simulation()?;
+        if let Err(error) = self.display.begin_simulation() {
+            self.fallback(error)?;
+        }
         if self.ui.paused() {
             return Ok(());
         }
@@ -730,7 +738,23 @@ impl<'a> Engine<'a> {
         }
         Ok(())
     }
+    fn fallback(&mut self, error: anyhow::Error) -> Result<()> {
+        if !self.display.recover_temporal(&error) {
+            return Err(error);
+        }
+        self.ui.temporal_error = Some(crate::temporal_warning(&error));
+        Ok(())
+    }
     pub fn view(&mut self, output: Output) -> Result<View> {
+        match self.draw_view(output.clone()) {
+            Ok(v) => Ok(v),
+            Err(e) => {
+                self.fallback(e)?;
+                self.draw_view(output)
+            }
+        }
+    }
+    fn draw_view(&mut self, output: Output) -> Result<View> {
         let error = self.audio.diagnostic();
         if error != self.ui.audio_error
             && let Some(e) = &error
@@ -1112,6 +1136,10 @@ impl Engine<'_> {
     pub fn apply_live(&mut self, mut config: crate::Config) -> Result<()> {
         crate::hardware::sanitize(&mut config, crate::hardware::current())?;
         let mode = self.display.update_options(&config)?;
+        if let Some(warning) = self.display.inspector().warning.take() {
+            self.ui.temporal_error = Some(warning);
+        }
+        self.world.collisions = config.get("simulation", "collisions") != Some("false");
         self.audio.apply_preferences(&config);
         let t = self.world.train_mut(self.id).context("missing player")?;
         t.configure_roll(
@@ -1220,6 +1248,7 @@ impl Engine<'_> {
             Menu::Controls => ui.commands.len() + 1,
             Menu::Reset | Menu::Quit => 1,
             Menu::Errors => (ui.load_log.get().map_or(0, Vec::len)
+                + usize::from(ui.temporal_error.is_some())
                 + usize::from(ui.audio_error.is_some()))
             .saturating_sub(1),
             _ => 5,

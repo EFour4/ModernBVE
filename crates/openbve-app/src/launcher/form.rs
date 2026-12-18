@@ -264,6 +264,7 @@ pub struct Form {
     widgets: Widgets,
     lists: [Rect; 2],
     details: [Rect; 2],
+    reverse_consist: bool,
     default_train: bool,
     zoom: f32,
     pan: [f32; 2],
@@ -341,6 +342,7 @@ impl Form {
             },
             lists: [[0; 4]; 2],
             details: [[0; 4]; 2],
+            reverse_consist: false,
             default_train: true,
             zoom: 1.,
             pan: [0.; 2],
@@ -373,7 +375,6 @@ impl Form {
         self.panes[0].detail_tab = 4;
         self.panes[1].detail_tab = 4;
         self.options.set("route", "Default Signals", "KCR")?;
-        self.options.set("train", "Reverse Consist", "true")?;
         self.popup = match kind {
             "start-history" => Some(Hit::History(0)),
             "start-signals" => Some(Hit::Signals),
@@ -537,14 +538,7 @@ impl Form {
                 self.popup = None;
             }
             Hit::Start => self.launch()?,
-            Hit::Reverse => {
-                let state = self.options.get("train", "Reverse Consist") != Some("true");
-                self.options.set(
-                    "train",
-                    "Reverse Consist",
-                    if state { "true" } else { "false" },
-                )?;
-            }
+            Hit::Reverse => self.reverse_consist = !self.reverse_consist,
             Hit::History(i) => {
                 self.focus = i;
                 self.popup = Some(hit);
@@ -717,7 +711,11 @@ impl Form {
             )?;
             Ok(path.clone())
         };
-        self.action = Some(Action::Start(selection(0)?, selection(1)?));
+        self.action = Some(Action::Start(
+            selection(0)?,
+            selection(1)?,
+            self.reverse_consist,
+        ));
         self.options = next;
         Ok(())
     }

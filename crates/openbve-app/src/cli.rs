@@ -319,6 +319,8 @@ pub struct Options {
     pub probe: bool,
     pub require_hardware_gpu: bool,
     pub gpu_validation: bool,
+    pub temporal_warning: Option<String>,
+    pub reverse_consist: bool,
     pub no_plugins: bool,
     pub start_position: f64,
     pub dump_frame: Option<PathBuf>,

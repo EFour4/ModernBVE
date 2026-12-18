@@ -64,6 +64,13 @@ public sealed class Managed : IRuntime
         panel[21] = (int)data.Vehicle.Speed.KilometersPerHour;
         panel[22] = (int)(data.TotalTime.Milliseconds % 2073600000);
         panel[23] = (int)data.Vehicle.BcPressure;
+        if (data.PrecedingVehicle.Location < int.MaxValue) {
+            panel[30] = (int)data.PrecedingVehicle.Location;
+            panel[31] = (int)data.PrecedingVehicle.Distance;
+            panel[32] = (int)data.PrecedingVehicle.Speed.KilometersPerHour;
+            panel[33] = (int)data.DoorInterlockState;
+            data.DoorInterlockState = DoorInterlockStates.Locked;
+        }
         panel[25] = data.Stations.Count;
         if (data.Stations.Count > 0)
         {

@@ -2,7 +2,7 @@
 use super::*;
 use openbve_math::{Track as Geometry, TrackDirection};
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct TrackSwitch {
     pub position: f64,
     /// Toe rail and diverging rail, in authored order. SwitchT reverses

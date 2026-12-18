@@ -1089,6 +1089,11 @@ impl Playback {
         let Some(Some((reversed, instances))) = self.cars.get(i) else {
             return Ok(None);
         };
+        let mut local = *ctx;
+        if *reversed {
+            local.doors.swap(0, 1);
+            local.reversed_body = true;
+        }
         let face = |mut p: Pose| {
             if *reversed {
                 p.orientation.side *= -1.;
@@ -1099,7 +1104,7 @@ impl Playback {
         let mut draws = Vec::new();
         for instance in instances {
             instance.append(
-                ctx,
+                &local,
                 Placement::Moving {
                     current: face(current),
                     previous: face(previous),

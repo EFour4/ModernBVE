@@ -36,6 +36,49 @@ fn status(result: i32) -> Result<()> {
 }
 
 impl Session {
+    pub fn nvidia(o: TemporalOptions) -> bool {
+        matches!(
+            o.reconstruction,
+            crate::Reconstruction::Dlss
+                | crate::Reconstruction::Dlaa
+                | crate::Reconstruction::DlssRR
+                | crate::Reconstruction::DlaaRR
+        ) || o.generation == crate::Generation::Dlss
+    }
+    pub fn configure(&mut self, o: TemporalOptions) -> Result<()> {
+        if self.options == o {
+            return Ok(());
+        }
+        type Configure = unsafe extern "C" fn(Ptr, u32, u32, *const u32) -> i32;
+        let t = o.tuning;
+        let words = [
+            t.profile,
+            t.preset,
+            t.rr_preset,
+            t.sharpness,
+            t.multiplier,
+            t.reflex,
+        ]
+        .map(u32::from);
+        // SAFETY: only called on the unique, detached Nvidia session. The
+        // bridge consumes the six tuning words before returning.
+        unsafe {
+            let apply = self
+                ._dll
+                .get::<Configure>(b"temporalNvidiaOptions")
+                .map_err(|_| {
+                    RhiError::Driver("update the temporal bridge for live mode changes")
+                })?;
+            status(apply(
+                self.context,
+                o.reconstruction as u32,
+                o.generation as u32,
+                words.as_ptr(),
+            ))?;
+        }
+        self.options = o;
+        Ok(())
+    }
     pub fn open(options: TemporalOptions) -> Result<Self> {
         let dir = std::env::current_exe()
             .map_err(|e| RhiError::Unavailable(e.to_string()))?

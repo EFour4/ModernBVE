@@ -166,3 +166,163 @@ pub fn sample(service: &ScriptedService, seconds: f64) -> Option<TrafficState> {
     }
     None
 }
+
+/// Occupied interval on one rail in route coordinates. Front is the higher end
+/// even while reversing. Signed speed is in metres per second.
+#[derive(Clone, Copy, Debug)]
+pub struct Vehicle {
+    pub rear: f64,
+    pub front: f64,
+    pub speed_mps: f64,
+    pub rail: RailId,
+}
+impl Vehicle {
+    pub(crate) fn train(t: &crate::Train) -> Self {
+        Self {
+            front: t.position(),
+            rear: t.position() - t.length(),
+            speed_mps: t.speed(),
+            rail: t.front_rail(),
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Timetable {
+    lengths: Vec<f64>,
+    starts: Vec<Option<f64>>,
+    pub states: Vec<Option<TrafficState>>,
+    pub vehicles: Vec<Vehicle>,
+    markers: Vec<(f64, f64)>,
+}
+impl Timetable {
+    pub fn new(route: &openbve_formats::route::Route) -> Self {
+        let mut lengths = std::collections::HashMap::new();
+        let lengths = route
+            .settings
+            .services
+            .iter()
+            .map(|s| {
+                *lengths
+                    .entry(&s.directory)
+                    .or_insert_with(|| match s.consist() {
+                        Ok(c) => c
+                            .cars
+                            .iter()
+                            .enumerate()
+                            .map(|(i, car)| {
+                                car.length
+                                    + if i + 1 < c.cars.len() {
+                                        car.coupler.distances.iter().sum::<f64>() * 0.5
+                                    } else {
+                                        0.
+                                    }
+                            })
+                            .sum(),
+                        Err(e) => {
+                            eprintln!("TFO {}: {e}", s.directory.display());
+                            0.
+                        }
+                    })
+            })
+            .collect::<Vec<f64>>();
+        let mut markers = Vec::new();
+        for e in &route.events {
+            if let openbve_formats::route::Event::PreTrain(mut time) = e.kind {
+                let mut x = e.position.0;
+                if let Some(&(t, p)) = markers.last() {
+                    if time <= t {
+                        time = t + 1.;
+                    }
+                    if x <= p {
+                        x = p + 1.;
+                    }
+                }
+                markers.push((time, x));
+            }
+        }
+        Self {
+            starts: vec![None; lengths.len()],
+            lengths,
+            markers,
+            ..Default::default()
+        }
+    }
+    pub fn relocate(&mut self) {
+        self.starts.fill(None);
+    }
+    pub fn update(
+        &mut self,
+        route: &openbve_formats::route::Route,
+        time: f64,
+        player: Option<&crate::Train>,
+    ) {
+        self.states.clear();
+        self.vehicles.clear();
+        let Some(player) = player else { return };
+        for (i, s) in route.settings.services.iter().enumerate() {
+            let [lo, hi] = s.appearance.map(|z| z.0);
+            if time >= s.start && player.position() >= lo && (hi <= lo || player.position() <= hi) {
+                self.starts[i].get_or_insert(if lo == 0. && hi == 0. { s.start } else { time });
+            }
+            let state = self.starts[i].and_then(|start| sample(s, time - start + s.start));
+            self.states.push(state);
+            if let Some(state) = state {
+                let front = state.front.0;
+                let rear = front - self.lengths[i];
+                let mut vehicle = Vehicle {
+                    front,
+                    rear,
+                    rail: state.rail,
+                    speed_mps: state.speed,
+                };
+                // A consist can straddle a rail change. Split at authored waypoints.
+                let mut cuts = Vec::new();
+                let mut travelled = 0.;
+                for pair in s.stops.windows(2) {
+                    travelled += (pair[1].position.0 - pair[0].position.0).abs();
+                    let x = front + (travelled - state.mileage) * state.direction;
+                    if x > rear && x < front && pair[0].rail != pair[1].rail {
+                        cuts.push(x);
+                    }
+                }
+                cuts.sort_by(|a, b| b.total_cmp(a));
+                cuts.dedup();
+                for x in cuts {
+                    self.vehicles.push(Vehicle {
+                        rear: x,
+                        rail: state.axle_rail(s, (vehicle.front + x) * 0.5 - front),
+                        ..vehicle
+                    });
+                    vehicle.front = x;
+                }
+                vehicle.rail = state.axle_rail(s, (vehicle.front + rear) * 0.5 - front);
+                self.vehicles.push(vehicle);
+            }
+        }
+        // Game.BogusPretrainAI moves the leading axle between ordered markers.
+        if self.markers.last().is_some_and(|m| time <= m.0)
+            && let Some(car) = player.cars().first()
+        {
+            let i = self
+                .markers
+                .partition_point(|m| m.0 < time)
+                .saturating_sub(1);
+            let (at, ap) = self.markers[i];
+            let (bt, bp) = self.markers.get(i + 1).copied().unwrap_or((at, ap));
+            let speed_mps = if bt > at && time >= at {
+                (bp - ap) / (bt - at)
+            } else {
+                0.
+            };
+            let front =
+                ap + (time - at) * speed_mps + car.spec.length * 0.5 - car.axle_offsets()[1];
+            self.vehicles.push(Vehicle {
+                front,
+                rear: front - player.length(),
+                rail: RailId(0),
+                speed_mps,
+            });
+        }
+    }
+}
