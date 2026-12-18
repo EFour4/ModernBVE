@@ -25,9 +25,11 @@ fn events(slot: &mut Events) -> Result<&mut winit::event_loop::EventLoop<()>> {
     slot.as_mut().context("event loop unavailable")
 }
 mod cli;
+mod crash;
 mod debug;
 mod desktop;
 mod engine;
+mod hardware;
 mod safety;
 mod scene;
 mod sound;
@@ -163,7 +165,29 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
     for path in opts.dump_frame.iter().chain(opts.profile_log.iter()) {
         safety::check_capture(path, opts.train.as_deref(), opts.route.as_deref())?;
     }
+    let mut opts = opts;
     let info = device.adapter_info();
+    let physical = hardware::native(info.hardware, backend);
+    let hw = hardware::restrict(opts.hw.unwrap_or(physical), backend);
+    hardware::activate(hw);
+    let mut config = ui::options()?;
+    hardware::sanitize(&mut config, hw)?;
+    if (!physical.hardware_rt || !hw.hardware_rt) && !opts.explicit_lighting {
+        if opts.graphics == Some(cli::Graphics::RayTraced) {
+            opts.graphics = Some(cli::Graphics::Enhanced);
+        }
+        opts.rt = openbve_render::lighting::RtMode::Off;
+    }
+    crash::context(&format!(
+        "{backend:?} {} driver {} {physical:?} effective {hw:?}
+route={:?} train={:?}
+{}",
+        info.name,
+        info.driver,
+        opts.route,
+        opts.train,
+        config.as_str()
+    ));
     let capabilities = device.capabilities();
     anyhow::ensure!(
         !opts.require_hardware_gpu || capabilities.adapter == Adapter::Hardware,
@@ -199,10 +223,11 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
             },
         );
     }
-    let budget = opts.budget.filter(|n| *n != 0).map_or_else(
-        || openbve_render::default_texture_budget(info.vram_bytes),
-        |n| u64::from(n) << 20,
-    );
+    let cap = hw.texture_budget().min(physical.texture_budget());
+    let budget = opts
+        .budget
+        .filter(|n| *n != 0)
+        .map_or(cap, |n| (u64::from(n) << 20).min(cap));
     eprintln!(
         "Texture budget {} MiB of {} MiB",
         budget >> 20,
@@ -245,7 +270,6 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         println!("Lighting graph ready ({:?})", renderer.path());
         return Ok(Next::Exit);
     }
-    let config = ui::options()?;
     let temporal = opts.temporal()?;
     let (viewing, samples) = scene_settings(&config, temporal.reconstruction);
     renderer.set_coverage_samples(samples)?;
@@ -450,11 +474,7 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
             sounds: sound_report,
             ui_scale: ui::ScaleChoice::read(&config),
             live_panel: plugin.is_some(),
-            page_target: if !headless && opts.budget.unwrap_or_default() == 0 {
-                budget / 2
-            } else {
-                budget
-            },
+            page_target: if !headless { budget / 2 } else { budget },
             budget,
             route: opts.route,
             train: opts.train,
@@ -509,9 +529,33 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
 
 fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
+    let test = args.first().is_some_and(|a| a == "--test-crash");
+    crash::install(false);
+    let result = if test {
+        crash::context(&format!(
+            "fixture {:?} {:?}",
+            env::var("USERPROFILE"),
+            env::var("USERNAME")
+        ));
+        match args.get(1).and_then(|a| a.to_str()) {
+            Some("panic") => {
+                // Exercise the installed Rust hook using an intentional failed assertion in the executable.
+                assert!(!test, "MBVE injected Rust failure");
+                Ok(())
+            }
+            Some("rhi") => Err(anyhow::anyhow!("DXGI_ERROR_DEVICE_HUNG HRESULT 0x887A0006")),
+            Some("ats") => Err(anyhow::anyhow!("ATS worker Win32 1114 (0x0000045A)")),
+            _ => Err(anyhow::anyhow!("invalid fault type")),
+        }
+    } else {
+        start(args)
+    };
+    result.inspect_err(crash::fatal)
+}
+fn start(args: Vec<std::ffi::OsString>) -> Result<()> {
     if args == ["--help"] {
         println!(
-            "{MODERNBVE_VERSION_DISPLAY}\nModernBVE [/route=<route file>] [/train=<BVE train folder>] [--backend vulkan|dx12|dx11] [--rt auto|on|off]\n  --console  Stream JSON logs and read developer commands on stdin.\n  --log-file <path>  Additional log destination.\n  --log-level trace|debug|info|warn|error\n  --mcp-bridge  Enable token-protected local debug tools.\n  --debug-hold  Keep the headless renderer open for commands.\n  --profile-log <csv>  Record desktop CPU and DX12 GPU frame timings.\n  --cab-offset <metres>  Move the cab camera longitudinally.\n  --profile-run <end-metres> <kmh>  Controlled desktop sweep from --start-position.\n  --msts-engine <steam.eng>  Add cylinder-cock controls from a text SIMISA steam engine to the specified /train. Uses BVE train.dat physics. Does not load .con consists, MSTS models or sounds."
+            "{MODERNBVE_VERSION_DISPLAY}\nModernBVE [/route=<route file>] [/train=<BVE train folder>] [--backend vulkan|dx12|dx11] [--rt auto|on|off]\n  --simulate-hw-profile <id>  Override the hardware policy for testing.\n  --console  Stream JSON logs and read developer commands on stdin.\n  --log-file <path>  Additional log destination.\n  --log-level trace|debug|info|warn|error\n  --mcp-bridge  Enable token-protected local debug tools.\n  --debug-hold  Keep the headless renderer open for commands.\n  --profile-log <csv>  Record desktop CPU and DX12 GPU frame timings.\n  --cab-offset <metres>  Move the cab camera longitudinally.\n  --profile-run <end-metres> <kmh>  Controlled desktop sweep from --start-position.\n  --msts-engine <steam.eng>  Add cylinder-cock controls from a text SIMISA steam engine to the specified /train. Uses BVE train.dat physics. Does not load .con consists, MSTS models or sounds."
         );
         return Ok(());
     }
@@ -525,11 +569,17 @@ fn main() -> Result<()> {
     }
     let mut event_slot = None;
     let mut next = Options::parse(args)?;
+    if next.frames.is_none() && !next.console && !next.probe {
+        crash::desktop();
+    }
     let _runtime = debug::start(&next, &ui::options()?)?;
     let flags = next.session_flags();
     let mut customize = false;
     loop {
-        let config = ui::options()?;
+        let mut config = ui::options()?;
+        if let Some(hw) = next.hw {
+            hardware::sanitize(&mut config, hw)?;
+        }
         debug::options(&config);
         next.apply_preferences(&config)?;
         let transition = launch(next, &config, &mut event_slot, customize)
@@ -588,19 +638,31 @@ fn launch(
         .get("display", "GPU Adapter")
         .and_then(|s| s.parse().ok());
     let settings = device_settings(config);
-    #[cfg(windows)]
-    let temporal = if opts.route.is_some() || opts.train.is_some() {
-        opts.temporal()?
-    } else {
-        Default::default()
-    };
+
     let pref = if let Some(index) = opts.adapter {
         AdapterPreference::HardwareIndex(index)
-    } else if opts.require_hardware_gpu {
+    } else if opts.require_hardware_gpu || !opts.explicit_backend {
         AdapterPreference::Hardware
     } else {
         AdapterPreference::Auto
     };
+    #[cfg(windows)]
+    let mut opts = opts;
+    #[cfg(windows)]
+    if !opts.explicit_temporal && opts.temporal()?.enabled() {
+        let mut cfg = config.clone();
+        if let Ok(info) = open_device(pref, saved, openbve_rhi::dx12::Dx12Device::identify) {
+            let mut hw = info.hardware;
+            hw.hardware_rt = info.name.to_ascii_uppercase().contains("RTX");
+            let mut hw = hardware::native(hw, Backend::Dx12);
+            // This early query only determines vendor support. Query native RT after creation.
+            hw.hardware_rt = true;
+            hardware::sanitize(&mut cfg, hw)?;
+            opts.reload_temporal(&cfg)?;
+        }
+    }
+    #[cfg(windows)]
+    let temporal = opts.temporal()?;
     let validate = opts.gpu_validation;
     let vulkan = || {
         use openbve_rhi::vulkan::VulkanDevice;
@@ -631,8 +693,30 @@ fn launch(
         #[cfg(windows)]
         Some(Backend::Dx12) | None => match dx12() {
             Ok(device) => run(device, Backend::Dx12, opts, events_slot, customize),
-            Err(error) if opts.backend.is_none() => {
-                eprintln!("DX12 unavailable ({error}), trying DX11");
+            Err(error) if !opts.explicit_backend && !opts.explicit_temporal => {
+                debug::log(
+                    debug::Level::Warn,
+                    "rhi",
+                    format!("DX12 unavailable ({error}), trying Vulkan then DX11"),
+                );
+                opts.clear_temporal();
+                if temporal.enabled()
+                    && let Ok(device) = open_device(pref, saved, |p| {
+                        openbve_rhi::dx12::Dx12Device::new_with_settings(p, validate, settings)
+                    })
+                {
+                    return run(device, Backend::Dx12, opts, events_slot, customize);
+                }
+                match vulkan() {
+                    Ok(device) => {
+                        return run(device, Backend::Vulkan, opts, events_slot, customize);
+                    }
+                    Err(e) => debug::log(
+                        debug::Level::Warn,
+                        "rhi",
+                        format!("Vulkan unavailable ({e}), trying DX11"),
+                    ),
+                }
                 run(
                     dx11().context("opening Direct3D 11")?,
                     Backend::Dx11,

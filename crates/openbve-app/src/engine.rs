@@ -120,6 +120,7 @@ pub struct Engine<'a> {
     actual: Controls,
     automatic: bool,
     timetable: bool,
+    cab_offset: f64,
     wiper_speed: u8,
     time_factor: f64,
     axis_emergency: bool,
@@ -214,6 +215,7 @@ impl<'a> Engine<'a> {
             actual: controls,
             automatic: false,
             timetable: false,
+            cab_offset: 0.,
             wiper_speed: 0,
             rig: Default::default(),
             trace_cab_motion: std::env::var("OPENBVE_CAB_MOTION").is_ok_and(|s| s == "1"),
@@ -732,6 +734,7 @@ impl<'a> Engine<'a> {
         }
         self.ui.audio_error = error;
         let train = self.world.train(self.id).context("missing player train")?;
+        crate::crash::position(train.position());
         let mode = self
             .display
             .prepare_view(train, self.camera, self.anchor, &output)?;
@@ -1062,6 +1065,7 @@ impl Engine<'_> {
         self.car = 0;
         self.anchor = camera::track_anchor(self.train()?);
         self.rig = Default::default();
+        self.offset_cab(self.cab_offset);
         self.fly_by = false;
         self.fly_zoom = false;
         self.lookahead = false;
@@ -1085,9 +1089,29 @@ impl Engine<'_> {
         }
         Ok(())
     }
+    pub fn needs_loading(&mut self) -> Result<bool> {
+        let z = if self.camera == Camera::Track {
+            self.anchor
+        } else {
+            self.train()?.position()
+        };
+        let Some(active) = self.display.coverage() else {
+            return Ok(true);
+        };
+        if active.outside(z) {
+            self.display.reposition();
+            return Ok(true);
+        }
+        Ok(false)
+    }
     pub fn preload(&mut self, window: std::sync::Arc<winit::window::Window>) -> Result<bool> {
         let t = self.world.train(self.id).context("missing train")?;
-        self.display.loading(t, window)
+        self.display.loading(
+            t,
+            self.camera,
+            (self.camera == Camera::Track).then_some(self.anchor),
+            window,
+        )
     }
     pub fn review(&self, names: &[String; 2]) -> Result<()> {
         use std::fmt::Write;

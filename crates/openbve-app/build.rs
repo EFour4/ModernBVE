@@ -28,6 +28,28 @@ fn logo() -> io::Result<image::RgbaImage> {
 }
 
 fn main() -> io::Result<()> {
+    for file in ["HEAD", "refs/heads/main", "packed-refs"] {
+        if let Ok(output) = Command::new("git")
+            .args(["rev-parse", "--git-path", file])
+            .output()
+            && output.status.success()
+        {
+            let p = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
+            if p.is_file() {
+                println!("cargo:rerun-if-changed={}", p.display());
+            }
+        }
+    }
+    if let Ok(output) = Command::new("git")
+        .args(["rev-parse", "--short=12", "HEAD"])
+        .output()
+        && output.status.success()
+    {
+        println!(
+            "cargo:rustc-env=MODERNBVE_COMMIT={}",
+            String::from_utf8_lossy(&output.stdout).trim()
+        );
+    }
     let dir = PathBuf::from(
         env::var_os("OUT_DIR").ok_or_else(|| io::Error::other("missing Cargo output directory"))?,
     );

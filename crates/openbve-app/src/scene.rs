@@ -268,8 +268,13 @@ pub trait Display {
     fn coverage(&self) -> Option<PageCoverage>;
     fn cab_draws(&self) -> &[crate::assets::CabGlyph];
     fn pump(&mut self, t: &Train) -> Result<f64>;
-    fn loading(&mut self, t: &Train, window: std::sync::Arc<winit::window::Window>)
-    -> Result<bool>;
+    fn loading(
+        &mut self,
+        t: &Train,
+        camera: Camera,
+        anchor: Option<f64>,
+        window: std::sync::Arc<winit::window::Window>,
+    ) -> Result<bool>;
     fn draw(&mut self, view: Viewpoint<'_>, hud: &View, output: Output) -> Result<Vec<u32>>;
 }
 mod stream;
@@ -350,6 +355,10 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         &self.cab_draws
     }
     fn reposition(&mut self) {
+        if self.sources.temporal.enabled() {
+            self.presenter = None;
+        }
+        self.last_camera = None;
         self.previous.clear();
         self.overlay.reposition();
         self.renderer.reset();
@@ -363,9 +372,11 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
     fn loading(
         &mut self,
         t: &Train,
+        camera: Camera,
+        anchor: Option<f64>,
         window: std::sync::Arc<winit::window::Window>,
     ) -> Result<bool> {
-        if self.preload(t)? {
+        if self.preload(t, camera != Camera::Cab, anchor)? {
             // Loading is a plain UI swapchain. Release it before creating the
             // vendor proxy for this HWND on the first driving frame.
             if self.sources.temporal.enabled() {

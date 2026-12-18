@@ -764,15 +764,21 @@ fn prepare_ranked(
     // addresses and avoiding an extra copy of any mip chain.
     std::thread::scope(|scope| -> Result<()> {
         let mut workers = Vec::new();
-        for (array, job) in arrays.iter_mut().zip(jobs) {
-            if array.rgba.capacity() < 4 << 20 {
-                fill_array(array, job)?;
-                continue;
-            }
+        let count = openbve_rhi::hardware::workers();
+        let mut batches: Vec<Vec<_>> = (0..count).map(|_| Vec::new()).collect();
+        for (i, pair) in arrays.iter_mut().zip(jobs).enumerate() {
+            batches[i % count].push(pair);
+        }
+        for batch in batches.into_iter().filter(|b| !b.is_empty()) {
             workers.push(
                 std::thread::Builder::new()
                     .name("page-mips".into())
-                    .spawn_scoped(scope, move || fill_array(array, job))
+                    .spawn_scoped(scope, move || {
+                        openbve_rhi::hardware::background();
+                        batch
+                            .into_iter()
+                            .try_for_each(|(array, job)| fill_array(array, job))
+                    })
                     .map_err(|_| Invalid("starting texture worker"))?,
             );
         }

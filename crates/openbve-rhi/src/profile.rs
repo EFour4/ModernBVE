@@ -74,7 +74,12 @@ pub fn last_gpu_ms(pass: Pass) -> Option<f64> {
 pub fn current() -> Pass {
     STATE.with_borrow(|s| s.pass)
 }
+static LAST: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+pub fn breadcrumb() -> &'static str {
+    LABELS[LAST.load(std::sync::atomic::Ordering::Relaxed)]
+}
 pub fn switch(pass: Pass) -> Pass {
+    LAST.store(pass as usize, std::sync::atomic::Ordering::Relaxed);
     STATE.with_borrow_mut(|s| {
         if let Some(last) = s.last {
             let now = Instant::now();

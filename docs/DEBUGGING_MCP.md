@@ -69,3 +69,15 @@ The UTF-8 JSON Lines files are `logs/modernbve-YYYYMMDD-HHMMSS.log` and `logs/la
 | `debug.aov final|albedo|normal|roughness|mip|clusters|gi` | Change the live scene view. One-shot captures also accept these names |
 
 Overrides last for the driving session. Page and pipeline rebuilds, synchronous readbacks and PNG encoding can pause rendering. Avoid them during timing runs. AOVs exclude the HUD. The final desktop capture uses vendor output when active. The other views are internal resolution. Mip colors run from green at zero to red at six. This is a gradient-based estimate, independent of the first source level retained by the array allocator. Cluster colors count in-range fixtures in red and accumulate distance weights in green. GI displays the indirect sample or raster probes, which may be black on scenes without probes. Classic has no clustered fixtures. A sky miss or generated geometry may have no source file.
+
+## Hardware policy and first-frame checks
+
+Use `--simulate-hw-profile ID` to exercise policy on one development machine. The profiles cover
+`intel_uhd_2g`, `rx580_4g`, `rx5700xt_8g`, `rx6700xt_12g`, `rx7900xtx_24g`, `rx9070xt_16g`,
+`gtx1060_6g`, `rtx2060_6g`, `rtx3070_8g`, `rtx4070_12g` and `rtx5070ti_16g`. A profile models an installed SDK. Physical device limits still apply when rendering. Use a separate copy of the executable and Settings for experiments.
+
+The RHI log prints local budget and dedicated memory in bytes, system memory, wave bounds, capabilities, worker count and residency target. The target is 55% of the local budget, subject to RAM limits. Textures can use ten elevenths of that allowance. The remainder is planning headroom for geometry and acceleration structures. It is not a driver allocation quota. A zero BAR size means unknown. DX12 uses ordinary upload heaps, and Vulkan steers uploads to coherent system memory when the local window is small. Architecture labels are inferred from device names. API support, driver and installed DLLs determine usable features.
+
+The classic bindings use **F3** for the track camera and **Ctrl+T** for the timetable. In a paused console or MCP session use `timetable`, then `jump_frame STATION path.png`. The latter performs a jump and queues a track-camera capture in the same command. The response contains the draw count, timetable flag and the G-buffer distance along the view axis at half width and two thirds height. The saved PNG precedes HUD composition. Inspect it as well as the numbers. An authored wall can sit between the track camera and the platform.
+
+The `jump` integration test always checks the bundled scene. Set the four environment variables `MBVE_TML_ROUTE`, `MBVE_TML_TRAIN`, `MBVE_EAL_ROUTE`, `MBVE_EAL_TRAIN` to local TMLDN 20144 and East Rail 2024 southbound paths to check Tsuen Wan West and Fanling too. Run `cargo test --release -p openbve-app --test jump`.

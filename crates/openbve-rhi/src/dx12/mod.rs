@@ -84,6 +84,12 @@ fn output<T>(v: Option<T>) -> Result<T> {
 }
 
 impl Dx12Device {
+    /// Vendor identity before opening a Streamline session or creating any D3D device.
+    pub fn identify(preference: AdapterPreference) -> Result<crate::AdapterInfo> {
+        crate::dxgi::hardware(&crate::dxgi::factory()?, preference, |a| {
+            crate::dxgi::info(a, false)
+        })
+    }
     pub fn with_temporal(
         preference: AdapterPreference,
         debug: bool,
@@ -150,9 +156,40 @@ impl Dx12Device {
             D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_11_0, &mut result)?;
         }
         let device: ID3D12Device = output(result)?;
-        let caps = capabilities(&device, kind)?;
+        let mut caps = capabilities(&device, kind)?;
         let validation = validation::messages(&device)?;
-        let info = crate::dxgi::info(adapter, validation.is_some())?;
+        let mut info = crate::dxgi::info(adapter, validation.is_some())?;
+        if !crate::hardware::can_trace(&info.name) {
+            caps.ray_tracing = RayTracingTier::Unsupported;
+        }
+        info.hardware.hardware_rt = caps.ray_tracing == RayTracingTier::InlineRayQuery;
+        info.hardware.bindless = caps.bindless;
+        let mut wave = D3D12_FEATURE_DATA_D3D12_OPTIONS1::default();
+        let mut upload = D3D12_FEATURE_DATA_D3D12_OPTIONS16::default();
+        // SAFETY: optional feature queries each receive their exact ABI record and size.
+        unsafe {
+            if device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS1,
+                    (&raw mut wave).cast(),
+                    size_of_val(&wave) as u32,
+                )
+                .is_ok()
+            {
+                info.hardware.wave = [wave.WaveLaneCountMin, wave.WaveLaneCountMax];
+            }
+            if device
+                .CheckFeatureSupport(
+                    D3D12_FEATURE_D3D12_OPTIONS16,
+                    (&raw mut upload).cast(),
+                    size_of_val(&upload) as u32,
+                )
+                .is_ok()
+                && upload.GPUUploadHeapSupported.as_bool()
+            {
+                info.hardware.host_visible_device_local_bytes = info.vram_bytes;
+            }
+        }
         Self::queue_context(device, caps, info, validation, settings)
     }
 
@@ -304,9 +341,12 @@ fn capabilities(device: &ID3D12Device, adapter: Adapter) -> Result<BackendCapabi
         D3D_FEATURE_LEVEL_11_1 => FeatureLevel::Fl11_1,
         _ => FeatureLevel::Fl11_0,
     };
-    if !sm66 {
+    if !sm66
+        || (adapter == Adapter::Hardware
+            && options.ResourceBindingTier != D3D12_RESOURCE_BINDING_TIER_3)
+    {
         return Err(RhiError::Unavailable(
-            "Direct3D 12 requires native shader model 6.6".into(),
+            "Direct3D 12 requires native shader model 6.6 and ResourceBindingTier 3".into(),
         ));
     }
     Ok(BackendCapabilities {

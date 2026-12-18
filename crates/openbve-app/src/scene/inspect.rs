@@ -76,6 +76,7 @@ impl Settings {
 }
 
 pub enum Query {
+    FirstFrame(PathBuf, bool),
     Capture(Aov, Option<PathBuf>),
     Pixel([u32; 2]),
     Lights(f64, f64),
@@ -213,6 +214,10 @@ impl Inspector {
         let mut d = self.settings.render;
         if let Some((_, query)) = &self.pending {
             match query {
+                Query::FirstFrame(..) => {
+                    d.capture = Some(Aov::Final);
+                    d.pick = Some([camera.extent[0] / 2, camera.extent[1] * 2 / 3]);
+                }
                 Query::Capture(view, _) => d.capture = Some(*view),
                 Query::Pixel([x, y]) if *x < extent[0] && *y < extent[1] => {
                     d.pick = Some([
@@ -329,6 +334,20 @@ impl<D: AccelerationDevice> Snapshot<'_, D> {
     }
     pub fn run(&self, q: Query) -> Result<Value> {
         match q {
+            Query::FirstFrame(path, timetable) => {
+                let mut value = self.run(Query::Capture(Aov::Final, Some(path)))?;
+                let hit = self
+                    .frame
+                    .inspect(self.device)?
+                    .context("empty first frame depth probe")?;
+                let depth = (hit.position - self.camera.eye.position.0)
+                    .dot(self.camera.eye.orientation.direction);
+                ensure!(depth.is_finite() && depth > 0., "invalid destination depth");
+                value["first_frame_depth_m"] = json!(depth);
+                value["timetable"] = json!(timetable);
+                value["draws"] = json!(self.draws.len());
+                Ok(value)
+            }
             Query::Pixel(xy) => {
                 let pixel = self.settings.pick.context("pixel outside screen")?;
                 let Some(hit) = self.frame.inspect(self.device)? else {

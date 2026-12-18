@@ -15,6 +15,12 @@ ModernBVE is an independent 64-bit Rust train simulator for OpenBVE routes and t
 
 **Windows x64** · [Download beta 3](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.3/ModernBVE-v1.14.1.4rs-beta3-win64.zip) · [SHA-256](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.3/ModernBVE-v1.14.1.4rs-beta3-win64.zip.sha256) · [Release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
 
+## Report a problem
+
+1. Copy the MBVE error code and any OS or driver error. Save `logs/crash-*.log` or copy `logs/latest.log` before relaunching.
+2. Record the build, route, train, location, settings and steps. Check the same scene in OpenBVE 1.14.1.4 if possible.
+3. Remove private details and attach the reviewed evidence to a [ModernBVE issue](https://github.com/EFour4/ModernBVE/issues/new/choose). See the [error code guide](docs/REPORTING_ISSUES.md).
+
 ## What changed in beta 3
 
 - **Graphics and streaming.** Choose Classic with four cascaded shadow maps, Enhanced or Ray Traced. DX12 overlaps two frames in flight and prefetches scenery farther ahead as speed rises. Use **F10** and `--profile-log drive.csv` for CPU and DX12 GPU timings.

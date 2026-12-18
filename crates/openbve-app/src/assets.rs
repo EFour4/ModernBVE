@@ -171,9 +171,7 @@ impl ExteriorCache {
             .filter_map(|(key, id)| id.map(|i| (i.0, key)))
             .collect();
         keys.sort_unstable_by_key(|(id, _)| *id);
-        let workers = std::thread::available_parallelism()
-            .map_or(1, usize::from)
-            .min(4);
+        let workers = openbve_rhi::hardware::workers();
         std::thread::scope(|scope| {
             let mut jobs = Vec::new();
             for chunk in keys.chunks(keys.len().div_ceil(workers).max(1)) {
@@ -181,6 +179,7 @@ impl ExteriorCache {
                     std::thread::Builder::new()
                         .name("train-textures".into())
                         .spawn_scoped(scope, move || {
+                            openbve_rhi::hardware::background();
                             chunk
                                 .iter()
                                 .map(|(_, key)| {

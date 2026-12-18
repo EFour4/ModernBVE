@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: Report a crash, visual issue or unexpected simulator behavior
+about: Report a visual issue or unexpected simulator behavior
 title: "[Bug] "
 labels: bug
 ---
@@ -27,4 +27,4 @@ Describe the expected and actual behavior. Include reproducible steps, the launc
 
 ## Evidence
 
-Attach F9 load messages, F10 diagnostic screenshots and relevant logs. Remove personal paths and credentials. Please do not attach proprietary plugins, private add-ons or entire UserData folders.
+Include any MBVE code and a reviewed `logs/latest.log` from before restarting. Attach F9 load messages, F10 diagnostic screenshots and relevant logs. Remove personal paths and credentials. Please do not attach proprietary plugins, private add-ons or entire UserData folders.

@@ -63,6 +63,7 @@ struct Native {
     caps: BackendCapabilities,
     counted_draws: bool,
     adapter: AdapterInfo,
+    system_upload_types: u32,
     presentation: Option<(vk::PhysicalDevice, u32)>,
     limits: vk::PhysicalDeviceLimits,
     allocator: Option<RefCell<Allocator>>,
@@ -349,6 +350,11 @@ impl Native {
             instance.get_physical_device_format_properties(physical, vk::Format::R32G32B32_SFLOAT)
         };
         let rt_enabled = is_physical(props.device_type)
+            && crate::hardware::can_trace(
+                &props
+                    .device_name_as_c_str()
+                    .map_or_else(|_| Default::default(), |s| s.to_string_lossy()),
+            )
             && has_rt
             && positions
                 .buffer_features
@@ -415,6 +421,29 @@ impl Native {
         let mut native = Self::init(
             loader, physical, props, family, device, bindless, rt_enabled,
         )?;
+        if extensions
+            .iter()
+            .any(|e| e.extension_name_as_c_str() == Ok(ash::ext::memory_budget::NAME))
+        {
+            let mut budgets = vk::PhysicalDeviceMemoryBudgetPropertiesEXT::default();
+            let mut p = vk::PhysicalDeviceMemoryProperties2::default().push_next(&mut budgets);
+            // SAFETY: extension is advertised and the output chain lives through the call.
+            unsafe {
+                instance.get_physical_device_memory_properties2(physical, &mut p);
+            }
+            let memory = p.memory_properties;
+            let budget: u64 = memory
+                .memory_heaps_as_slice()
+                .iter()
+                .zip(budgets.heap_budget)
+                .filter(|(h, _)| h.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
+                .map(|(_, b)| b)
+                .sum();
+            if budget > 0 {
+                native.adapter.hardware.local_budget =
+                    native.adapter.hardware.local_budget.min(budget);
+            }
+        }
         native.presentation = present_family.map(|f| (physical, f));
         native.counted_draws = counted_draws;
         native.vsync = settings.vsync;
@@ -451,7 +480,10 @@ impl Native {
             bindless,
         };
         let mut driver = vk::PhysicalDeviceDriverProperties::default();
-        let mut properties = vk::PhysicalDeviceProperties2::default().push_next(&mut driver);
+        let mut subgroup = vk::PhysicalDeviceSubgroupSizeControlProperties::default();
+        let mut properties = vk::PhysicalDeviceProperties2::default()
+            .push_next(&mut driver)
+            .push_next(&mut subgroup);
         // SAFETY: Vulkan 1.3 includes driver properties in the core API.
         unsafe {
             loader
@@ -471,15 +503,40 @@ impl Native {
             .filter(|heap| heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL))
             .map(|heap| heap.size)
             .sum();
+        let name = props
+            .device_name_as_c_str()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| format!("device {:x}", props.device_id));
+        let mut hardware =
+            crate::HardwareCapabilities::probe(props.vendor_id, &name, vram_bytes, vram_bytes);
+        hardware.wave = [subgroup.min_subgroup_size, subgroup.max_subgroup_size];
+        hardware.bindless = bindless;
+        hardware.hardware_rt = rt_enabled;
+        let mut system_upload_types = 0;
+        for (index, t) in memory.memory_types_as_slice().iter().enumerate() {
+            if t.property_flags
+                .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
+            {
+                let heap = memory.memory_heaps[t.heap_index as usize];
+                if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
+                    hardware.host_visible_device_local_bytes =
+                        hardware.host_visible_device_local_bytes.max(heap.size);
+                } else if t
+                    .property_flags
+                    .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
+                {
+                    system_upload_types |= 1 << index;
+                }
+            }
+        }
         let mut native = Self {
+            system_upload_types,
             _loader: loader.clone(),
             counted_draws: false,
             adapter: AdapterInfo {
                 vram_bytes,
-                name: props
-                    .device_name_as_c_str()
-                    .map(|s| s.to_string_lossy().into_owned())
-                    .unwrap_or_else(|_| format!("device {:x}", props.device_id)),
+                name,
+                hardware,
                 driver: driver
                     .driver_info_as_c_str()
                     .ok()

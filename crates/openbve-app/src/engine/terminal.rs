@@ -63,6 +63,7 @@ impl Engine<'_> {
         let t = self.train()?;
         let mut v = self.display.state();
         v["backend"] = json!(self.label.split_whitespace().next());
+        v["timetable"] = json!(self.timetable);
         v["track_m"] = json!(t.position());
         v["speed_kmh"] = json!(t.speed() * 3.6);
         v["time_seconds"] = json!(self.world.time());
@@ -180,7 +181,19 @@ impl Engine<'_> {
                 self.ui.elapsed += f64::from(n) / f64::from(HZ);
                 format!("ticks={} paused", self.world.ticks())
             }
-            "jump" => {
+            "timetable" => {
+                self.input(Action::ToggleTimetable)?;
+                format!("timetable={}", self.timetable)
+            }
+            "jump" | "jump_frame" => {
+                let (value, path) = if cmd == "jump_frame" {
+                    let (v, p) = value
+                        .split_once(' ')
+                        .context("jump_frame station_or_m path.png")?;
+                    (v, Some(p))
+                } else {
+                    (value, None)
+                };
                 if let Ok(m) = value.trim_end_matches('m').parse::<f64>() {
                     let controls = self.world.seek(self.id, openbve_math::TrackDistance(m))?;
                     self.finish_jump(controls)?;
@@ -192,6 +205,13 @@ impl Engine<'_> {
                         .position(|s| s.name.eq_ignore_ascii_case(value))
                         .context("station not found")?;
                     self.jump(index, false)?;
+                }
+                if let Some(path) = path {
+                    self.input(Action::Camera(Camera::Track))?;
+                    return Ok(Answer::Frame(Query::FirstFrame(
+                        path.into(),
+                        self.timetable,
+                    )));
                 }
                 format!("jumped to {:.3} m", self.train()?.position())
             }

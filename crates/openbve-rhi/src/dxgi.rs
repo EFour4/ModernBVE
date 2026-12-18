@@ -83,8 +83,22 @@ pub(crate) fn info(adapter: &IDXGIAdapter1, validation: bool) -> Result<AdapterI
         ),
         Err(_) => "unreported by DXGI".into(),
     };
+    let name = String::from_utf16_lossy(&desc.Description[..end]);
+    let mut memory = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    if let Ok(local) = adapter.cast::<IDXGIAdapter3>() {
+        // SAFETY: node zero is the default device node and memory is a writable ABI record.
+        unsafe {
+            let _ = local.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut memory);
+        }
+    }
     Ok(AdapterInfo {
-        name: String::from_utf16_lossy(&desc.Description[..end]),
+        hardware: crate::HardwareCapabilities::probe(
+            desc.VendorId,
+            &name,
+            desc.DedicatedVideoMemory as u64,
+            memory.Budget,
+        ),
+        name,
         driver,
         vram_bytes: desc.DedicatedVideoMemory as u64,
         validation,

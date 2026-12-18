@@ -124,6 +124,16 @@ impl Native {
         location: MemoryLocation,
         linear: bool,
     ) -> Result<Allocation> {
+        let mut requirements = requirements;
+        if location == MemoryLocation::CpuToGpu
+            && self.adapter.hardware.host_visible_device_local_bytes <= 512 << 20
+            && self.system_upload_types != 0
+        {
+            requirements.memory_type_bits &= self.system_upload_types;
+            if requirements.memory_type_bits == 0 {
+                return Err(RhiError::Unavailable("no system memory for staging".into()));
+            }
+        }
         let allocator = self
             .allocator
             .as_ref()

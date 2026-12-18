@@ -226,6 +226,7 @@ impl Engine<'_> {
         Ok(())
     }
     pub fn offset_cab(&mut self, metres: f64) {
+        self.cab_offset = metres;
         self.rig.alignment(Camera::Cab).translation.z = metres;
     }
 

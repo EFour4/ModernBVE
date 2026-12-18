@@ -161,6 +161,7 @@ impl Transcoder {
         let worker = thread::Builder::new()
             .name("texture-bc".into())
             .spawn(move || {
+                openbve_rhi::hardware::background();
                 for (id, image, format) in pending {
                     match encode(id, image, format) {
                         Ok(chain) => {

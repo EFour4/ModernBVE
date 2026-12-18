@@ -28,6 +28,9 @@ pub struct PageCoverage {
 }
 
 impl PageCoverage {
+    pub fn outside(&self, z: f64) -> bool {
+        (self.center - z).abs() > self.hold_distance()
+    }
     // Rapid POI jumps or returning to the cab can leave both pages far
     // ahead of the camera. Waiting for their overlap would block forever.
     fn misses_both(&self, incoming: f64, camera: f64) -> bool {
@@ -376,11 +379,19 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
     pub fn loading_progress(&self) -> u8 {
         self.streaming.progress.load(Ordering::Relaxed).min(100)
     }
-    pub fn preload(&mut self, train: &Train) -> Result<bool> {
-        if self.resident.is_none() {
-            self.advance_stream(train, false, false, None)?;
+    pub fn preload(&mut self, train: &Train, exterior: bool, anchor: Option<f64>) -> Result<bool> {
+        let target = anchor.unwrap_or_else(|| train.position());
+        if self
+            .streaming
+            .request
+            .is_some_and(|q| q.center != target || q.exterior != exterior)
+        {
+            self.reposition();
         }
-        Ok(self.resident.is_some())
+        if self.resident.is_none() {
+            self.advance_stream(train, exterior, false, anchor)?;
+        }
+        Ok(self.resident.is_some() && self.device.uploads_ready()?)
     }
     pub(super) fn stream_frame(
         &mut self,
@@ -389,6 +400,12 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         track_anchor: Option<f64>,
     ) -> Result<()> {
         // Headless and direct test renders have no window preload events.
+        if self
+            .coverage()
+            .is_some_and(|p| p.outside(track_anchor.unwrap_or_else(|| train.position())))
+        {
+            self.reposition();
+        }
         let blocking = self.resident.is_none();
         let before = std::time::Instant::now();
         let stage = if self
@@ -492,6 +509,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             std::thread::Builder::new()
                 .name("route-page".into())
                 .spawn(move || {
+                    openbve_rhi::hardware::background();
                     let result =
                         prepare::<D>(sources, cache, route, spec, request, &progress, inline);
                     let _ = tx.try_send(result);
@@ -501,10 +519,9 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             stream.loader = Some(rx);
             request
         };
-        let budget = if blocking {
+        // During the loading gate only staging chunks are bounded, not bytes per driving frame.
+        let budget = if blocking || self.resident.is_none() {
             u64::MAX
-        } else if self.resident.is_none() {
-            64 << 20
         } else {
             PagePace::UPLOAD_BYTES
         };

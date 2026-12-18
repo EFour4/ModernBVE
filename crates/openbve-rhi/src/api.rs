@@ -418,6 +418,7 @@ pub trait Queue<D: Device> {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AdapterInfo {
+    pub hardware: crate::HardwareCapabilities,
     pub name: String,
     pub driver: String,
     /// Dedicated video memory, or the device-local heap on Vulkan.

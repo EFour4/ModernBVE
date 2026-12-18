@@ -216,6 +216,10 @@ impl Simulator<'_> {
         {
             return Ok(());
         }
+        if self.loaded {
+            self.engine.service_debug(false);
+            self.loaded = !self.engine.needs_loading()?;
+        }
         if !self.loaded {
             self.loaded = self.engine.preload(window.clone())?;
             if self.loaded {
@@ -249,7 +253,6 @@ impl Simulator<'_> {
             std::mem::take(&mut self.mouse_delta),
             dt,
         )?;
-        self.engine.service_debug(false);
         self.engine.begin_profile()?;
         self.engine.advance(dt)?;
         if !elapsed.is_zero() {

@@ -285,6 +285,10 @@ pub enum Backend {
 
 #[derive(Default)]
 pub struct Options {
+    pub hw: Option<openbve_rhi::HardwareCapabilities>,
+    pub explicit_backend: bool,
+    pub explicit_lighting: bool,
+    pub explicit_temporal: bool,
     pub log_file: Option<PathBuf>,
     pub log_level: Option<crate::debug::Level>,
     pub console: bool,
@@ -325,6 +329,10 @@ impl Options {
     /// Read the launcher preferences again for each transition.
     pub fn session_flags(&self) -> Self {
         Self {
+            hw: self.hw,
+            explicit_backend: self.explicit_backend,
+            explicit_lighting: self.explicit_lighting,
+            explicit_temporal: self.explicit_temporal,
             bridge: self.bridge,
             console: self.console,
             profile_log: self.profile_log.clone(),
@@ -344,6 +352,18 @@ impl Options {
         }
     }
 
+    #[cfg(windows)]
+    pub fn clear_temporal(&mut self) {
+        self.upscale = None;
+        self.generation = None;
+        self.rr = None;
+        self.tuning = Default::default();
+    }
+    #[cfg(windows)]
+    pub fn reload_temporal(&mut self, config: &crate::Config) -> Result<()> {
+        self.clear_temporal();
+        self.apply_preferences(config)
+    }
     pub fn apply_preferences(
         &mut self,
         config: &openbve_formats::interface::Options,
@@ -467,7 +487,7 @@ impl Options {
         Ok(())
     }
 
-    fn restrict_saved_temporal(&mut self, sdk: &crate::ui::TemporalSupport) {
+    pub fn restrict_saved_temporal(&mut self, sdk: &crate::ui::TemporalSupport) {
         let previous = (self.upscale.clone(), self.generation.clone(), self.rr);
         if self.rt == RtMode::Off || !sdk.rr {
             self.rr = None;
@@ -541,7 +561,19 @@ impl Options {
                     .and_then(|a| a.into_string().ok())
                     .with_context(|| format!("missing value for {flag}"))
             };
+            out.explicit_backend |= flag == "--backend";
+            out.explicit_lighting |= matches!(flag, "--rt" | "--graphics");
+            out.explicit_temporal |= matches!(
+                flag,
+                "--upscaler" | "--ray-reconstruction" | "--frame-generation"
+            );
             match flag {
+                "--simulate-hw-profile" => {
+                    out.hw = Some(
+                        openbve_rhi::HardwareCapabilities::simulated(&value()?)
+                            .context("unknown hardware profile")?,
+                    )
+                }
                 "--msts-engine" => {
                     let path = PathBuf::from(value()?);
                     ensure!(
