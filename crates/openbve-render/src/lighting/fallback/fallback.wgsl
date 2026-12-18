@@ -170,6 +170,9 @@ fn fallback(@builtin(global_invocation_id) id:vec3u){
     if id.x>=data[1] || id.y>=data[2] {return;}
     let pixel=id.x+id.y*data[1];
     let base=albedo(pixel);
+    if frame(48)==6u {
+        data[frame(56)+pixel]=pack4x8unorm(vec4f(select(vec3f(0.),irradiance(position(pixel)),occupied(pixel)),1.));
+    }
     if !occupied(pixel) {
         data[light(0)+pixel]=pack4x8unorm(base);
         return;

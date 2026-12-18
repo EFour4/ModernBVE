@@ -44,5 +44,10 @@ fn resolve_pixel(xy:vec2u,i:u32)->vec4f {
 fn resolve(@builtin(global_invocation_id) id:vec3u){
     if id.x>=data[1] || id.y>=data[2] {return;}
     let i=id.y*data[1]+id.x;
+    if frame(57)!=0u {
+        data[frame(4)+i]=data[frame(56)+i];
+        data[frame(10)+i]=data[frame(56)+i];
+        return;
+    }
     data[frame(10)+i]=pack4x8unorm(resolve_pixel(id.xy,i));
 }

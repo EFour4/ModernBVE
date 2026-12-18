@@ -264,6 +264,11 @@ pub enum Backend {
 
 #[derive(Default)]
 pub struct Options {
+    pub log_file: Option<PathBuf>,
+    pub log_level: Option<crate::debug::Level>,
+    pub console: bool,
+    pub bridge: bool,
+    pub debug_hold: bool,
     pub profile_log: Option<PathBuf>,
     pub profile_run: Option<(f64, f64)>,
     pub capture_size: Option<[u32; 2]>,
@@ -298,6 +303,8 @@ impl Options {
     /// Read the launcher preferences again for each transition.
     pub fn session_flags(&self) -> Self {
         Self {
+            bridge: self.bridge,
+            console: self.console,
             profile_log: self.profile_log.clone(),
             backend: self.backend,
             rt: self.rt,
@@ -451,6 +458,11 @@ impl Options {
                     })
                 }
                 "--frame-generation" => out.generation = Some(value()?),
+                "--console" => out.console = true,
+                "--mcp-bridge" => out.bridge = true,
+                "--debug-hold" => out.debug_hold = true,
+                "--log-level" => out.log_level = Some(value()?.parse()?),
+                "--log-file" => out.log_file = Some(value()?.into()),
                 "--profile-log" => out.profile_log = Some(value()?.into()),
                 "--profile-run" => out.profile_run = Some((value()?.parse()?, value()?.parse()?)),
                 "--capture-size" => {
@@ -585,6 +597,13 @@ impl Options {
             out.msts_engine.is_none() || out.train.is_some(),
             "--msts-engine requires /train=<BVE train folder> (cylinder-cock metadata only)"
         );
+        if out.debug_hold {
+            ensure!(
+                out.bridge || out.console || std::env::var("OPENBVE_CONSOLE").as_deref() == Ok("1"),
+                "--debug-hold requires a debug input"
+            );
+            out.frames.get_or_insert(1);
+        }
         if let Some(path) = &out.profile_log {
             ensure!(
                 out.frames.is_none()
@@ -617,7 +636,10 @@ impl Options {
             "--preview requires --dump-frame"
         );
         ensure!(
-            out.capture_size.is_none() || out.dump_frame.is_some() || out.profile_run.is_some(),
+            out.capture_size.is_none()
+                || out.dump_frame.is_some()
+                || out.profile_run.is_some()
+                || out.debug_hold,
             "--capture-size requires --dump-frame or --profile-run"
         );
         ensure!(

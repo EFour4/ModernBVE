@@ -1,0 +1,321 @@
+//! Keep the originating page, material IDs and pixel readback in one frame.
+use super::*;
+use crate::debug::{self, Request};
+use anyhow::{bail, ensure};
+use openbve_render::{Aov, Diagnostics, Frame};
+use serde_json::{Value, json};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Settings {
+    pub mode: &'static str,
+    pub render: Diagnostics,
+    pub bc7: bool,
+}
+pub fn aov(value: &str) -> Result<Aov> {
+    Ok(match value {
+        "final" => Aov::Final,
+        "albedo" => Aov::Albedo,
+        "normal" => Aov::Normal,
+        "roughness" => Aov::Roughness,
+        "mip" => Aov::Mip,
+        "clusters" => Aov::Clusters,
+        "gi" => Aov::Gi,
+        _ => bail!("unknown AOV {value}"),
+    })
+}
+impl Settings {
+    pub fn json(self) -> Value {
+        let s = self.render;
+        json!({"light.mode":self.mode,"light.capsule_fit":s.capsule_fit,"light.legacy_glow_fix":s.legacy_glow_fix,
+            "r.anisotropy":if s.anisotropy==0{s.native_anisotropy}else{s.anisotropy},
+            "r.mip_bias":s.mip_bias,"r.taa":!s.disable_taa,"r.force_mip0":s.force_mip0,"r.scenery_bc7":self.bc7,
+            "debug.aov":format!("{:?}",s.aov).to_ascii_lowercase()})
+    }
+    pub fn change(mut self, name: &str, value: &str) -> Result<Self> {
+        let on = || match value {
+            "on" => Ok(true),
+            "off" => Ok(false),
+            _ => bail!("expected on or off"),
+        };
+        match name {
+            "light.mode" => {
+                self.mode = match value {
+                    "classic" => "classic",
+                    "enhanced" => "enhanced",
+                    "rt" => "rt",
+                    "pt" => "pt",
+                    _ => bail!("expected classic, enhanced, rt or pt"),
+                }
+            }
+            "light.capsule_fit" => self.render.capsule_fit = on()?,
+            "light.legacy_glow_fix" => self.render.legacy_glow_fix = on()?,
+            "r.anisotropy" => {
+                let v = value.parse()?;
+                ensure!((1..=16).contains(&v), "anisotropy range 1..16");
+                self.render.anisotropy = v;
+            }
+            "r.mip_bias" => {
+                let v = value.parse()?;
+                ensure!((-2.0..=2.0).contains(&v), "bias range -2..2");
+                self.render.mip_bias = v;
+            }
+            "r.taa" => self.render.disable_taa = !on()?,
+            "r.force_mip0" => self.render.force_mip0 = on()?,
+            "r.scenery_bc7" => self.bc7 = on()?,
+            "debug.aov" => self.render.aov = aov(value)?,
+            _ => bail!("unknown command, type help"),
+        }
+        Ok(self)
+    }
+}
+
+pub enum Query {
+    Capture(Aov, Option<PathBuf>),
+    Pixel([u32; 2]),
+    Lights(f64, f64),
+}
+pub struct Inspector {
+    pub settings: Settings,
+    pub pending: Option<(Request, Query)>,
+    pub extent: [u32; 2],
+    pub dpi: f64,
+    pub camera: Option<openbve_render::Camera>,
+    pub count: Option<usize>,
+    pub samples: u32,
+    pub resolution: u32,
+}
+impl Inspector {
+    pub fn new(mode: &'static str, aniso: u8, samples: u32, resolution: u32) -> Self {
+        Self {
+            settings: Settings {
+                mode,
+                render: Diagnostics {
+                    native_anisotropy: aniso,
+                    ..Default::default()
+                },
+                bc7: false,
+            },
+            pending: None,
+            extent: [0, 0],
+            dpi: 1.,
+            camera: None,
+            count: None,
+            samples,
+            resolution,
+        }
+    }
+    pub fn begin(
+        &mut self,
+        camera: openbve_render::Camera,
+        extent: [u32; 2],
+        dpi: f64,
+        temporal: openbve_rhi::TemporalOptions,
+    ) -> Diagnostics {
+        if self.extent != extent || self.dpi != dpi || self.camera.is_none() {
+            debug::event(
+                debug::Level::Info,
+                "render",
+                format!(
+                    "physical={}x{} internal={}x{} dpi={dpi} {temporal:?}",
+                    extent[0], extent[1], camera.extent[0], camera.extent[1]
+                ),
+                json!({"physical":extent,"render":camera.extent,"dpi":dpi,
+                    "reconstruction":format!("{:?}",temporal.reconstruction),"generation":format!("{:?}",temporal.generation)}),
+            );
+        }
+        self.camera = Some(camera);
+        self.extent = extent;
+        self.dpi = dpi;
+        let mut d = self.settings.render;
+        if let Some((_, query)) = &self.pending {
+            match query {
+                Query::Capture(view, _) => d.capture = Some(*view),
+                Query::Pixel([x, y]) if *x < extent[0] && *y < extent[1] => {
+                    d.pick = Some([
+                        x * camera.extent[0] / extent[0],
+                        y * camera.extent[1] / extent[1],
+                    ])
+                }
+                _ => {}
+            }
+        }
+        d
+    }
+}
+impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
+    pub(super) fn render_state(&self) -> Value {
+        let i = &self.inspector;
+        let c = i.camera;
+        let temporal = self.sources.temporal;
+        let gpu = self.device.adapter_info();
+        json!({"physical":i.extent,"render":c.map(|v|v.extent),"dpi":i.dpi,
+            "camera":c.map(|v|json!({"world":v.eye.position.0.to_array(),"forward":v.eye.orientation.direction.to_array(),"up":v.eye.orientation.up.to_array(),"vertical_fov_deg":(2.0*(1./v.projection.y_axis.y).atan()).to_degrees()})),
+            "route":self.sources.route,"train":self.sources.train,"cvars":i.settings.json(),
+            "adapter":gpu.name,"driver":gpu.driver,"rt":format!("{:?}",self.renderer.path()),
+            "upscaler":format!("{:?}",temporal.reconstruction),"frame_generation":format!("{:?}",temporal.generation),
+            "ray_reconstruction":temporal.ray_reconstruction(),"lights":i.count,
+            "native_sampler":i.settings.render.native_anisotropy,"explicit_filter":i.settings.render.anisotropy!=0})
+    }
+    pub(super) fn apply(&mut self, settings: Settings) -> Result<()> {
+        use openbve_render::lighting::{LightingPath, RtMode};
+        let current = self.inspector.settings;
+        if self.sources.temporal.ray_reconstruction() {
+            ensure!(
+                matches!(settings.mode, "rt" | "pt"),
+                "Ray Reconstruction requires inline lighting"
+            );
+        }
+        if settings.mode != current.mode {
+            let mode = match settings.mode {
+                "rt" => RtMode::On,
+                "pt" => RtMode::Path,
+                _ => RtMode::Off,
+            };
+            let mut renderer = LitRenderer::new(self.device, mode)?;
+            ensure!(
+                mode == RtMode::Off || renderer.path() == LightingPath::Inline,
+                "hardware ray queries unavailable"
+            );
+            renderer.set_classic(settings.mode == "classic")?;
+            renderer.set_coverage_samples(self.inspector.samples)?;
+            renderer.set_shadow_resolution(self.inspector.resolution)?;
+            self.renderer = renderer;
+        }
+        if settings.bc7 != current.bc7 || settings.mode != current.mode {
+            self.sources.bc7 = settings.bc7;
+            self.reposition();
+        }
+        self.inspector.settings = settings;
+        Ok(())
+    }
+}
+
+pub struct Snapshot<'a, D: AccelerationDevice> {
+    pub device: &'a D,
+    pub frame: &'a Frame<D>,
+    pub physical: [u32; 2],
+    pub assets: &'a crate::assets::Playback,
+    pub draws: &'a [Draw<'a>],
+    pub sources: &'a Sources,
+    pub route: &'a Route,
+    pub camera: openbve_render::Camera,
+    pub settings: Diagnostics,
+}
+impl<D: AccelerationDevice> Snapshot<'_, D> {
+    fn material(&self, index: usize) -> Result<Value> {
+        let draw = self.draws.get(index).context("stale draw index")?;
+        let mesh = self.assets.sources.get(&draw.meshlet.first_index);
+        let texture = |id: openbve_render::ImageId| -> Option<Value> {
+            let r = self.assets.residency.get(id.0)?;
+            let pinned = self.assets.pinned.contains(&id.0);
+            Some(
+                json!({"path":self.assets.paths.get(&id.0),"native":r.native,"resident":r.extent,"resident_mip":r.first_mip,"levels":r.levels,
+                "alpha":format!("{:?}",r.alpha),"pinned":pinned,"format":"RGBA8","bc7_roundtrip":self.sources.bc7&&!pinned}),
+            )
+        };
+        let m=draw.material.map(|m|json!({
+            "day":m.texture_override.or(m.day).and_then(texture),"night":m.night.and_then(texture),
+            "finish":format!("{:?}",m.finish),"additive":m.additive,"emission":m.emission,"glow":m.glow,
+            "two_sided":!m.cull_back_face,"unlit":m.unlit,"night_blend":m.night_blend,
+            "no_shadow":m.no_shadow,"wrap":m.wrap,"cross_fade":m.cross_fade
+        }));
+        Ok(
+            json!({"draw":index,"source":mesh.map(|p|p.as_ref()),"color":draw.color,"base_surface":format!("{:?}",draw.surface),"material":m,"streamed_bc_mip":draw.mip}),
+        )
+    }
+    fn lights(&self, center: DVec3, radius: f64, limit: usize) -> Vec<Value> {
+        let mut selected = self
+            .frame
+            .lights
+            .iter()
+            .map(|l| (l.center.distance(center), l))
+            .filter(|(d, _)| *d <= radius)
+            .collect::<Vec<_>>();
+        selected.sort_by(|a, b| a.0.total_cmp(&b.0));
+        selected.into_iter().take(limit).map(|(distance,l)|{
+            let source=self.draws.get(l.draw).and_then(|d|self.assets.sources.get(&d.meshlet.first_index));
+            json!({"distance":distance,"draw":l.draw,"source":source.map(|s|s.as_ref()),"world":l.center.to_array(),
+                "bounds":l.bounds.map(|p|p.to_array()),"type":if self.settings.capsule_fit{"capsule"}else{"point"},
+                "half_axis":l.half_axis.to_array(),"radius":l.radius,"texture":self.draws.get(l.draw).and_then(|d|d.material?.day).and_then(|id|self.assets.paths.get(&id.0)),"intensity_rgb":(l.intensity*7.).to_array()})
+        }).collect()
+    }
+    pub fn run(&self, q: Query) -> Result<Value> {
+        match q {
+            Query::Pixel(xy) => {
+                let pixel = self.settings.pick.context("pixel outside screen")?;
+                let Some(hit) = self.frame.inspect(self.device)? else {
+                    return Ok(json!({"xy":xy,"hit":null}));
+                };
+                Ok(
+                    json!({"xy":xy,"render_xy":pixel,"surface":format!("{:?}",hit.surface),"gpu_flags":hit.flags,"world":hit.position.to_array(),"hit":self.material(hit.draw)?,
+                    "overlay":hit.overlay.map(|id|self.material(id)).transpose()?,"roughness":hit.roughness,
+                    "gradient_lod_estimate":hit.lod,"nearest_lights":self.lights(hit.position,f64::INFINITY,6)}),
+                )
+            }
+            Query::Lights(m, radius) => {
+                let center = pose(self.route, m)?.position.0;
+                Ok(
+                    json!({"m":m,"center":center.to_array(),"radius":radius,"lights":self.lights(center,radius,usize::MAX)}),
+                )
+            }
+            Query::Capture(mode, path) => {
+                let reconstructed = mode == Aov::Final && self.sources.temporal.enabled();
+                let display = reconstructed.then_some(self.physical);
+                let [w, h] = display.unwrap_or(self.camera.extent);
+                let path = match path {
+                    Some(p) => p,
+                    None => debug::directory()?.join(format!(
+                        "{}-{mode:?}-{}.png",
+                        debug::timestamp(),
+                        std::time::SystemTime::now()
+                            .duration_since(std::time::UNIX_EPOCH)?
+                            .subsec_nanos()
+                    )),
+                };
+                ensure!(
+                    path.extension()
+                        .is_some_and(|x| x.eq_ignore_ascii_case("png")),
+                    "expected PNG path"
+                );
+                crate::safety::check_capture(
+                    &path,
+                    self.sources.train.as_deref(),
+                    self.sources.route.as_deref(),
+                )?;
+                let rgba = self.frame.capture_color(self.device, display)?;
+                let file = std::fs::File::create_new(&path)
+                    .with_context(|| format!("new PNG {}", path.display()))?;
+                use image::ImageEncoder;
+                use std::io::Write;
+                let mut writer = std::io::BufWriter::new(file);
+                image::codecs::png::PngEncoder::new(&mut writer).write_image(
+                    &rgba,
+                    w,
+                    h,
+                    image::ExtendedColorType::Rgba8,
+                )?;
+                writer.flush()?;
+                Ok(
+                    json!({"path":std::path::absolute(path)?,"width":w,"height":h,"aov":format!("{mode:?}").to_ascii_lowercase(),"stage":"scene before HUD","vendor_reconstructed":reconstructed}),
+                )
+            }
+        }
+    }
+}
+#[test]
+fn cvars_validate_before_replacing_live_state() {
+    let initial = Inspector::new("classic", 8, 1, 512).settings;
+    for (name, value) in [
+        ("r.anisotropy", "0"),
+        ("r.anisotropy", "17"),
+        ("r.mip_bias", "NaN"),
+        ("light.mode", "ray"),
+        ("r.taa", "yes"),
+        ("debug.aov", "shadow"),
+    ] {
+        assert!(initial.change(name, value).is_err());
+    }
+    assert!(initial.change("r.mip_bias", "-2").is_ok());
+    assert_eq!(initial.json()["r.anisotropy"], 8);
+}

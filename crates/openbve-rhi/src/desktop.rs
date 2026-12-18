@@ -5,6 +5,25 @@ use windows::Win32::{Media::Audio::*, System::Com::*};
 mod microphone;
 pub use microphone::MonoInput;
 
+/// Explorer creates a private console for console-subsystem executables.
+/// Keep a shared terminal (including PowerShell) and all redirected handles.
+pub fn detach_private_console() {
+    use std::io::IsTerminal;
+    use windows::Win32::System::Console::{FreeConsole, GetConsoleProcessList};
+    if std::io::stdin().is_terminal()
+        && std::io::stdout().is_terminal()
+        && std::io::stderr().is_terminal()
+    {
+        // SAFETY: the mutable ID buffer lives through this call. Only detach
+        // this process, at startup before any console reader thread exists.
+        unsafe {
+            if GetConsoleProcessList(&mut [0; 2]) == 1 {
+                let _ = FreeConsole();
+            }
+        }
+    }
+}
+
 /// Enumerate mounted drive letters without opening removable or network volumes.
 pub fn drive_roots() -> impl Iterator<Item = std::path::PathBuf> {
     // SAFETY: GetLogicalDrives takes no pointers or handles and returns a bit mask.
@@ -28,6 +47,7 @@ impl Drop for Apartment {
 
 /// WASAPI shared-mode playback. Native interfaces drop before the apartment.
 pub struct StereoOutput {
+    pub endpoint_format: String,
     stream: IAudioRenderClient,
     device: IAudioClient,
     frames: u32,
@@ -71,6 +91,22 @@ impl StereoOutput {
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
             let endpoint = devices.GetDefaultAudioEndpoint(eRender, eMultimedia)?;
             let device: IAudioClient = endpoint.Activate(CLSCTX_ALL, None)?;
+            // SAFETY: GetMixFormat returns a COM-allocated WAVEFORMATEX.
+            // Read packed fields by value before releasing the allocation.
+            let endpoint_format = match device.GetMixFormat() {
+                Ok(p) if !p.is_null() => {
+                    let fmt = p.read_unaligned();
+                    let (rate, bits, channels, tag) = (
+                        fmt.nSamplesPerSec,
+                        fmt.wBitsPerSample,
+                        fmt.nChannels,
+                        fmt.wFormatTag,
+                    );
+                    CoTaskMemFree(Some(p.cast()));
+                    format!("{rate} Hz {bits}-bit {channels} channels tag={tag:#x}")
+                }
+                _ => "unavailable".into(),
+            };
             device.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
@@ -88,6 +124,7 @@ impl StereoOutput {
                 stream,
                 device,
                 frames,
+                endpoint_format,
                 _apartment: apartment,
             })
         }

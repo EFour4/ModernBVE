@@ -572,3 +572,10 @@ All four checks and release build passed with 518 tests. All 108,369 LegacyConte
 - [ModernBVE v1.14.1.4rs beta 3](https://github.com/EFour4/ModernBVE/releases/tag/v1.14.1.4rs-beta.3) uses the unchanged runtime from `2797f41`. Release changes cover documentation and ignore rules.
 - `ModernBVE-v1.14.1.4rs-beta3-win64.zip` contains 20,571,755 bytes. SHA-256 `764d9ccc7d3b8aa9e729e289faf297fb422ffabb41a5f55439086969398182c2`.
 - Verified the x64 executable, x86 ATS worker and assemblies, DXC pair, 638 runtime assets including 501 compatibility files, four licenses and dependency notices. An isolated extraction passed `--version`, About and hardware DX12 HUD checks with Windows SDK fallback disabled. All 108,369 original content hashes, timestamps and attributes matched.
+
+### Stage A – Observability and live MCP debugging
+
+- Added structured UTC logs, the PowerShell and Backquote/F12 consoles, live rendering overrides and [six local MCP tools](docs/DEBUGGING_MCP.md). `--mcp-bridge` or startup debug logging enables the token-protected loopback endpoint. Use `--debug-hold` for paused offscreen inspection. Ctrl+F12 provides CPU mode when free.
+- Exercised all six tools at Tuen Mun, TMLDN 20144 / SP1900, 999.5 m on DX12. Native 1080p and 1440p showed 8× filtering with no conflict, a resident mip-0 façade with estimated sampling LOD 4.43 and 4.02 respectively, and a mip-2 saloon floor. The BC7 comparison encodes and decodes into RGBA8. The default did not use BC7.
+- Traced the rectangular halo to a translucent glow sheet in `tum_o1.b3d` and the walkway pools to point fixtures spaced 5 m apart. Glow and capsule experiments remain opt-in. Private captures and measurements stay in `target/runtime/mcp-diagnosis.md`.
+- Both release binaries built. Desktop WASAPI and ATS ran, and lighting tests passed on DX11, DX12 and Vulkan. All four workspace checks passed with 527 tests. All 108,369 LegacyContent hashes, modification times and attributes matched.

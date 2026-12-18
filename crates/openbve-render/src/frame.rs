@@ -108,7 +108,11 @@ impl Camera {
             return Err(Invalid("viewport"));
         }
         let origin = FloatingOrigin::new(self.eye.position);
-        let jitter = Vec2::new(halton(phase + 1, 2), halton(phase + 1, 3)) - 0.5;
+        let jitter = if phase == u32::MAX {
+            Vec2::ZERO
+        } else {
+            Vec2::new(halton(phase + 1, 2), halton(phase + 1, 3)) - 0.5
+        };
         let shift = Mat4::from_translation(Vec3::new(
             2. * jitter.x / w as f32,
             -2. * jitter.y / h as f32,
@@ -144,7 +148,47 @@ pub struct Readback {
     pub motion: Vec<Vec2>,
 }
 
+/// Debug settings are per renderer. Zero selects the native static sampler.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Diagnostics {
+    pub aov: Aov,
+    pub capture: Option<Aov>,
+    pub pick: Option<[u32; 2]>,
+    pub anisotropy: u8,
+    pub native_anisotropy: u8,
+    pub mip_bias: f32,
+    pub force_mip0: bool,
+    pub disable_taa: bool,
+    pub capsule_fit: bool,
+    pub legacy_glow_fix: bool,
+}
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[repr(u32)]
+pub enum Aov {
+    #[default]
+    Final,
+    Albedo,
+    Normal,
+    Roughness,
+    Mip,
+    Clusters,
+    Gi,
+}
+
+pub struct PixelHit {
+    pub draw: usize,
+    pub surface: Surface,
+    pub flags: u32,
+    pub overlay: Option<usize>,
+    pub position: glam::DVec3,
+    pub lod: f32,
+    pub roughness: f32,
+}
+
 pub struct Frame<D: Device> {
+    pub lights: Vec<crate::lighting::LocalLight>,
+    pick: Option<u32>,
+    diagnostic_color: Option<u32>,
     pub buffer: D::Buffer,
     resident: Option<(std::sync::Arc<()>, u32)>,
     /// Packed RGBA8 word offset, top-left row first.
@@ -205,6 +249,60 @@ impl<D: Device> Frame<D> {
         Ok(stats)
     }
 
+    /// Synchronous on demand only. A draw index is valid only for this frame's draw slice.
+    pub fn inspect(&self, device: &D) -> Result<Option<PixelHit>> {
+        let idx = self.pick.ok_or(Invalid("no pixel requested"))? as usize;
+        let data = device.queue().read_buffer(&self.buffer)?;
+        let base = *data.first().ok_or(Invalid("empty frame"))? as usize;
+        let word = |i: usize| {
+            data.get(i)
+                .copied()
+                .ok_or(Invalid("truncated pixel readback"))
+        };
+        let hit = word(base + 53)?;
+        if hit == 0 {
+            return Ok(None);
+        }
+        let g = word(word(base + 16)? as usize + 1)? as usize + idx * 8;
+        let component = |n| word(g + n).map(f32::from_bits);
+        let draw = hit as usize - 1;
+        let surface = match word(word(base + 2)? as usize + draw * 5 + 2)? {
+            0 => Surface::Opaque,
+            1 => Surface::Cutout,
+            2 => Surface::Glass,
+            _ => return Err(Invalid("surface")),
+        };
+        let flags = word(word(base + 17)? as usize + draw * MATERIAL_WORDS + 2)? & 255;
+        Ok(Some(PixelHit {
+            draw,
+            surface,
+            flags,
+            overlay: word(base + 54)?.checked_sub(1).map(|x| x as usize),
+            position: self.view.origin.anchor.0
+                + glam::Vec3::new(component(0usize)?, component(1)?, component(2)?).as_dvec3(),
+            lod: f32::from_bits(word(base + 55)?),
+            roughness: component(7)?,
+        }))
+    }
+    /// Read only the requested color plane from the diagnostic, resolved or
+    /// post-reconstruction output. Vendor output is available after present.
+    pub fn capture_color(&self, device: &D, display: Option<[u32; 2]>) -> Result<Vec<u8>> {
+        let data = device.queue().read_buffer(&self.buffer)?;
+        let offset = self.diagnostic_color.unwrap_or(if display.is_some() {
+            self.output
+        } else {
+            self.color
+        }) as usize;
+        let [w, h] = display.unwrap_or(self.view.extent);
+        let n = (w as usize)
+            .checked_mul(h as usize)
+            .ok_or(Invalid("capture size"))?;
+        let words = data
+            .get(offset..offset.saturating_add(n))
+            .ok_or(Invalid("capture buffer"))?;
+        Ok(words.iter().flat_map(|v| v.to_le_bytes()).collect())
+    }
+
     pub fn read(&self, device: &D) -> Result<Readback> {
         let data = device.queue().read_buffer(&self.buffer)?;
         let [w, h] = self.view.extent;
@@ -239,6 +337,7 @@ impl<D: Device> Frame<D> {
 
 /// One renderer per view. Call reset on camera cuts and route changes.
 pub struct Renderer<D: Device> {
+    pub(crate) diagnostics: Diagnostics,
     culler: Culler<D>,
     spline: SplinePipeline<D>,
     init: D::Pipeline,
@@ -359,6 +458,7 @@ impl<D: Device> Renderer<D> {
             |source: &str, entry: &str| device.create_compute_pipeline(Shader::new(source, entry));
         let bins = include_str!("bin.wgsl");
         Ok(Self {
+            diagnostics: Default::default(),
             culler: Culler::new(device)?,
             spline: SplinePipeline::new(device)?,
             init: compile(include_str!("init.wgsl"), "initialize")?,
@@ -463,7 +563,13 @@ impl<D: Device> Renderer<D> {
             .last
             .as_ref()
             .filter(|h| self.history_valid && h.view.extent == camera.extent);
-        let view = camera.view(if history.is_some() { self.phase } else { 0 })?;
+        let view = camera.view(if self.diagnostics.disable_taa {
+            u32::MAX
+        } else if history.is_some() {
+            self.phase
+        } else {
+            0
+        })?;
         Ok(VisibilityJob {
             view,
             previous: history.map_or(view, |h| h.view),
@@ -527,7 +633,7 @@ impl<D: Device> Renderer<D> {
         let mut data = job.input_words;
         let mut words = layout.words;
         let base = data.len();
-        const FRAME_WORDS: u32 = 48;
+        const FRAME_WORDS: u32 = 58;
         // Reserve the common case in one growth. Visibility produces a
         // tightly sized header, then draw records, two transforms per draw
         // and lighting data would otherwise repeatedly copy that header.
@@ -542,6 +648,25 @@ impl<D: Device> Renderer<D> {
             .map_err(|_| Invalid("frame input allocation"))?;
         data.resize(base + FRAME_WORDS as usize, 0);
         data[base + 22] = self.coverage_samples;
+        let debug = self.diagnostics;
+        let pick = debug
+            .pick
+            .filter(|&[x, y]| x < w && y < h)
+            .map(|[x, y]| y * w + x);
+        // 48..52 are read-only. The sole selected pixel owns 53..55.
+        let diagnostic = debug.capture.unwrap_or(debug.aov);
+        data[base + 48] = diagnostic as u32;
+        data[base + 57] = u32::from(debug.capture.is_none() && debug.aov != Aov::Final);
+        data[base + 49] = debug.mip_bias.exp2().to_bits();
+        data[base + 50] = debug.anisotropy.min(16).into();
+        data[base + 51] = pick.unwrap_or(u32::MAX);
+        data[base + 52] = u32::from(debug.capsule_fit)
+            | (u32::from(debug.legacy_glow_fix) << 1)
+            | (u32::from(if debug.anisotropy == 0 {
+                debug.native_anisotropy
+            } else {
+                0
+            }) << 8);
         // NewRenderer.cs renders the interior in its own projection.
         // Keep the cab on native pixel centres while the world jitters.
         // Preserve the previous jitter for the motion-vector convention.
@@ -629,6 +754,17 @@ impl<D: Device> Renderer<D> {
                 None => 0,
             };
             let (mut surface, mut state) = self.materials.pack(draw)?;
+            if debug.force_mip0 {
+                state[2] |= 128;
+            }
+            if debug.legacy_glow_fix
+                && draw.material.is_some_and(|m| m.glow_sheet)
+                && matches!(surface, Surface::Glass)
+            {
+                // Debug legacy additive halos as emissive-only coverage.
+                state[2] |= 8;
+                surface = Surface::Glass;
+            }
             if i >= cab_start {
                 // Cab layers are pinned RGBA8. The overlay blend pass needs
                 // fractional coverage even for binary-keyed source glyphs.
@@ -676,6 +812,12 @@ impl<D: Device> Renderer<D> {
             0
         };
         data[base + 25] = allocate(&mut words, wide_groups * 16)?;
+        let diagnostic_color = if diagnostic != Aov::Final {
+            Some(allocate(&mut words, n)?)
+        } else {
+            None
+        };
+        data[base + 56] = diagnostic_color.unwrap_or_default();
         let raw = allocate(&mut words, n)?;
         let motion = allocate(&mut words, n * 2)?;
         let nearest = allocate(&mut words, n)?;
@@ -696,7 +838,7 @@ impl<D: Device> Renderer<D> {
             old_color,
             old_depth,
             color,
-            u32::from(history.is_some()),
+            u32::from(history.is_some() && !debug.disable_taa && debug.aov == Aov::Final),
             delta.x.to_bits(),
             delta.y.to_bits(),
             spline_base,
@@ -845,7 +987,7 @@ impl<D: Device> Renderer<D> {
         self.input_words = data;
         self.phase = (phase + 1) % 16;
         let reset_history = history.is_none();
-        self.history_valid = true;
+        self.history_valid = debug.aov == Aov::Final;
         self.spare = self.last.take();
         Ok(self.last.insert(Frame {
             resident,
@@ -858,7 +1000,10 @@ impl<D: Device> Renderer<D> {
             motion,
             nearest,
             reset_history,
-            lighting: lit.and_then(|l| l.history),
+            pick,
+            diagnostic_color,
+            lighting: lit.as_ref().and_then(|l| l.history),
+            lights: lit.map(|l| l.lights).unwrap_or_default(),
         }))
     }
 }

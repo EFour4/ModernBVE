@@ -25,6 +25,7 @@ fn events(slot: &mut Events) -> Result<&mut winit::event_loop::EventLoop<()>> {
     slot.as_mut().context("event loop unavailable")
 }
 mod cli;
+mod debug;
 mod desktop;
 mod engine;
 mod safety;
@@ -181,7 +182,22 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         budget >> 20,
         info.vram_bytes >> 20
     );
+    let start = std::time::Instant::now();
+    debug::info(
+        "rhi",
+        format!(
+            "{backend:?} adapter={} driver={} validation={} RT={:?} VRAM={} bytes",
+            info.name, info.driver, info.validation, capabilities.ray_tracing, info.vram_bytes
+        ),
+    );
     let mut renderer = LitRenderer::new(&device, opts.rt).context("initializing lighting graph")?;
+    debug::info(
+        "rhi",
+        format!(
+            "lighting graph PSO/shaders {:.2} ms",
+            start.elapsed().as_secs_f64() * 1000.
+        ),
+    );
     let classic = opts.graphics == Some(cli::Graphics::Classic);
     if opts.graphics == Some(cli::Graphics::RayTraced)
         && renderer.path() != openbve_render::lighting::LightingPath::Inline
@@ -301,11 +317,19 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
     }
     sound.report.warnings.extend(plugin_warning);
     let sound_report = std::sync::Arc::new(sound.report.clone());
+    debug::info(
+        "ats",
+        plugin.as_ref().map_or("IPC inactive".into(), |p| {
+            format!("worker connected {}", p.name())
+        }),
+    );
     if opts.frames.is_none() {
         sound.connect();
+    } else {
+        debug::info("audio", "headless mixer 48000 Hz stereo, no endpoint");
     }
     let headless = opts.frames.is_some();
-    let extent = if headless && opts.dump_frame.is_none() {
+    let extent = if headless && opts.dump_frame.is_none() && !opts.debug_hold {
         [96, 54]
     } else {
         opts.capture_size.unwrap_or([640, 360])
@@ -316,11 +340,12 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         Some("Ultra") => 4096,
         _ => 512,
     };
-    renderer.set_shadow_resolution(if headless && opts.dump_frame.is_none() {
+    let resolution = if headless && opts.dump_frame.is_none() && !opts.debug_hold {
         64
     } else {
         resolution
-    })?;
+    };
+    renderer.set_shadow_resolution(resolution)?;
     let temporal = opts.temporal()?;
     renderer.set_ray_reconstruction(temporal.ray_reconstruction())?;
     let mut label = format!("{backend:?} {:?} {graphics}", renderer.path());
@@ -353,7 +378,31 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
             .to_string_lossy()
             .into_owned()
     });
+    debug::info(
+        "sim",
+        format!(
+            "route={:?} train={:?} graphics={label} viewing={}m samples={samples} shadow={resolution}",
+            opts.route,
+            opts.train,
+            viewing.metres()
+        ),
+    );
+    let mode = if classic {
+        "classic"
+    } else if opts.rt == openbve_render::lighting::RtMode::Path {
+        "pt"
+    } else if renderer.path() == openbve_render::lighting::LightingPath::Inline {
+        "rt"
+    } else {
+        "enhanced"
+    };
     let display = Graphics {
+        inspector: scene::inspect::Inspector::new(
+            mode,
+            device_settings(&config).anisotropy,
+            samples,
+            resolution,
+        ),
         presenter: None,
         progress: None,
         renderer,
@@ -362,6 +411,7 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         streaming: Default::default(),
         overlay: Default::default(),
         sources: Sources {
+            bc7: false,
             // Options.cs defaults EnableBveTsHacks to true.
             legacy_lighting: route.legacy_object_lighting(
                 !config
@@ -398,6 +448,7 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         extent,
         label,
     );
+    engine.debug.hold = opts.debug_hold;
     engine.profile_log = opts.profile_log;
     engine.benchmark = opts.profile_run.map(|(end, kmh)| {
         (
@@ -432,7 +483,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args == ["--help"] {
         println!(
-            "{MODERNBVE_VERSION_DISPLAY}\nModernBVE [/route=<route file>] [/train=<BVE train folder>] [--backend vulkan|dx12|dx11] [--rt auto|on|off]\n  --profile-log <csv>  Record desktop CPU and DX12 GPU frame timings.\n  --cab-offset <metres>  Move the cab camera longitudinally.\n  --profile-run <end-metres> <kmh>  Controlled desktop sweep from --start-position.\n  --msts-engine <steam.eng>  Add cylinder-cock controls from a text SIMISA steam engine to the specified /train. Uses BVE train.dat physics. Does not load .con consists, MSTS models or sounds."
+            "{MODERNBVE_VERSION_DISPLAY}\nModernBVE [/route=<route file>] [/train=<BVE train folder>] [--backend vulkan|dx12|dx11] [--rt auto|on|off]\n  --console  Stream JSON logs and read developer commands on stdin.\n  --log-file <path>  Additional log destination.\n  --log-level trace|debug|info|warn|error\n  --mcp-bridge  Enable token-protected local debug tools.\n  --debug-hold  Keep the headless renderer open for commands.\n  --profile-log <csv>  Record desktop CPU and DX12 GPU frame timings.\n  --cab-offset <metres>  Move the cab camera longitudinally.\n  --profile-run <end-metres> <kmh>  Controlled desktop sweep from --start-position.\n  --msts-engine <steam.eng>  Add cylinder-cock controls from a text SIMISA steam engine to the specified /train. Uses BVE train.dat physics. Does not load .con consists, MSTS models or sounds."
         );
         return Ok(());
     }
@@ -446,12 +497,15 @@ fn main() -> Result<()> {
     }
     let mut event_slot = None;
     let mut next = Options::parse(args)?;
+    let _runtime = debug::start(&next, &ui::options()?)?;
     let flags = next.session_flags();
     let mut customize = false;
     loop {
         let config = ui::options()?;
+        debug::options(&config);
         next.apply_preferences(&config)?;
-        let transition = launch(next, &config, &mut event_slot, customize)?;
+        let transition = launch(next, &config, &mut event_slot, customize)
+            .inspect_err(|e| debug::log(debug::Level::Error, "sim", format!("{e:#}")))?;
         next = flags.session_flags();
         customize = false;
         match transition {

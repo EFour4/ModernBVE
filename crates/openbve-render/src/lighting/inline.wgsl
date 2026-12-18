@@ -18,7 +18,10 @@ const MISS=0xffffffffu;
 // Denoise irradiance before multiplying by the decal. Texture detail
 // must neither gate the noise filter nor smear into the next pixel.
 fn irradiance(i:u32)->vec3f {
-    if !valid(i){return vec3f(1.);}
+    if !valid(i){
+        if frame(48)==6u {data[frame(56)+i]=0xff000000u;}
+        return vec3f(1.);
+    }
     let n=normal(i);
     let r=light(17)+6*i;
     let center=select(0.,1.,data[r]==MISS);
@@ -29,6 +32,7 @@ fn irradiance(i:u32)->vec3f {
         // Some routes bake tunnel lamps into diffuse textures. Respect
         // their ambient level as a floor, without double lighting sky hits.
         let bounce=bitcast<vec3f>(vec3u(data[r+2],data[r+3],data[r+4]));
+        if frame(48)==6u {data[frame(56)+i]=pack4x8unorm(vec4f(sqrt(max(bounce,vec3f(0.))),1.));}
         let lit=pow(pow(direct_color(),vec3f(2.2))*direct+bounce,vec3f(1./2.2));
         if modern() {
             let fill=sky_light()*0.40;
@@ -51,6 +55,7 @@ fn irradiance(i:u32)->vec3f {
         let bounced=unpack4x8unorm(data[r+2]).rgb;
         indirect=select(bounced*(fill+0.15*direct_color()*lit),pow(bounced,vec3f(2.2)),lit<0.);
     }
+    if frame(48)==6u {data[frame(56)+i]=pack4x8unorm(vec4f(sqrt(max(indirect,vec3f(0.))),1.));}
     if modern() {
         let ambient=sky_light()*(0.40+0.58*ao);
         return sqrt(ambient*ambient+direct_color()*direct_color()*direct+indirect*1.25);
@@ -92,7 +97,8 @@ fn noisy(@builtin(global_invocation_id) id:vec3u) {
     let dst=light(18)+4*i;
     let base=albedo(i);
     let lit=shade_surface(i,base.rgb,irradiance(i))+unpack4x8unorm(data[light(19)+i]).rgb;
-    let c=select(vec3f(148.,197.,237.)/255.,lit,base.a>0.);
+    var c=select(vec3f(148.,197.,237.)/255.,lit,base.a>0.);
+    if frame(57)!=0u {c=unpack4x8unorm(data[frame(56)+i]).rgb;}
     let linear=select(pow((c+0.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(0.04045));
     data[dst]=bitcast<u32>(linear.x);
     data[dst+1]=bitcast<u32>(linear.y);

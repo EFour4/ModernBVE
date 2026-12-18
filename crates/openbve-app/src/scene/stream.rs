@@ -263,7 +263,19 @@ fn prepare<D: AccelerationDevice>(
         }
     }
     update(35)?;
-    let images = assets.take_images();
+    let started = std::time::Instant::now();
+    let mut images = assets.take_images();
+    let fixed = pinned
+        .iter()
+        .map(|id| id.0)
+        .collect::<std::collections::HashSet<_>>();
+    if sources.bc7 {
+        for (i, image) in images.iter_mut().enumerate() {
+            if !fixed.contains(&i) {
+                openbve_render::texture::preview_bc7(image)?;
+            }
+        }
+    }
     let cache = assets.finish_sources();
     let count = images.len();
     let textures =
@@ -293,7 +305,31 @@ fn prepare<D: AccelerationDevice>(
             result => result?,
         };
     update(50)?;
+    let residency = textures.residency();
+    crate::debug::info(
+        "texture",
+        format!(
+            "page {:.1} m, {count} RGBA8 images, {} MiB, {} pinned, {} reduced, BC7 roundtrip={}, mip preparation {:.2} ms",
+            request.center,
+            textures.bytes() >> 20,
+            fixed.len(),
+            residency
+                .iter()
+                .filter(|l| l.native[0] > l.extent[0] || l.native[1] > l.extent[1])
+                .count(),
+            sources.bc7,
+            started.elapsed().as_secs_f64() * 1000.
+        ),
+    );
+    let started = std::time::Instant::now();
     textures.compile_for::<D>()?;
+    crate::debug::info(
+        "rhi",
+        format!(
+            "material shader {:.2} ms",
+            started.elapsed().as_secs_f64() * 1000.
+        ),
+    );
     update(55)?;
     eprintln!(
         "Scene at {:.1} m, {count} images ({} MiB resident, {} pinned), {} triangles",
@@ -302,12 +338,22 @@ fn prepare<D: AccelerationDevice>(
         pinned.len(),
         atlas.indices().len() / 3
     );
+    let mut assets = assets.playback();
+    assets.residency = residency;
+    assets.pinned = fixed;
+    for (i, layer) in assets.residency.iter().enumerate() {
+        crate::debug::log(
+            crate::debug::Level::Debug,
+            "texture",
+            format!("{:?} {layer:?}", assets.paths.get(&i)),
+        );
+    }
     Ok(Prepared {
         single_view,
         cache,
         atlas,
         textures,
-        assets: assets.playback(),
+        assets,
         models,
         keys,
     })

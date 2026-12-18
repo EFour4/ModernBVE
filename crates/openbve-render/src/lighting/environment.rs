@@ -3,6 +3,15 @@ use super::{Camera, Draw, FloatingOrigin, Result, Vec3, allocate};
 use crate::{Placement, Pose, material::Finish};
 use std::ops::Range;
 
+/// Exactly the de-duplicated fixtures submitted to the grid this frame.
+pub struct LocalLight {
+    pub draw: usize,
+    pub center: glam::DVec3,
+    pub half_axis: Vec3,
+    pub bounds: [glam::DVec3; 2],
+    pub intensity: Vec3,
+    pub radius: f32,
+}
 pub struct Environment {
     pub background: Range<usize>,
     pub cab_start: usize,
@@ -34,7 +43,7 @@ impl Environment {
         draws: &[Draw<'_>],
         camera: Camera,
         exposure: f32,
-    ) -> Result<()> {
+    ) -> Result<Vec<LocalLight>> {
         let origin = FloatingOrigin::new(camera.eye.position);
         h[23] = 2;
         h[24] = allocate(words, draws.len().max(1) as u32)?;
@@ -114,20 +123,41 @@ impl Environment {
             let tint = Vec3::from_array(color.map(f32::from)) / 255.;
             let t = ((relative - 0.8) * 5.).clamp(0., 1.);
             let fade = (1. - 0.35 * relative) * (1. - t * t * (3. - 2. * t));
-            lamps.push((pos, tint * fade));
+            let half = extent * 0.5;
+            let o = pose.orientation;
+            let rot = glam::DMat3::from_cols(o.side, o.up, o.direction).as_mat3();
+            let world = pose.position.0 + pose.orientation.transform_vector(center.as_dvec3());
+            let size =
+                (rot.x_axis.abs() * half.x + rot.y_axis.abs() * half.y + rot.z_axis.abs() * half.z)
+                    .as_dvec3();
+            let axis = if half.x >= half.y.max(half.z) {
+                rot.x_axis * half.x
+            } else if half.y >= half.z {
+                rot.y_axis * half.y
+            } else {
+                rot.z_axis * half.z
+            };
+            lamps.push(LocalLight {
+                draw: i,
+                center: world,
+                half_axis: axis,
+                bounds: [world - size, world + size],
+                intensity: tint * fade,
+                radius: RADIUS,
+            });
         }
         if draws.is_empty() {
             data.push(0);
         }
         if !lamps.is_empty() {
-            pack_grid(&lamps, h, words, data)?;
+            pack_grid(&lamps, origin, h, words, data)?;
         }
-        Ok(())
+        Ok(lamps)
     }
 }
 
 // Camera-relative 16 m cells. The GPU reads a compact offset table,
-// followed by lists of absolute addresses of two-float4 light records.
+// followed by lists of absolute addresses of three-float4 light records.
 // Hash collisions only add distance tests. Deduplicate bucket membership
 // per sphere so collisions can never double the emitted energy.
 const RADIUS: f32 = 9.;
@@ -138,7 +168,8 @@ fn bucket(x: i32, y: i32, z: i32, mask: u32) -> usize {
         & mask) as usize
 }
 fn pack_grid(
-    lamps: &[(Vec3, Vec3)],
+    lamps: &[LocalLight],
+    origin: FloatingOrigin,
     h: &mut [u32],
     words: &mut u32,
     data: &mut Vec<u32>,
@@ -146,13 +177,17 @@ fn pack_grid(
     let count = lamps.len() as u32;
     let size = (count * 8).next_power_of_two();
     let mut lists = vec![Vec::new(); size as usize];
-    let base = allocate(words, count * 8)?;
-    for (i, &(pos, tint)) in lamps.iter().enumerate() {
-        let address = base + i as u32 * 8;
+    let base = allocate(words, count * 12)?;
+    for (i, lamp) in lamps.iter().enumerate() {
+        let pos = (lamp.center - origin.anchor.0).as_vec3();
+        let tint = lamp.intensity;
+        let address = base + i as u32 * 12;
         data.extend(pos.extend(RADIUS * RADIUS).to_array().map(f32::to_bits));
         data.extend(tint.extend(1.).to_array().map(f32::to_bits));
-        let lo = ((pos - RADIUS) / 16.).floor().as_ivec3();
-        let hi = ((pos + RADIUS) / 16.).floor().as_ivec3();
+        data.extend(lamp.half_axis.extend(0.).to_array().map(f32::to_bits));
+        let margin = RADIUS + lamp.half_axis.abs();
+        let lo = ((pos - margin) / 16.).floor().as_ivec3();
+        let hi = ((pos + margin) / 16.).floor().as_ivec3();
         for x in lo.x..=hi.x {
             for y in lo.y..=hi.y {
                 for z in lo.z..=hi.z {

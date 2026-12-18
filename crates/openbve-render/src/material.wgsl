@@ -7,6 +7,30 @@
 
 // groups.rs generates lookup() for the resident arrays in this scene.
 fn sample_layer(images:texture_2d_array<f32>, layer:i32, flags:u32, uv:vec2f, dx:vec2f, dy:vec2f)->vec4f {
+    // Native static samplers cannot be replaced on an in-flight pipeline.
+    // A live override integrates a bounded number of explicit samples along
+    // the major derivative with the minor footprint controlling level.
+    let override_level=frame(50);
+    if override_level!=0u && (flags&128u)==0u {
+        let extent=vec2f(textureDimensions(images,0));
+        let ax=length(dx*extent);
+        let ay=length(dy*extent);
+        let span=select(dy,dx,ax>ay);
+        let width=max(max(ax,ay)/f32(override_level),max(1.,min(ax,ay)));
+        let lod=log2(width);
+        let taps=clamp(u32(ceil(max(ax,ay)/width)),1u,override_level);
+        var sum=vec4f(0.);
+        for(var j=0u;j<taps;j++){
+            let tc=uv+span*((f32(j)+0.5)/f32(taps)-0.5);
+            switch flags&3u {
+                case 1u:{sum+=textureSampleLevel(images,repeat_x,tc,layer,lod);}
+                case 2u:{sum+=textureSampleLevel(images,repeat_y,tc,layer,lod);}
+                case 3u:{sum+=textureSampleLevel(images,repeat_xy,tc,layer,lod);}
+                default:{sum+=textureSampleLevel(images,clamp_xy,tc,layer,lod);}
+            }
+        }
+        return sum/f32(taps);
+    }
     if (flags&128u)!=0u {
         // A shifted glyph occupies a tiny slice of an atlas. Filter only
         // premultiplied base texels so no neighbour from a coarse mip leaks.

@@ -27,22 +27,23 @@ pub struct MaterialState {
     pub night_blend: f32,
     /// Microfacet width for traced and screen-space reflections.
     pub roughness: f32,
-    pub(crate) finish: Finish,
+    pub finish: Finish,
     /// Legacy AddFace hides the reverse side. AddFace2 keeps both.
     pub cull_back_face: bool,
-    glow: f32,
-    pub(crate) emission: [u8; 3],
-    unlit: bool,
-    additive: bool,
-    cross_fade: bool,
-    no_shadow: bool,
+    pub glow: f32,
+    pub(crate) glow_sheet: bool,
+    pub emission: [u8; 3],
+    pub unlit: bool,
+    pub additive: bool,
+    pub cross_fade: bool,
+    pub no_shadow: bool,
 }
 
 /// Hints for modern lighting only. Do not change the texture, its sampling
 /// flags, alpha test, source geometry or the original day/night blend.
 #[repr(u32)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Finish {
+pub enum Finish {
     Matte,
     Protected,
     Steel,
@@ -226,6 +227,11 @@ impl MaterialState {
             finish: Finish::infer(material),
             // Signed half-distance encodes the exponent in Glow.GetDistanceFactor.
             cull_back_face: false,
+            glow_sheet: material
+                .daytime
+                .as_deref()
+                .and_then(|s| s.rsplit(['/', '\\']).next())
+                .is_some_and(|s| s.to_ascii_lowercase().contains("glow")),
             glow: match material.glow_attenuation {
                 GlowAttenuation::None => 0.,
                 GlowAttenuation::DivideExponent2 => distance,
@@ -245,7 +251,17 @@ impl MaterialState {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+pub struct Residency {
+    pub native: [u32; 2],
+    pub extent: [u32; 2],
+    pub first_mip: u32,
+    pub levels: u32,
+    pub alpha: TransparencyClass,
+}
+
 struct Layer {
+    residency: Residency,
     reflection: u32,
     address: u32,
     class: TransparencyClass,
@@ -290,6 +306,9 @@ pub struct TextureUpload<D: Device> {
 }
 
 impl PreparedTextures {
+    pub fn residency(&self) -> Vec<Residency> {
+        self.layers.iter().map(|l| l.residency).collect()
+    }
     pub fn compile_for<D: Device>(&self) -> Result<()> {
         Ok(D::compile_material(&self.program)?)
     }
@@ -667,7 +686,22 @@ fn prepare(
         } else {
             0
         };
+        let mut first_mip = 0;
+        if image.width > array.width && image.height > array.height {
+            while (image.width >> first_mip) > array.width
+                || (image.height >> first_mip) > array.height
+            {
+                first_mip += 1;
+            }
+        }
         metadata.push(Layer {
+            residency: Residency {
+                native: [image.width, image.height],
+                extent: [array.width, array.height],
+                first_mip,
+                levels: array.mip_levels,
+                alpha: class,
+            },
             reflection,
             class,
             mask,

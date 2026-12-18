@@ -511,6 +511,9 @@ impl Bindings {
         }
         if self.mode == Mode::Driving && !assigned {
             match (code, mods, self.view) {
+                // The console reserves unmodified F12. Keep CPU mode
+                // available without displacing an explicit user binding.
+                (F12, 2, _) if !repeat => return Some(Command::CpuMode),
                 (F3, 2, Some(_)) if !repeat => return Some(Drive(Action::FlyBy)),
                 (F4, 1, Some((_, true))) => return Some(Drive(Action::Scroll(-46))),
                 _ => {}
@@ -1182,6 +1185,19 @@ mod tests {
         assert!(b.sample(0xffff, axes, Camera::Cab).is_empty());
         Ok(())
     }
+    #[test]
+    fn cpu_mode_has_an_unassigned_control_f12_fallback() {
+        let mut keys = Bindings {
+            modifiers: winit::keyboard::ModifiersState::CONTROL,
+            ..Default::default()
+        };
+        assert!(matches!(
+            keys.keyboard(KeyCode::F12, true, false),
+            Some(Command::CpuMode)
+        ));
+        assert!(keys.keyboard(KeyCode::F12, true, true).is_none());
+    }
+
     #[test]
     fn supplemental_shortcuts_do_not_collide_with_clock_or_f9_log() {
         use openbve_sim::CouplerEnd;

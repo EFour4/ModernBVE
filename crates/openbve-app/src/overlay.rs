@@ -35,6 +35,7 @@ pub enum Menu {
 }
 #[derive(Default)]
 pub struct State {
+    pub console: crate::debug::Console,
     pub audio_error: Option<String>,
     pub load_log: std::sync::OnceLock<Vec<String>>,
     pub notice: Option<(f64, String)>,
@@ -66,6 +67,43 @@ pub struct State {
     pub commands: Vec<String>,
 }
 impl State {
+    pub fn record_load(
+        &self,
+        sources: &crate::scene::Sources,
+        report: &crate::assets::LoadReport,
+        route: &crate::Route,
+    ) {
+        // The initial load snapshot stays available to F9 after the first page retires.
+        self.load_log.get_or_init(|| {
+            let mut lines = Vec::new();
+            for log in [sources.sounds.as_ref(), report] {
+                lines.extend(
+                    log.missing
+                        .iter()
+                        .map(|name| format!("File not found: {name}")),
+                );
+                lines.extend(log.errors.iter().map(|msg| format!("Error: {msg}")));
+                lines.extend(log.warnings.iter().map(|msg| format!("Warning: {msg}")));
+            }
+            lines.extend(route.warnings.iter().map(|e| {
+                format!(
+                    "{}:{}  {}",
+                    e.path.file_name().unwrap_or_default().to_string_lossy(),
+                    e.line,
+                    e.message
+                )
+            }));
+            if std::env::var("OPENBVE_LOAD_LOG").as_deref() == Ok("1") {
+                for line in &lines {
+                    eprintln!("Load: {line}");
+                }
+            }
+            for line in &lines {
+                crate::debug::log(crate::debug::Level::Warn, "sim", format!("F9 {line}"));
+            }
+            lines
+        });
+    }
     pub fn from_settings(settings: &crate::Config) -> Self {
         Self {
             readout: readout::Readout::new(settings),
@@ -264,37 +302,11 @@ impl Overlay {
         } = frame;
         let t = view.world.train(view.id).context("player train")?;
         let state = view.ui;
-        // The initial load snapshot stays available to F9 after the first page retires.
-        state.load_log.get_or_init(|| {
-            let mut lines = Vec::new();
-            for log in [sources.sounds.as_ref(), report] {
-                lines.extend(
-                    log.missing
-                        .iter()
-                        .map(|name| format!("File not found: {name}")),
-                );
-                lines.extend(log.errors.iter().map(|msg| format!("Error: {msg}")));
-                lines.extend(log.warnings.iter().map(|msg| format!("Warning: {msg}")));
-            }
-            lines.extend(route.warnings.iter().map(|e| {
-                format!(
-                    "{}:{}  {}",
-                    e.path.file_name().unwrap_or_default().to_string_lossy(),
-                    e.line,
-                    e.message
-                )
-            }));
-            if std::env::var("OPENBVE_LOAD_LOG").as_deref() == Ok("1") {
-                for line in &lines {
-                    eprintln!("Load: {line}");
-                }
-            }
-            lines
-        });
         ui.begin(extent);
         if let Some(map) = &state.switch_map {
             ui.scale = sources.ui_scale.resolve(dpi).fit(extent, [400, 225]);
             map.draw(ui, &skin.lang, view.world, ui.scale.extent(extent));
+            state.console.draw(ui, ui.scale.extent(extent));
             return Ok(ui);
         }
         let mut embedded = false;
@@ -669,6 +681,7 @@ impl Overlay {
         if state.menu != Menu::Hidden {
             menu(ui, skin, state, route, t, size);
         }
+        state.console.draw(ui, size);
         Ok(ui)
     }
 }

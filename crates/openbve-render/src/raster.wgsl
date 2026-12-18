@@ -33,6 +33,9 @@ struct Sample {
     face:vec3f,
     draw_id:u32,
     early_key:u32,
+    overlay:u32,
+    overlay_depth:f32,
+    lod:f32,
 }
 fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
     let size=vec2f(f32(data[1]),f32(data[2]));
@@ -203,6 +206,7 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                     unpack4x8unorm(data[vc+8])*w.z);
                 let mip=data[record+4];
                 var emission=vec3f(0.);
+                var lod=0.;
                 if data[material]!=0 || data[material+1]!=0 || flags!=0 ||
                     data[material+5]!=0 || data[material+7]!=0 {
                     let uv=mat3x2f(column(va+5).yz,column(vb+5).yz,column(vc+5).yz);
@@ -216,7 +220,14 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                     // Retain fine printed strokes on nearby labels, including
                     // the F2 passenger view. Fade the half-octave bias out
                     // before distant geometry starts to shimmer.
-                    let footprint=select(mix(0.70710678,1.,smoothstep(2.,6.,clip.w)),1.,cab);
+                    let footprint=select(mix(0.70710678,1.,smoothstep(2.,6.,clip.w))*bitcast<f32>(frame(49)),1.,cab);
+                    if !depth_only && (frame(48)==4u || frame(51)==index) && (flags&128u)==0u {
+                        let dims=resident_size(select(data[material],data[material+1],data[material]==0u));
+                        let ax=length(dx*dims)*footprint;
+                        let ay=length(dy*dims)*footprint;
+                        let aniso=f32(max(frame(50),frame(52)>>8u));
+                        lod=log2(max(1.,max(min(ax,ay),max(ax,ay)/max(1.,aniso))));
+                    }
                     let paint=sample_material(material,color,tc,dx*footprint,dy*footprint,surface==1u);
                     color=paint.diffuse;
                     emission=paint.emission;
@@ -255,6 +266,10 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                     winner=order;
                 } else {
                     if color.a<=0. {continue;}
+                    if frame(51)==index && depth>=result.overlay_depth {
+                        result.overlay=id+1u;
+                        result.overlay_depth=depth;
+                    }
                     if cab {
                         layers+=1u;
                         if depth<next_depth || (depth==next_depth && order<next_order) {
@@ -272,6 +287,9 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                         reveal*=1.-color.a;
                     }
                 }
+                // Additive sprites carry radiance only. The debug override
+                // keeps their low-alpha rectangle out of the G-buffer.
+                if layer>0u && (flags&8u)!=0u && (frame(52)&2u)!=0u && result.depth>0. {continue;}
                 // A lightly tinted pane contributes to WBOIT but must not
                 // replace the visible track's position, normal and velocity.
                 // Keep the nearest pane as a fallback when looking into sky.
@@ -306,6 +324,7 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                         result.face=face;
                         result.normal=n;
                         result.draw_id=id;
+                        result.lod=lod;
                     }
                     let old=matrix(32)*matrix(data[record+1])*vec4f(local,1.);
                     result.nearest=depth;
@@ -410,6 +429,40 @@ fn pixel_main(xy:vec2u,depth_only:bool){
         // the independent geometric normal in the unused finish bytes.
         data[g+3]=finish|(pack4x8snorm(vec4f(nearest.face,0.))<<8u);
         data[g+7]=rough;
+        if frame(51)==index {
+            data[data[0]+53]=select(0u,nearest.draw_id+1u,nearest.nearest>0.);
+            data[data[0]+54]=nearest.overlay;
+            data[data[0]+55]=bitcast<u32>(nearest.lod);
+        }
+        let mode=frame(48);
+        if mode>0u && mode<=5u {
+            var value=color.rgb;
+            if mode==2u {value=nearest.normal*0.5+0.5;}
+            if mode==3u {value=vec3f(bitcast<f32>(rough));}
+            if mode==4u {value=vec3f(nearest.lod/6.,1.-nearest.lod/6.,0.2);}
+            if mode==5u {
+                value=vec3f(0.);
+                let cells=data[header+34];
+                if cells!=0u {
+                    let p=nearest.position;
+                    let cell=bitcast<vec3u>(vec3i(floor(p/16.)));
+                    let hash=cell.x*73856093u ^ cell.y*19349663u ^ cell.z*83492791u;
+                    let bucket=data[header+35]+(hash&(cells-1u));
+                    for(var j=data[bucket];j<data[bucket+1];j++){
+                        let lamp=data[j];
+                        let source=column(lamp);
+                        var d=source.xyz-p;
+                        if (frame(52)&1u)!=0u {
+                            let axis=column(lamp+8).xyz;
+                            d-=axis*clamp(dot(d,axis)/max(dot(axis,axis),1.e-6),-1.,1.);
+                        }
+                        let d2=dot(d,d);
+                        if d2<source.w {value+=vec3f(0.12,1./(1.+d2),0.04);}
+                    }
+                }
+            }
+            data[frame(56)+index]=pack4x8unorm(vec4f(select(vec3f(0.),value,nearest.nearest>0.),1.));
+        }
     }
 }
 @compute @workgroup_size(8,8)

@@ -112,6 +112,38 @@ fn validate<D: AccelerationDevice>(device: &D) -> Result<()> {
                 device.queue().read_buffer(&frame.buffer)?,
             ))
         };
+        // A one-frame AOV must leave the displayed scene and history intact.
+        renderer.set_diagnostics(Diagnostics {
+            pick: Some([32, 32]),
+            capture: Some(Aov::Albedo),
+            ..Default::default()
+        });
+        let frame = renderer.render(
+            device,
+            camera,
+            &mut page,
+            Scene {
+                draws: &[surface],
+                runs: &[],
+                mips: &[],
+                roughness: &[0.625],
+                sun: Vec3::NEG_Z,
+                probes: &[],
+            },
+        )?;
+        let hit = frame
+            .inspect(device)?
+            .ok_or_else(|| anyhow::anyhow!("missing center hit"))?;
+        assert_eq!(hit.draw, 0);
+        assert_eq!(hit.roughness, 0.625);
+        assert!((hit.position.z - 150001.5).abs() < 0.001);
+        let color = frame.capture_color(device, None)?;
+        assert_eq!(
+            color.get(center * 4..center * 4 + 4),
+            Some(surface.color.as_slice())
+        );
+        renderer.set_diagnostics(Default::default());
+        renderer.reset();
         // A decal just behind the visible face (or just in front of it as a
         // shadow-only overlay) is part of the same wall, never a black stripe.
         for delta in [-0.002, 0.002] {

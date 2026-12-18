@@ -1,5 +1,6 @@
 pub(crate) mod camera;
 mod hmi;
+mod terminal;
 mod trial;
 use crate::{
     desktop::{Output, View},
@@ -111,6 +112,7 @@ pub enum Action {
 }
 
 pub struct Engine<'a> {
+    pub debug: terminal::Session,
     route: &'a Route,
     world: World<'a>,
     id: TrainId,
@@ -191,6 +193,7 @@ impl<'a> Engine<'a> {
         let anchor = camera::track_anchor(&train);
         let id = world.add(train, Driver::Manual(controls));
         Self {
+            debug: Default::default(),
             time_factor: settings
                 .get("simulation", "acceleratedtimefactor")
                 .and_then(|v| v.parse::<u32>().ok())
@@ -721,7 +724,13 @@ impl<'a> Engine<'a> {
         Ok(())
     }
     pub fn view(&mut self, output: Output) -> Result<View> {
-        self.ui.audio_error = self.audio.diagnostic();
+        let error = self.audio.diagnostic();
+        if error != self.ui.audio_error
+            && let Some(e) = &error
+        {
+            crate::debug::log(crate::debug::Level::Warn, "audio", e);
+        }
+        self.ui.audio_error = error;
         let train = self.world.train(self.id).context("missing player train")?;
         let mode = self
             .display
@@ -871,7 +880,13 @@ impl<'a> Engine<'a> {
         let mut covered = 0usize;
         let mut hud = Vec::new();
         let profile = std::env::var_os("OPENBVE_PAGE_PROFILE").is_some();
+        let mut target = 0u128;
         for frame in 1..=n {
+            let clock = std::time::Instant::now();
+            if !self.debug.hold {
+                self.service_debug(false);
+            }
+            self.begin_profile()?;
             // Exercise a real change of view after the first resident cab frame.
             if matches!(
                 preview,
@@ -890,14 +905,18 @@ impl<'a> Engine<'a> {
                 self.input(Action::Camera(Camera::Cab))?;
             }
             // Integer scheduling also supports display rates above the simulation rate.
-            let target = u128::from(frame) * u128::from(HZ);
+            if self.ui.pause {
+                target = u128::from(self.world.ticks()) * u128::from(hz);
+            } else {
+                target += u128::from(HZ);
+            }
             while u128::from(self.world.ticks()) < target / u128::from(hz) {
                 self.tick()?;
                 if let Some(fault) = &self.fault {
                     anyhow::bail!("ATS failed: {fault}");
                 }
             }
-            self.ui.elapsed = frame as f64 / f64::from(hz);
+            self.ui.elapsed = target as f64 / (f64::from(hz) * f64::from(HZ));
             self.remainder = (target % u128::from(hz)) as f64 / f64::from(hz);
             if frame == n && preview == Some("switches") {
                 self.toggle_switch_map()?;
@@ -908,6 +927,8 @@ impl<'a> Engine<'a> {
             } else {
                 Output::Readback
             })?;
+            self.timings = openbve_rhi::profile::finish();
+            self.record_frame(clock.elapsed().as_secs_f64());
             if let Some(start) = start {
                 eprintln!(
                     "Frame {frame} render+readback {:.3} ms",
@@ -936,6 +957,27 @@ impl<'a> Engine<'a> {
                     .with_context(|| format!("saving {}", path.display()))?;
                 }
                 view.compose([640, 360], &mut hud, Some(hz.into()))?;
+            }
+        }
+        if self.debug.hold {
+            self.ui.pause = true;
+            crate::debug::info(
+                "sim",
+                "Headless debug ready. Use resume via pause or finish with quit.",
+            );
+            while self.debug.hold {
+                if !self.service_debug(self.ui.pause) && self.ui.pause {
+                    continue;
+                }
+                if !self.debug.hold {
+                    break;
+                }
+                let start = std::time::Instant::now();
+                self.begin_profile()?;
+                self.advance(1. / f64::from(hz))?;
+                self.view(Output::Debug)?;
+                self.timings = openbve_rhi::profile::finish();
+                self.record_frame(start.elapsed().as_secs_f64());
             }
         }
         let t = self.train()?;
@@ -999,6 +1041,9 @@ impl Engine<'_> {
         } else {
             self.world.jump(self.id, index)?
         };
+        self.finish_jump(c)
+    }
+    fn finish_jump(&mut self, c: Controls) -> Result<()> {
         self.display.reposition();
         self.audio.reset_announcements();
         self.actual = c;

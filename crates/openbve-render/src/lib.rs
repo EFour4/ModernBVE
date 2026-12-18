@@ -7,7 +7,8 @@
 mod frame;
 mod material;
 pub use material::{
-    ImageId, MaterialState, PreparedTextures, TextureUpload, default_texture_budget,
+    Finish, ImageId, MaterialState, PreparedTextures, Residency, TextureUpload,
+    default_texture_budget,
 };
 pub mod geometry;
 pub mod lighting;

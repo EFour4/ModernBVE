@@ -118,6 +118,7 @@ impl LoadReport {
 
 #[derive(Default)]
 struct Textures {
+    sources: HashMap<u32, Arc<Path>>,
     speakers: HashMap<PathBuf, Vec<Arc<crate::sound::world::Speaker>>>,
     legacy_lighting: bool,
     report: LoadReport,
@@ -144,6 +145,7 @@ pub(super) struct PageCache {
 // beginning of each CPU atlas preserves meshlet offsets and image IDs, even
 // when the rest of the page changes. No GPU handles or animation clocks.
 struct ExteriorCache {
+    sources: HashMap<u32, Arc<Path>>,
     atlas: MeshAtlas,
     models: HashMap<PathBuf, Vec<Arc<Model>>>,
     cars: Vec<Option<(PathBuf, bool)>>,
@@ -277,6 +279,12 @@ impl Textures {
         id
     }
 
+    fn remember(&mut self, parts: &[Part], path: &Path) {
+        let path: Arc<Path> = path.into();
+        for p in parts {
+            self.sources.insert(p.meshlet.first_index, path.clone());
+        }
+    }
     fn parts(
         &mut self,
         atlas: &mut MeshAtlas,
@@ -339,6 +347,7 @@ impl Textures {
                 }
             };
             let parts = self.parts(atlas, &mesh, [false; 2])?;
+            self.remember(&parts, path);
             let bytes = std::mem::size_of_val(mesh.vertices.as_slice())
                 + std::mem::size_of_val(mesh.indices.as_slice())
                 + std::mem::size_of_val(mesh.batches.as_slice());
@@ -402,6 +411,7 @@ impl Textures {
                 } else {
                     mesh.apply_legacy_lighting(&key.0, self.legacy_lighting);
                     let parts = self.parts(atlas, &mesh, repeat)?;
+                    self.remember(&parts, &key.0);
                     self.prototypes.insert(key, parts.clone());
                     states.push(parts);
                 }
@@ -474,6 +484,7 @@ impl Assets {
             && let Some(images) = cache.restore_images()
         {
             let atlas = cache.atlas.clone();
+            self.textures.sources.clone_from(&cache.sources);
             self.models.clone_from(&cache.models);
             self.cars.clone_from(&cache.cars);
             self.textures.ids.clone_from(&cache.ids);
@@ -513,6 +524,7 @@ impl Assets {
             });
             self.textures.current.bytes = bytes;
             self.textures.current.exterior = Some(ExteriorCache {
+                sources: self.textures.sources.clone(),
                 atlas: atlas.clone(),
                 models: self.models.clone(),
                 cars: self.cars.clone(),
@@ -652,6 +664,15 @@ impl Assets {
                 .collect::<Vec<_>>()
         };
         Playback {
+            sources: std::mem::take(&mut self.textures.sources),
+            paths: self
+                .textures
+                .ids
+                .iter()
+                .filter_map(|(key, id)| Some((id.as_ref()?.0, key.path.clone())))
+                .collect(),
+            residency: Vec::new(),
+            pinned: Default::default(),
             speakers: self
                 .scenery
                 .iter()
@@ -846,6 +867,10 @@ pub struct CabGlyph {
     pub angle_x: f64,
 }
 pub struct Playback {
+    pub sources: HashMap<u32, Arc<Path>>,
+    pub paths: HashMap<usize, String>,
+    pub residency: Vec<openbve_render::Residency>,
+    pub pinned: std::collections::HashSet<usize>,
     pub(crate) speakers: Arc<[crate::sound::world::Placement]>,
     draw_capacity: std::cell::Cell<usize>,
     viewing: ViewingDistance,

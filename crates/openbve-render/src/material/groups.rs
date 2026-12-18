@@ -279,6 +279,13 @@ pub(super) fn lookup_shader(count: usize) -> String {
         shader.push_str("default: {} }\n");
     }
     shader.push_str("return sample_layer(images0,layer,flags,uv,dx,dy);\n}");
+    shader.push_str("\nfn resident_size(id:u32)->vec2f {\nif id==0u {return vec2f(1.);}\nswitch (id-1u)>>11u {\n");
+    for i in 0..count {
+        shader.push_str(&format!(
+            "case {i}u: {{return vec2f(textureDimensions(images{i},0));}}\n"
+        ));
+    }
+    shader.push_str("default: {return vec2f(1.);} } }\n");
     shader
 }
 

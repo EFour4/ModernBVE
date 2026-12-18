@@ -280,3 +280,14 @@ fn vulkan_residency_and_sampling() -> Result<()> {
         device => stream_and_sample(&device?),
     }
 }
+
+#[test]
+fn bc7_debug_preview_decodes_anchor_and_odd_edges() -> Result<()> {
+    let mut src = image(5, 3, &[255; 15]);
+    src.rgba[0..4].copy_from_slice(&[0, 0, 0, 0]);
+    preview_bc7(&mut src)?;
+    assert_eq!(src.rgba[3], 0);
+    assert_eq!(src.rgba[15 * 4 - 1], 255);
+    assert!(src.rgba[14 * 4] >= 254);
+    Ok(())
+}

@@ -82,6 +82,7 @@ Quote the complete route and train arguments, including paths with spaces. Suppl
 ```
 
 - Select `--backend vulkan|dx12|dx11` and `--rt auto|on|off|path`. Use `auto` for hardware detection. DX11 always uses raster lighting. The last example uses the built-in Harbour test scene.
+- **Source builds after beta 3** include a [developer console and local MCP tools](docs/DEBUGGING_MCP.md) for inspecting pixels, lighting and frame timings.
 - Use `--require-hardware-gpu` to reject software adapters and `--gpu-validation` to request installed debug layers. Set `$env:OPENBVE_LOAD_LOG='1'` to echo F9 messages to stderr. Redact personal paths before sharing logs.
 
 ## Beta 3 graphics modes

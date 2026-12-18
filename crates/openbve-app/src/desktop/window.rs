@@ -187,7 +187,10 @@ impl Simulator<'_> {
         let now = Instant::now();
         let elapsed = now.duration_since(self.last_frame);
         self.last_frame = now;
-        if self.loaded && self.window.as_ref().is_some_and(|w| w.has_focus()) {
+        if self.loaded
+            && !self.engine.ui.console.open
+            && self.window.as_ref().is_some_and(|w| w.has_focus())
+        {
             self.input.mode = Mode::from_ui(&self.engine.ui);
             for command in self.input.sample_devices(&controller_states(), self.camera) {
                 self.execute(event_loop, command)?;
@@ -246,6 +249,7 @@ impl Simulator<'_> {
             std::mem::take(&mut self.mouse_delta),
             dt,
         )?;
+        self.engine.service_debug(false);
         self.engine.begin_profile()?;
         self.engine.advance(dt)?;
         if !elapsed.is_zero() {
@@ -267,6 +271,7 @@ impl Simulator<'_> {
             })
             .context("presenting simulator frame")?;
         self.engine.timings = openbve_rhi::profile::finish();
+        self.engine.record_frame(elapsed.as_secs_f64());
         self.camera = frame.camera;
         if let Some(log) = &mut self.frame_log {
             use std::io::Write;
@@ -327,6 +332,7 @@ impl Simulator<'_> {
                 event:
                     KeyEvent {
                         physical_key: PhysicalKey::Code(code),
+                        text,
                         state,
                         repeat,
                         ..
@@ -335,6 +341,28 @@ impl Simulator<'_> {
                 ..
             } => {
                 use winit::keyboard::KeyCode::*;
+                if self.loaded
+                    && matches!(code, F12 | Backquote)
+                    && self.input.modifiers.is_empty()
+                    && self.engine.ui.menu != crate::overlay::Menu::Assign
+                {
+                    if state.is_pressed() && !repeat {
+                        for cmd in self.input.release_all() {
+                            self.execute(event_loop, cmd)?;
+                        }
+                        self.grab(false);
+                        self.engine.ui.console.open = !self.engine.ui.console.open;
+                    }
+                    return Ok(());
+                }
+                if self.engine.ui.console.open {
+                    if state.is_pressed()
+                        && let Some(line) = self.engine.ui.console.key(code, text.as_deref())
+                    {
+                        self.engine.command(line);
+                    }
+                    return Ok(());
+                }
                 if state.is_pressed() {
                     if !self.loaded {
                         if code == Escape {
@@ -410,7 +438,7 @@ impl Simulator<'_> {
                 button: winit::event::MouseButton::Right,
                 state: winit::event::ElementState::Pressed,
                 ..
-            } if self.loaded && !self.engine.ui.paused() => {
+            } if self.loaded && !self.engine.ui.console.open && !self.engine.ui.paused() => {
                 self.grab(!self.mouse_grab);
                 self.engine.ui.mouse_grab(self.mouse_grab);
             }
@@ -419,6 +447,10 @@ impl Simulator<'_> {
                     winit::event::MouseScrollDelta::LineDelta(_, y) => y.signum() as i32,
                     winit::event::MouseScrollDelta::PixelDelta(p) => p.y.signum() as i32,
                 };
+                if self.engine.ui.console.open {
+                    self.engine.ui.console.scroll(sign * 3);
+                    return Ok(());
+                }
                 if self.engine.ui.switch_map.is_some() {
                     self.engine.switch_click([0, 0], Some(sign > 0));
                     return Ok(());

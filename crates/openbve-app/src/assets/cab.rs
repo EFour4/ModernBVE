@@ -101,7 +101,11 @@ pub(super) fn load(
             for batch in &mut mesh.batches {
                 batch.material.no_shadow = true;
             }
-            states.push(textures.parts(atlas, &mesh, repeat)?);
+            let parts = textures.parts(atlas, &mesh, repeat)?;
+            if let Some(Some(source)) = object.sources.get(index) {
+                textures.remember(&parts, source);
+            }
+            states.push(parts);
         }
         let instance = declaration
             .clone()

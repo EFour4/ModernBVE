@@ -396,7 +396,21 @@ impl Soundscape {
         self.output_error = None;
         #[cfg(windows)]
         let result = openbve_audio::OutputStream::spawn(
-            openbve_rhi::desktop::StereoOutput::open,
+            || {
+                openbve_rhi::desktop::StereoOutput::open()
+                    .inspect(|device| {
+                        crate::debug::info(
+                            "audio",
+                            format!(
+                                "WASAPI endpoint {} shared PCM16 48000 Hz stereo",
+                                device.endpoint_format
+                            ),
+                        )
+                    })
+                    .inspect_err(|e| {
+                        crate::debug::log(crate::debug::Level::Warn, "audio", e.to_string())
+                    })
+            },
             |device, block| device.submit(block),
         );
         #[cfg(not(windows))]

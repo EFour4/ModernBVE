@@ -204,17 +204,49 @@ impl<'a> World<'a> {
     /// TrainBase.TrainMovement.cs:95–232. The host issues Initialize
     /// before forwarding the crossed beacon callbacks in travel order.
     pub fn jump(&mut self, id: TrainId, station: usize) -> Result<Controls, SimError> {
+        self.relocate(id, Some(station), TrackDistance(0.))
+    }
+    /// Debug seek retains simulation time and uses the normal jump path for
+    /// axles, switch occupancy, beacons, train controls and destination.
+    pub fn seek(&mut self, id: TrainId, position: TrackDistance) -> Result<Controls, SimError> {
+        if !position.0.is_finite() || position.0.abs() > 1_000_000. {
+            return Err(SimError::InvalidTrain);
+        }
+        self.relocate(id, None, position)
+    }
+    fn relocate(
+        &mut self,
+        id: TrainId,
+        requested: Option<usize>,
+        position: TrackDistance,
+    ) -> Result<Controls, SimError> {
         let t = self.traffic.get_mut(id.0).ok_or(SimError::InvalidTrain)?;
-        let target = self
-            .route
-            .stations
-            .get(station)
-            .ok_or(SimError::InvalidStation(station))?;
-        let stop = t
-            .train
-            .station_stop(target)
-            .filter(|s| s.position.0.is_finite())
-            .ok_or(SimError::InvalidStation(station))?;
+        let station = requested.unwrap_or_else(|| {
+            self.route
+                .stations
+                .iter()
+                .position(|s| {
+                    t.train
+                        .station_stop(s)
+                        .is_some_and(|stop| stop.position.0 >= position.0)
+                })
+                .unwrap_or(self.route.stations.len())
+        });
+        let target = if requested.is_some() {
+            let target = self
+                .route
+                .stations
+                .get(station)
+                .ok_or(SimError::InvalidStation(station))?;
+            let stop = t
+                .train
+                .station_stop(target)
+                .filter(|s| s.position.0.is_finite())
+                .ok_or(SimError::InvalidStation(station))?;
+            Some((target, stop.position))
+        } else {
+            None
+        };
         let from = t.receiver;
         let mut controls = match t.driver {
             Driver::Manual(c) => c,
@@ -233,7 +265,11 @@ impl<'a> World<'a> {
         if matches!(t.driver, Driver::Manual(_)) {
             t.driver = Driver::Manual(controls);
         }
-        t.train.jump_to(station, target, stop.position);
+        if let Some((target, stop)) = target {
+            t.train.jump_to(station, target, stop);
+        } else {
+            t.train.reposition(station, position, [false; 2]);
+        }
         switches::initialize(&mut t.train, self.route, &self.switches);
         t.receiver = receiver_position(&t.train);
         update_axles(
@@ -244,9 +280,10 @@ impl<'a> World<'a> {
             &self.tunnels,
         )?;
         t.score.jump(station);
-        if let Some(time) = target
-            .arrival
-            .or_else(|| target.departure.map(|d| d - target.dwell))
+        if let Some((target, _)) = target
+            && let Some(time) = target
+                .arrival
+                .or_else(|| target.departure.map(|d| d - target.dwell))
         {
             self.start_time = time - self.ticks as f64 * STEP;
         }
@@ -267,7 +304,7 @@ impl<'a> World<'a> {
             id,
             from,
             t.receiver,
-            stop.position.0,
+            t.train.position(),
             &mut self.beacons,
         );
         self.refresh();

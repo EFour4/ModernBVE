@@ -106,13 +106,16 @@ impl Train {
         marker(station, self.cars.len(), self.front_rail())
     }
     pub(super) fn jump_to(&mut self, station: usize, target: &Station, position: TrackDistance) {
+        self.reposition(station, position, sides(target.doors));
+    }
+    pub(super) fn reposition(&mut self, station: usize, position: TrackDistance, doors: [bool; 2]) {
         self.front = position;
         self.speed = 0.;
         self.acceleration = 0.;
         self.driver_body.reset();
         self.constant_speed = false;
         self.power = Default::default();
-        self.doors.target = sides(target.doors);
+        self.doors.target = doors;
         self.doors.buttons = [false; 2];
         self.station = StationState::Approaching;
         self.next_station = station;

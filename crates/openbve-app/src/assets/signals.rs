@@ -292,6 +292,7 @@ fn numbered_textures(
             }
         }
         let mut parts = assets.textures.parts(atlas, &mesh, [false; 2])?;
+        assets.textures.remember(&parts, &file);
         if glow {
             // LoadAllTextures registers an inverted copy. Keep the regular
             // texture cache intact when another object reuses the same file.

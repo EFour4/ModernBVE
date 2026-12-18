@@ -102,6 +102,7 @@ pub struct LitRenderer<D: AccelerationDevice> {
     route_light: Option<[u32; 2]>,
 }
 
+pub use environment::LocalLight;
 const COMMON: &str = include_str!("common.wgsl");
 
 impl<D: AccelerationDevice> LitRenderer<D> {
@@ -144,6 +145,15 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             resolution: 512,
             route_light: None,
         })
+    }
+    pub fn set_diagnostics(&mut self, settings: crate::Diagnostics) {
+        let mut previous = self.base.diagnostics;
+        previous.pick = settings.pick;
+        previous.capture = settings.capture;
+        if previous != settings {
+            self.base.invalidate_history();
+        }
+        self.base.diagnostics = settings;
     }
     pub fn set_classic(&mut self, classic: bool) -> Result<()> {
         if classic && self.path() != LightingPath::Raster {
@@ -368,6 +378,7 @@ pub(crate) struct LightingPlan<'a, D: Device> {
 pub(crate) struct LightingHistory(u32);
 
 pub(crate) struct Packed {
+    pub lights: Vec<LocalLight>,
     pub input: usize,
     pub history: Option<LightingHistory>,
     pub copy: Option<(u32, u32, u32)>,
@@ -404,12 +415,14 @@ impl<D: Device> LightingPlan<'_, D> {
         } else {
             data.extend(self.roughness.iter().map(|r| r.to_bits()));
         }
+        let mut lights = Vec::new();
         if self.classic {
             header[23] = 1;
         } else if let Some(env) = self.environment {
-            env.pack(&mut header, words, data, self.draws, camera, self.exposure)?;
+            lights = env.pack(&mut header, words, data, self.draws, camera, self.exposure)?;
         }
         let mut packed = Packed {
+            lights,
             input,
             history: None,
             copy: None,

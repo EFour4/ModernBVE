@@ -9,6 +9,9 @@ name = "ModernBVE"
 path = "src/main.rs"
 
 [dependencies]
+serde_json.workspace = true
+getrandom = "0.4"
+time = "0.3"
 anyhow.workspace = true
 arboard = { version = "3.7", default-features = false, features = ["wayland-data-control"] }
 image.workspace = true

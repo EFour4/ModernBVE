@@ -109,8 +109,9 @@ fn copy_train(source: &Path, target: &Path) -> Result<()> {
 }
 
 fn in_content(path: &Path) -> bool {
-    path.iter()
-        .any(|part| part.eq_ignore_ascii_case("LegacyContent"))
+    path.iter().any(|part| {
+        part.eq_ignore_ascii_case("LegacyContent") || part.eq_ignore_ascii_case("OpenBVE-master")
+    })
 }
 
 pub(crate) fn check_capture(path: &Path, train: Option<&Path>, route: Option<&Path>) -> Result<()> {
@@ -126,7 +127,7 @@ pub(crate) fn check_capture(path: &Path, train: Option<&Path>, route: Option<&Pa
     };
     ensure!(
         !in_content(&absolute) && !in_content(&resolved),
-        "choose a capture location outside LegacyContent"
+        "choose a capture location outside LegacyContent and OpenBVE-master"
     );
     if let Some(train) = train {
         ensure!(

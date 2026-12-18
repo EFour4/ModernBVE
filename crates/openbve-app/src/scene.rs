@@ -239,7 +239,11 @@ fn resident_camera(requested: Camera, single_view: Option<bool>) -> Camera {
     }
 }
 
+pub mod inspect;
 pub trait Display {
+    fn state(&self) -> serde_json::Value;
+    fn inspector(&mut self) -> &mut inspect::Inspector;
+    fn configure(&mut self, settings: inspect::Settings) -> Result<()>;
     fn speakers(&self) -> Option<&std::sync::Arc<[crate::sound::world::Placement]>> {
         None
     }
@@ -272,6 +276,7 @@ mod stream;
 pub use stream::*;
 #[derive(Clone)]
 pub struct Sources {
+    pub bc7: bool,
     pub legacy_lighting: bool,
     pub temporal: openbve_rhi::TemporalOptions,
     pub viewing: crate::assets::ViewingDistance,
@@ -292,6 +297,7 @@ pub struct Resident<D: AccelerationDevice> {
     page: RoutePage<'static, D>,
 }
 pub struct Graphics<'a, D: AccelerationDevice + DesktopDevice> {
+    pub inspector: inspect::Inspector,
     pub presenter: Option<D::Swapchain>,
     pub progress: Option<crate::launcher::Screen<D>>,
     pub renderer: LitRenderer<D>,
@@ -307,6 +313,15 @@ pub struct Graphics<'a, D: AccelerationDevice + DesktopDevice> {
     pub cab_draws: Vec<crate::assets::CabGlyph>,
 }
 impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
+    fn state(&self) -> serde_json::Value {
+        self.render_state()
+    }
+    fn inspector(&mut self) -> &mut inspect::Inspector {
+        &mut self.inspector
+    }
+    fn configure(&mut self, settings: inspect::Settings) -> Result<()> {
+        self.apply(settings)
+    }
     fn speakers(&self) -> Option<&std::sync::Arc<[crate::sound::world::Placement]>> {
         self.resident.as_ref().map(|r| &r.assets.speakers)
     }
@@ -489,6 +504,8 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         let exterior = view.mode != Camera::Cab;
         let r = self.route.as_ref();
         let resident = self.resident.as_mut().context("missing scenery page")?;
+        view.ui
+            .record_load(&self.sources, &resident.assets.report, r);
         let m = &resident.models;
         let inputs = resident.assets.inputs(&view, t, r);
         let temporal = self.sources.temporal;
@@ -507,6 +524,12 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 DepthMode::ReverseZ,
             )?,
         };
+        let dpi = match &output {
+            Output::Window { dpi, .. } => *dpi,
+            _ => 1.,
+        };
+        let settings = self.inspector.begin(camera, self.extent, dpi, temporal);
+        self.renderer.set_diagnostics(settings);
         let sun = inputs
             .light
             .direction
@@ -708,7 +731,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 extent, fps, dpi, ..
             } => Some((*extent, *fps, *dpi)),
             Output::Capture | Output::Composited => Some((self.extent, None, 1.)),
-            Output::Readback => None,
+            Output::Readback | Output::Debug => None,
         };
         if let Some((extent, fps, dpi)) = composite {
             anyhow::ensure!(
@@ -743,6 +766,18 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             .renderer
             .render(self.device, camera, &mut resident.page, scene)?;
         openbve_rhi::profile::switch(openbve_rhi::profile::Pass::Ui);
+        if self.inspector.count.replace(frame.lights.len()) != Some(frame.lights.len()) {
+            crate::debug::info(
+                "light",
+                format!(
+                    "{} clustered fixtures, mode={}",
+                    frame.lights.len(),
+                    self.inspector.settings.mode
+                ),
+            );
+        }
+        let offscreen = matches!(&output, Output::Capture | Output::Composited);
+        let window = matches!(&output, Output::Window { .. } | Output::Debug);
         if let Output::Window { handle, extent, .. } = output {
             if self.presenter.is_none() {
                 self.presenter = Some(if temporal.enabled() {
@@ -786,9 +821,25 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 &frame.buffer,
                 extent,
             )?;
+        }
+        if let Some((request, query)) = self.inspector.pending.take() {
+            let snapshot = inspect::Snapshot {
+                device: self.device,
+                frame,
+                physical: self.extent,
+                assets: &resident.assets,
+                draws: &draws,
+                sources: &self.sources,
+                route: r,
+                camera,
+                settings,
+            };
+            request.complete(snapshot.run(query));
+        }
+        if window {
             return Ok(Vec::new());
         }
-        if matches!(output, Output::Capture | Output::Composited) {
+        if offscreen {
             if std::env::var_os("OPENBVE_PAGE_PROFILE").is_some() {
                 eprintln!("Capture {:?}", frame.tile_stats(self.device)?);
             }

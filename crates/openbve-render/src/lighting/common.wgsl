@@ -107,7 +107,11 @@ fn modern_surface(i:u32,base:vec3f,irr:vec3f,reflection:vec3f,visible:f32)->vec3
         for(var j=data[bucket];j<end;j++){
             let lamp=data[j];
             let source=column(lamp);
-            let delta=source.xyz-p;
+            var delta=source.xyz-p;
+            if (frame(52)&1u)!=0u {
+                let axis=column(lamp+8).xyz;
+                delta-=axis*clamp(dot(delta,axis)/max(dot(axis,axis),1.e-6),-1.,1.);
+            }
             let d2=dot(delta,delta);
             if d2>=source.w {continue;}
             let l=delta*inverseSqrt(max(0.0001,d2));

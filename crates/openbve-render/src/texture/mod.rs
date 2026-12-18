@@ -8,6 +8,42 @@
 //! all three backends without requiring compressed texture views.
 
 mod blocks;
+/// Measure mode-6 losses without changing the GPU array ABI. Decode before
+/// mip generation so the source cache and pinned cab images stay pristine.
+pub fn preview_bc7(image: &mut RawImageRgba8) -> Result<(), TextureError> {
+    mips::validate(image)?;
+    let words = blocks::encode(image, Compression::Bc7);
+    const WEIGHTS: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
+    let width = image.width.div_ceil(4) as usize;
+    for (i, block) in words[3..].as_chunks::<4>().0.iter().enumerate() {
+        let bits = block
+            .iter()
+            .rev()
+            .fold(0u128, |b, &v| b << 32 | u128::from(v));
+        for j in 0..16 {
+            let x = i % width * 4 + j % 4;
+            let y = i / width * 4 + j / 4;
+            if x >= image.width as usize || y >= image.height as usize {
+                continue;
+            }
+            let index = if j == 0 {
+                (bits >> 65) & 7
+            } else {
+                (bits >> (64 + j * 4)) & 15
+            };
+            let weight = WEIGHTS[index as usize];
+            for c in 0..4 {
+                let end = |k: usize| {
+                    ((((bits >> (7 + c * 14 + k * 7)) & 127) << 1) | ((bits >> (63 + k)) & 1))
+                        as u32
+                };
+                image.rgba[(y * image.width as usize + x) * 4 + c] =
+                    ((end(0) * (64 - weight) + end(1) * weight + 32) >> 6) as u8;
+            }
+        }
+    }
+    Ok(())
+}
 pub(crate) mod mips;
 #[cfg(test)]
 mod tests;
