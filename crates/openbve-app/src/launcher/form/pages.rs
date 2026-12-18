@@ -478,7 +478,11 @@ impl Form {
                         .supports(key, "", &self.graphics, &self.options);
                     let color = if blocked { 0x717771 } else { INK };
                     if blocked && contains(line, self.widgets.pointer) {
-                        tip = Some("missing");
+                        tip = Some(if key == "antiAliasingLevel" {
+                            "temporalAA"
+                        } else {
+                            "missing"
+                        });
                     }
                     if !matches!(f.kind, Kind::Check | Kind::Radio) {
                         if key == "code" {
@@ -636,6 +640,11 @@ impl Form {
                                 .as_ref()
                                 .filter(|(index, _)| *index == i)
                                 .map_or(name.as_str(), |(_, s)| s.as_str());
+                            let current = if blocked && key == "antiAliasingLevel" {
+                                term(lang, "off")
+                            } else {
+                                current
+                            };
                             label(ui, [bx + 4, y, bw - 23, row], current, false, color);
                             if !blocked {
                                 self.widgets.hit(box_rect, id);
@@ -650,8 +659,10 @@ impl Form {
                                     ];
                                     ui.rect(r, FACE);
                                     ui.border(r, 0xd4d4d4);
-                                    arrow(ui, r, delta == 1, INK);
-                                    self.widgets.hit(r, Hit::Adjust(i, delta));
+                                    arrow(ui, r, delta == 1, color);
+                                    if !blocked {
+                                        self.widgets.hit(r, Hit::Adjust(i, delta));
+                                    }
                                 }
                             } else {
                                 arrow(ui, [bx + bw - 19, top, 18, height], false, color);

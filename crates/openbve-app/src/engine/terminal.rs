@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{bail, ensure};
 use serde_json::{Value, json};
 
-const HELP: &str = "help status where fps jump <station or metres> pause step <ticks> dump_frame [aov] [path] filter <channel> view cab|saloon|stickers|<yaw pitch zoom> quit (debug hold) | r.anisotropy 1..16, r.mip_bias -2..2, r.force_mip0 r.scenery_bc7 r.taa light.legacy_glow_fix light.capsule_fit on|off, light.mode classic|enhanced|rt|pt, debug.aov final|albedo|normal|roughness|mip|clusters|gi";
+const HELP: &str = "help status where fps jump <station or metres> pause step <ticks> dump_frame [aov] [path] filter <channel> view cab|saloon|stickers|<yaw pitch zoom>|world <x y z yaw pitch> quit (debug hold) | r.anisotropy 1..16, r.mip_bias -2..2, r.force_mip0 r.scenery_bc7 r.taa light.legacy_glow_fix light.capsule_fit on|off, light.mode classic|enhanced|rt|pt, debug.aov final|albedo|normal|roughness|mip|clusters|gi";
 #[derive(Default)]
 pub struct Session {
     pub hold: bool,
@@ -65,6 +65,7 @@ impl Engine<'_> {
         v["backend"] = json!(self.label.split_whitespace().next());
         v["track_m"] = json!(t.position());
         v["speed_kmh"] = json!(t.speed() * 3.6);
+        v["time_seconds"] = json!(self.world.time());
         v["ticks"] = json!(self.world.ticks());
         v["paused"] = json!(self.ui.paused());
         v["view"] = json!(format!("{:?}", self.camera));
@@ -199,6 +200,24 @@ impl Engine<'_> {
                     "saloon" | "stickers" => {
                         self.input(Action::Camera(Camera::Exterior))?;
                         self.capture_side(value)?;
+                    }
+                    s if s.starts_with("world ") => {
+                        let coords = s
+                            .split_whitespace()
+                            .skip(1)
+                            .map(str::parse::<f64>)
+                            .collect::<Result<Vec<_>, _>>()?;
+                        let &[x, y, z, yaw, pitch] = coords.as_slice() else {
+                            bail!("expected world x y z yaw pitch")
+                        };
+                        ensure!(
+                            coords.iter().all(|v| v.is_finite() && v.abs() <= 1.0e7)
+                                && yaw.abs() <= 360.
+                                && pitch.abs() < 90.,
+                            "view out of range"
+                        );
+                        self.input(Action::Camera(Camera::Exterior))?;
+                        self.inspect_view([x, y, z], yaw, pitch)?;
                     }
                     "cab" => {
                         self.input(Action::Camera(Camera::Cab))?;

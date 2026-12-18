@@ -80,13 +80,21 @@ fn device_settings(config: &Config) -> openbve_rhi::GraphicsSettings {
     }
 }
 
-fn scene_settings(config: &Config) -> (assets::ViewingDistance, u32) {
+fn scene_settings(
+    config: &Config,
+    reconstruction: openbve_rhi::Reconstruction,
+) -> (assets::ViewingDistance, u32) {
     let viewing = config
         .get("quality", "viewingDistance")
         .or_else(|| config.get("display", "viewingDistance"))
         .and_then(|s| s.parse().ok())
         .map(assets::ViewingDistance::new)
         .unwrap_or_default();
+    // Coverage lanes repeat the entire compute raster and bypass early Z.
+    // DLAA and other vendor reconstructions already supply temporal AA.
+    if reconstruction != openbve_rhi::Reconstruction::Native {
+        return (viewing, 1);
+    }
     let samples = match config
         .get("quality", "antiAliasingLevel")
         .and_then(|v| v.parse::<u32>().ok())
@@ -107,18 +115,42 @@ fn classic_graphics_settings_drive_device_and_scene() {
     let prefs = device_settings(&config);
     assert!(!prefs.vsync);
     assert_eq!(prefs.anisotropy, 8);
-    let (viewing, samples) = scene_settings(&config);
+    let (viewing, samples) = scene_settings(&config, openbve_rhi::Reconstruction::Native);
     assert_eq!((viewing.metres(), samples), (1600., 8));
     let defaults = Config::default();
     assert!(device_settings(&defaults).vsync);
     assert_eq!(device_settings(&defaults).anisotropy, 16);
-    assert_eq!(scene_settings(&defaults).0.metres(), 600.);
-    assert_eq!(scene_settings(&defaults).1, 1);
+    assert_eq!(
+        scene_settings(&defaults, openbve_rhi::Reconstruction::Native)
+            .0
+            .metres(),
+        600.
+    );
+    assert_eq!(
+        scene_settings(&defaults, openbve_rhi::Reconstruction::Native).1,
+        1
+    );
     let legacy = Config::parse(
         "[display]\nviewingDistance = 40\n[quality]\ninterpolation = AnisotropicFiltering\nanisotropicFilteringLevel = 0",
     );
-    assert_eq!(scene_settings(&legacy).0.metres(), 200.);
+    assert_eq!(
+        scene_settings(&legacy, openbve_rhi::Reconstruction::Native)
+            .0
+            .metres(),
+        200.
+    );
     assert_eq!(device_settings(&legacy).anisotropy, 16);
+}
+
+#[test]
+fn vendor_aa_avoids_stacking_full_raster_passes() {
+    use openbve_rhi::Reconstruction::*;
+    let config = Config::parse("[quality]\nantiAliasingLevel = 10\nviewingDistance = 3200");
+    for mode in [Dlss, Dlaa, DlssRR, DlaaRR, Fsr3, FsrNative] {
+        let (distance, lanes) = scene_settings(&config, mode);
+        assert_eq!((distance.metres(), lanes), (3200., 1));
+    }
+    assert_eq!(scene_settings(&config, Native).1, 8);
 }
 
 fn run<D: AccelerationDevice + desktop::DesktopDevice>(
@@ -214,7 +246,8 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         return Ok(Next::Exit);
     }
     let config = ui::options()?;
-    let (viewing, samples) = scene_settings(&config);
+    let temporal = opts.temporal()?;
+    let (viewing, samples) = scene_settings(&config, temporal.reconstruction);
     renderer.set_coverage_samples(samples)?;
     eprintln!(
         "Viewing distance {} m, coverage samples {samples}",
@@ -340,7 +373,6 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         resolution
     };
     renderer.set_shadow_resolution(resolution)?;
-    let temporal = opts.temporal()?;
     renderer.set_ray_reconstruction(temporal.ray_reconstruction())?;
     let mut label = format!("{backend:?} {:?} {graphics}", renderer.path());
     if opts.rt == openbve_render::lighting::RtMode::Path {

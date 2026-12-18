@@ -21,6 +21,7 @@ pub use instruments::Instruments;
 mod environment;
 mod placements;
 mod signals;
+mod traffic;
 pub const PAGE_MARGIN: f64 = 250.;
 /// LibRender2/Shadows/Shadows.cs reserves 150 m for overhanging casters.
 const CASTER_MARGIN: f64 = 150.;
@@ -66,6 +67,7 @@ use std::{
 
 #[derive(Default)]
 pub struct Assets {
+    traffic: Vec<traffic::Service>,
     viewing: ViewingDistance,
     background: Vec<Part>,
     cab: Vec<Instance>,
@@ -548,6 +550,7 @@ impl Assets {
         let objects = route_objects(folder);
         let vfs = AssetVfs::new(objects.as_deref().unwrap_or(folder))?;
         placements::populate(self, atlas, r, &vfs, center)?;
+        self.load_traffic(atlas, r, center);
         self.background =
             background::load(&mut self.textures, atlas, r, &vfs, center, self.viewing)?;
         self.objects = Some(vfs);
@@ -642,61 +645,95 @@ impl Assets {
         pinned.dedup();
         pinned
     }
-    /// Prioritize fine print only on the current train and loaded station page.
-    /// The resident allocator can drop this tier before it drops cab instruments.
-    pub fn detail_images(&self) -> Vec<ImageId> {
-        let mut ids = Vec::new();
-        for (key, id) in &self.textures.ids {
-            let Some(id) = id else { continue };
-            let path = key.path.to_lowercase().replace('\\', "/");
-            let name = path.rsplit('/').next().unwrap_or_default();
-            let train = path.contains("/train/")
-                || path.contains("/exterior/")
-                || path.contains("/interior/");
-            let print = [
-                "door", "sign", "poster", "sticker", "decal", "advert", "warning", "notice",
-                "label", "display", "drm", "月台", "廣告", "標誌",
-            ]
-            .iter()
-            .any(|s| name.contains(s));
-            // Numbered stickers often share a folder with the door bar or map.
-            // Keep their base level without pinning distant apartment windows.
-            let panel = path.contains("/bar/")
-                && self
-                    .textures
-                    .images
-                    .get(id.0)
-                    .is_some_and(|im| im.width.max(im.height) <= 4096);
-            let station = path.contains("/station/") || path.contains("/platform/");
-            if print
-                || ((station || train) && ["map", "route", "exit"].iter().any(|s| name.contains(s)))
-                || (train
-                    && (panel
-                        || name.contains("window")
-                        || key.key.is_some()
-                        || key.mask.is_some()
-                        || name.contains("ground")
-                        || name.contains("seat")))
+    /// Use the material references of all nearby geometry, independent of
+    /// asset names and folders. A texture shared with a far instance gets
+    /// the closest instance's priority. Include the distance the player
+    /// can travel until the next page takes over.
+    pub fn detail_images(&self, route: &Route, center: f64) -> Vec<ImageId> {
+        let mut detail = vec![false; self.textures.images.len()];
+        let mut mark = |model: &Model| {
+            // Large animated banks hold mutually exclusive variants. Keep
+            // their active station artwork separately below.
+            use openbve_formats::script::{Instruction, Variable};
+            if model
+                .declaration
+                .as_ref()
+                .and_then(|d| d.state_function.as_ref())
+                .is_some_and(|program| {
+                    program
+                        .instructions()
+                        .contains(&Instruction::Query(Variable::TrainDestination))
+                })
             {
-                let priority = if (train && (name.contains("door") || panel))
-                    || ["poster", "sticker", "decal", "warning"]
-                        .iter()
-                        .any(|s| name.contains(s))
-                {
-                    0
-                } else if print || name.contains("map") {
-                    1
-                } else {
-                    2
-                };
-                ids.push((priority, *id));
+                return;
+            }
+            for part in model.states.iter().flatten() {
+                let m = part.material;
+                for id in [m.day, m.night, m.texture_override].into_iter().flatten() {
+                    if let Some(flag) = detail.get_mut(id.0) {
+                        *flag = true
+                    }
+                }
+            }
+        };
+        // Preserve close geometry at the page centre and at each stop
+        // reachable before the next normal handover, even on long pages.
+        let radius = page_reserve(self.viewing.metres());
+        let stops: Vec<_> = route
+            .stations
+            .iter()
+            .filter_map(|s| {
+                let z = s.position.0;
+                ((z - center).abs() <= radius + PAGE_MARGIN).then_some(z)
+            })
+            .collect();
+        for ((_, _, path), [lo, hi]) in self.scenery.iter().zip(&self.spans) {
+            let near = |z: f64| (lo - z).max(z - hi) <= PAGE_MARGIN;
+            if (near(center) || stops.iter().copied().any(near))
+                && let Some(models) = self.models.get(path)
+            {
+                for m in models {
+                    mark(m)
+                }
             }
         }
-        ids.sort_unstable_by_key(|(priority, id)| (*priority, id.0));
-        let mut seen = std::collections::HashSet::new();
-        ids.into_iter()
-            .map(|(_, id)| id)
-            .filter(|id| seen.insert(id.0))
+        for (path, _) in self.cars.iter().flatten() {
+            if let Some(models) = self.models.get(path) {
+                for m in models {
+                    mark(m)
+                }
+            }
+        }
+        self.mark_traffic(route, center, &mut mark);
+        let next = route.stations.partition_point(|s| s.position.0 <= center);
+        let stations: Vec<_> = route
+            .stations
+            .iter()
+            .skip(next.saturating_sub(1))
+            .take(2)
+            .map(|s| s.name.trim().to_lowercase())
+            .filter(|s| s.chars().count() >= 2)
+            .collect();
+        for (key, id) in &self.textures.ids {
+            let Some(id) = id else { continue };
+            let Some(flag) = detail.get_mut(id.0) else {
+                continue;
+            };
+            if *flag {
+                continue;
+            }
+            let path = key.path.to_lowercase();
+            let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+            if stations.iter().any(|s| {
+                name.starts_with(s) || name.strip_prefix("to").is_some_and(|n| n.starts_with(s))
+            }) {
+                *flag = true
+            }
+        }
+        detail
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, keep)| keep.then_some(ImageId(i)))
             .collect()
     }
     pub fn prewarm_keys(&self) -> Vec<openbve_render::lighting::BlasKey> {
@@ -721,6 +758,7 @@ impl Assets {
                 .collect::<Vec<_>>()
         };
         Playback {
+            traffic: std::mem::take(&mut self.traffic),
             sources: std::mem::take(&mut self.textures.sources),
             paths: self
                 .textures
@@ -924,6 +962,7 @@ pub struct CabGlyph {
     pub angle_x: f64,
 }
 pub struct Playback {
+    traffic: Vec<traffic::Service>,
     pub sources: HashMap<u32, Arc<Path>>,
     pub paths: HashMap<usize, String>,
     pub residency: Vec<openbve_render::Residency>,
@@ -955,6 +994,7 @@ impl Playback {
             }
         }
         resume(&mut self.cab, &mut previous.cab);
+        self.continue_traffic(previous);
         for (new, old) in self.cars.iter_mut().zip(&mut previous.cars) {
             if let (Some((_, current)), Some((_, prior))) = (new, old) {
                 resume(current, prior);
@@ -1691,6 +1731,41 @@ mod tests {
         assert_eq!(darkness(light), 0.5);
         light.directional = Some([161; 3]);
         assert_eq!(darkness(light), 0.);
+    }
+
+    #[test]
+    fn residency_uses_placement_and_stops_even_for_anonymous_materials() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        for i in 1..=3 {
+            image::save_buffer(
+                dir.path().join(format!("{i}.png")),
+                &[0, 120, 240],
+                1,
+                1,
+                image::ColorType::Rgb8,
+            )?;
+            std::fs::write(
+                dir.path().join(format!("{i}.csv")),
+                format!("CreateMeshBuilder\nCube,1,1,1\nLoadTexture,{i}.png"),
+            )?;
+        }
+        let path = dir.path().join("route.csv");
+        let r = openbve_formats::route::parse_route(
+            &path,
+            "Structure.FreeObj(1) 1.csv\nStructure.FreeObj(2) 2.csv\nStructure.FreeObj(3) 3.csv\nWith Track\n0,.Pitch 0\n30,.FreeObj 0;1\n700,.Sta XYZ,.FreeObj 0;2\n1600,.FreeObj 0;3\n2000,.Pitch 0",
+            1,
+        )?;
+        let mut assets = Assets::with_viewing(ViewingDistance::new(1600));
+        assets.load_route(&mut MeshAtlas::default(), &r, &path, 0.)?;
+        let detail = assets.detail_images(&r, 0.);
+        assert_eq!(assets.textures.images.len(), 3);
+        for (key, id) in &assets.textures.ids {
+            assert_eq!(
+                detail.contains(&id.context("missing image")?),
+                !key.path.ends_with("3.png")
+            );
+        }
+        Ok(())
     }
 
     #[test]

@@ -303,7 +303,10 @@ pub fn default_texture_budget(vram_bytes: u64) -> u64 {
     if vram_bytes == 0 {
         512 << 20
     } else {
-        (vram_bytes / 3).clamp(64 << 20, 6 << 30)
+        // Scale the paired-page allowance from 4 GiB at 12 GiB VRAM to
+        // 8 GiB at 16 GiB, leaving at least half the card for other allocations.
+        let surplus = vram_bytes.saturating_sub(12 << 30);
+        (vram_bytes / 3 + (2 * surplus.min(4 << 30)).div_ceil(3)).clamp(64 << 20, 8 << 30)
     }
 }
 
@@ -676,32 +679,27 @@ fn prepare_ranked(
         .filter(|im| im.width >= 16 && im.height >= 16)
         .count() as u64
         * 1024;
-    let allocate = |limit: u64, keep: &[bool]| {
+    let mut priority = vec![false; images.len()];
+    for &ImageId(id) in detail {
+        *priority.get_mut(id).ok_or(Invalid("detail image index"))? = true;
+    }
+    let allocate = |limit: u64| {
         let available = limit.saturating_sub(mask_bytes);
         if tile_bytes <= limit / 128
-            && let Ok(layout) =
-                groups::allocate_arrays(&extents, available.saturating_sub(tile_bytes), keep)
+            && let Ok(layout) = groups::allocate_ranked(
+                &extents,
+                available.saturating_sub(tile_bytes),
+                &keep,
+                &priority,
+            )
         {
             return Ok((layout, true));
         }
-        groups::allocate_arrays(&extents, available, keep).map(|layout| (layout, false))
+        groups::allocate_ranked(&extents, available, &keep, &priority).map(|layout| (layout, false))
     };
-    // Moving sessions reserve half of the budget for the incoming page.
-    // Retain the highest-priority decals that fit instead of discarding
-    // every poster when a single large atlas exceeds the page allowance.
-    let mut count = detail.len();
-    let ((mut arrays, assignments), tiles) = loop {
-        let mut preferred = keep.clone();
-        for &ImageId(id) in &detail[..count] {
-            *preferred.get_mut(id).ok_or(Invalid("detail image index"))? = true;
-        }
-        match allocate(target, &preferred) {
-            Err(crate::RenderError::MaterialBudget { .. }) if count > 0 => count /= 2,
-            Err(crate::RenderError::MaterialBudget { .. }) if target < budget => {
-                break allocate(budget, &keep)?;
-            }
-            result => break result?,
-        }
+    let ((mut arrays, assignments), tiles) = match allocate(target) {
+        Err(crate::RenderError::MaterialBudget { .. }) if target < budget => allocate(budget)?,
+        result => result?,
     };
     let mut metadata = Vec::with_capacity(images.len());
     let mut masks = Vec::new();
@@ -907,6 +905,15 @@ fn expand(image: RawImageRgba8, width: u32, height: u32) -> RawImageRgba8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn automatic_texture_pool_leaves_space_for_both_pages() {
+        assert_eq!(default_texture_budget(0), 512 << 20);
+        assert_eq!(default_texture_budget(6 << 30), 2 << 30);
+        assert_eq!(default_texture_budget(12 << 30), 4 << 30);
+        assert_eq!(default_texture_budget(16 << 30), 8 << 30);
+        assert_eq!(default_texture_budget(24 << 30), 8 << 30);
+    }
+
     #[test]
     fn prefer_print_until_the_page_budget_is_exhausted() -> Result<()> {
         let sheet = RawImageRgba8 {

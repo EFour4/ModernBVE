@@ -5,7 +5,10 @@ use super::{
 };
 use crate::{FormatError, encoding::read_text, numeric::number, vfs::combine_file};
 use roxmltree::{Document, Node};
+mod traffic;
 use std::path::Path;
+pub(super) use traffic::service;
+pub use traffic::{ScriptedService, TravelPoint};
 
 /// RouteManager2/SignalManager/SignalObject.Compatability.cs. Each signal
 /// lists the inclusive upper aspect of each state, in declaration order.

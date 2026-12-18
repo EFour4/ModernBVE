@@ -27,6 +27,7 @@ status;Status;狀態;状態
 version;Version;版本;バージョン
 provider;Provider;提供者;提供元
 file;File name;檔案名稱;ファイル名
+temporalAA;DLSS and FSR handle anti-aliasing. Extra raster samples are off.;DLSS 或 FSR 已負責反鋸齒，額外光柵取樣已關閉。;DLSS または FSR の使用中は追加のラスタサンプルを無効にします。
 missing;Requires compatible GPU and runtime;需要相容的顯示卡及執行元件;対応 GPU とランタイムが必要です
 removed;Removed by this SDK;此 SDK 已移除;この SDK では廃止
 window;Windowed;視窗模式;ウィンドウ

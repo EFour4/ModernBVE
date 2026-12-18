@@ -37,7 +37,7 @@ The adapter speaks newline-delimited JSON-RPC 2.0 over stdio. It negotiates the 
 
 | Tool | Arguments | Result |
 | --- | --- | --- |
-| `get_engine_state` | none | Route, train, track metres, ticks, pose, resolution, DPI, adapter, rendering mode, vendor features, CVars, FPS and CPU/GPU pass arrays with frame IDs |
+| `get_engine_state` | none | Route, train, track metres, ticks, pose, resolution, DPI, adapter, rendering mode, effective raster sample count (`coverage_samples`), route clock (`time_seconds`), active page services (`traffic` with rail, position, speed, car count and door fractions), vendor features, CVars, FPS and CPU/GPU pass arrays with frame IDs |
 | `tail_logs` | Optional `filter` and `count` from 1 to 2048 | Matching JSON lines from latest.log in chronological order, plus F9, audio and ATS diagnostics |
 | `capture_aov` | Optional `aov` and `path` | New PNG path, AOV, dimensions, processing stage and reconstruction flag |
 | `inspect_pixel` | Integer `x`, `y` in physical pixels from top left | Visible draw and nearest translucent layer, source mesh, material and GPU flags, textures, residency, world hit and up to six closest active lights |
@@ -57,6 +57,7 @@ The UTF-8 JSON Lines files are `logs/modernbve-YYYYMMDD-HHMMSS.log` and `logs/la
 | `jump Harbour`, `jump 999.5` | Use a station name or a track coordinate in metres. A coordinate seek preserves simulation time |
 | `pause`, `step 120` | Toggle pause or execute 1 to 1200 fixed ticks and stay paused |
 | `view cab`, `view saloon`, `view stickers`, `view 12 -6 1` | Switch camera or set cab yaw, downward pitch in degrees and zoom |
+| `view world x y z yaw pitch` | Replay a world-space eye position in metres at 45° vertical FOV. Yaw turns from +Z toward +X and positive pitch looks down, both in degrees. The exterior camera then follows the current car. |
 | `dump_frame [aov] [path]` | Save a new PNG, by default a uniquely named final view under logs. Paths with spaces take the remainder of the line |
 | `r.anisotropy 1..16` | Override static hardware filtering with bounded explicit major-axis taps for comparison |
 | `r.mip_bias -2..2`, `r.force_mip0 on|off` | Adjust the world mip bias or use resident level zero. With temporal AA the bias includes `log2(render width / output width) − 0.5`. Cab glyphs stay at base level |

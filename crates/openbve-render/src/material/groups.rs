@@ -172,6 +172,105 @@ fn fit(
     Ok(extents)
 }
 
+// Choose source mip levels *before* grouping. Otherwise padding hundreds of
+// small layers to the bounds of a few large decals can consume almost the
+// whole page, forcing even a nearby carriage wall down to 64 x 64.
+pub(super) fn allocate_ranked(
+    sizes: &[Extent],
+    budget: u64,
+    pinned: &[bool],
+    detail: &[bool],
+) -> Result<(Vec<TextureArray>, Vec<usize>)> {
+    if !detail.contains(&true) {
+        return allocate_arrays(sizes, budget, pinned);
+    }
+    if sizes.len() > ARRAYS * LAYERS || sizes.iter().flatten().any(|v| !(1..=16384).contains(v)) {
+        return Err(Invalid("texture array dimensions"));
+    }
+    // Animated route maps may contain hundreds of nearly equal-sized
+    // alternate states. They share a smaller footprint under pressure.
+    let mut counts = std::collections::HashMap::new();
+    let bucket = |s: Extent| s.map(|v| v.div_ceil(16));
+    for &size in sizes {
+        *counts.entry(bucket(size)).or_insert(0usize) += 1;
+    }
+    // Compare areas so a long strip and an equally detailed square
+    // texture keep the same number of texels. Prioritize geometry within
+    // the current page's travel range over distant and alternate states.
+    let crowded: Vec<_> = sizes
+        .iter()
+        .map(|&size| {
+            counts.get(&bucket(size)).copied().unwrap_or(0) >= 64
+                && size[0].max(size[1]) >= 2 * size[0].min(size[1])
+        })
+        .collect();
+    let mut previous = Vec::new();
+    for (near, edge) in [
+        (16384u32, 16384u32),
+        (16384, 2048),
+        (16384, 1024),
+        (16384, 768),
+        (4096, 640),
+        (3072, 512),
+        (2560, 448),
+        (2304, 416),
+        (2048, 384),
+        (2048, 288),
+        (2048, 224),
+        (2048, 160),
+        (1792, 160),
+        (1536, 160),
+        (1280, 160),
+        (1024, 128),
+        (768, 128),
+        (512, 128),
+        (384, 96),
+        (256, 64),
+    ] {
+        let desired: Vec<_> = sizes
+            .iter()
+            .enumerate()
+            .map(|(i, &s)| {
+                if pinned[i] {
+                    return s;
+                }
+                let limit = u64::from(if detail[i] {
+                    near
+                } else if crowded[i] {
+                    (edge / 4).max(32)
+                } else {
+                    edge
+                });
+                let mut e = s;
+                while u64::from(e[0]) * u64::from(e[1]) > limit * limit {
+                    e = e.map(|v| (v / 2).max(1));
+                }
+                e
+            })
+            .collect();
+        if desired == previous || desired.iter().copied().map(bytes).sum::<u64>() > budget {
+            continue;
+        }
+        let mut groups = partition(&desired);
+        if groups.len() == ARRAYS {
+            compact(&mut groups, &desired);
+        }
+        let extents: Vec<_> = groups.iter().map(|g| bounds(g, &desired)).collect();
+        let cost = extents
+            .iter()
+            .zip(&groups)
+            .map(|(&e, g)| bytes(e) * g.len() as u64)
+            .sum::<u64>();
+        if cost <= budget {
+            return allocate_layout(sizes.len(), &groups, &extents);
+        }
+        previous = desired;
+    }
+    // Very small adapters may not even fit this floor. The hard cab
+    // guarantee still applies, with the ordinary budget error on exhaustion.
+    allocate_arrays(sizes, budget, pinned)
+}
+
 pub(super) fn allocate_arrays(
     sizes: &[Extent],
     budget: u64,
@@ -227,7 +326,15 @@ pub(super) fn allocate_arrays(
             fit(sizes, &groups, budget, pinned)?
         }
     };
-    let mut assignments = vec![0; sizes.len()];
+    allocate_layout(sizes.len(), &groups, &extents)
+}
+
+fn allocate_layout(
+    count: usize,
+    groups: &[Vec<usize>],
+    extents: &[Extent],
+) -> Result<(Vec<TextureArray>, Vec<usize>)> {
+    let mut assignments = vec![0; count];
     let mut arrays = Vec::with_capacity(groups.len());
     for (index, group) in groups.iter().enumerate() {
         let extent = extents[index];
@@ -349,6 +456,24 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn a_large_animation_cannot_starve_close_print_and_small_textures() -> Result<()> {
+        let mut sizes = vec![[1280, 384]; 256];
+        sizes.extend([[2048, 2048], [2560, 800], [512, 4096], [256, 512], [96, 64]]);
+        let mut pinned = vec![false; sizes.len()];
+        pinned[256] = true;
+        let mut detail = vec![false; sizes.len()];
+        detail[257..259].fill(true);
+        let limit = 130 << 20;
+        let (arrays, ids) = super::allocate_ranked(&sizes, limit, &pinned, &detail)?;
+        let resident = |i: usize| [arrays[ids[i]].width, arrays[ids[i]].height];
+        assert!(resident(0)[0] < sizes[0][0]);
+        for (i, size) in sizes.iter().enumerate().skip(256) {
+            assert!(resident(i)[0] >= size[0] && resident(i)[1] >= size[1]);
+        }
+        assert!((0..sizes.len()).map(|id| bytes(resident(id))).sum::<u64>() <= limit);
+        Ok(())
+    }
     #[test]
     fn layer_and_sampler_limits_are_independent() -> Result<()> {
         let mut sizes = vec![[1, 1]; ARRAYS * LAYERS];

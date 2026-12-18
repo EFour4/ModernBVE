@@ -539,6 +539,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             .set_light_distance(self.sources.viewing.metres() as f32);
         let volume = self.renderer.ray_volume(camera, sun);
         let mut draws = resident.assets.scenery_in(&inputs, volume.as_ref(), z)?;
+        resident.assets.append_traffic(r, &inputs, z, &mut draws)?;
         let scenery_end = draws.len();
         draws.extend(resident.assets.background(view.eye));
         let sky_end = draws.len();

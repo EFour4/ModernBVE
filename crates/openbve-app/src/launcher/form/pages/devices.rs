@@ -142,6 +142,10 @@ $v=[Diagnostics.FileVersionInfo]::GetVersionInfo($env:MODERNBVE_DLL)
         let nv = gpu.contains("NVIDIA") || gpu.contains("RTX");
         let dlss = self.sdk.dlss && nv;
         match k {
+            "antiAliasingLevel" => !matches!(
+                o.get("quality", "upscaler"),
+                Some("dlss4" | "dlss" | "dlaa" | "dlss-rr" | "dlaa-rr" | "fsr3" | "fsr3-native")
+            ),
             "dlssPreset" => dlss && self.sdk.advanced && v != "cnn",
             "rrPreset" => self.sdk.rr && nv && self.sdk.advanced,
             "rayReconstruction" | "denoiser" if k == "rayReconstruction" || v == "rr" => {

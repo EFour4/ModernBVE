@@ -237,11 +237,12 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         let gpu = self.device.adapter_info();
         json!({"physical":i.extent,"render":c.map(|v|v.extent),"dpi":i.dpi,
             "camera":c.map(|v|json!({"world":v.eye.position.0.to_array(),"forward":v.eye.orientation.direction.to_array(),"up":v.eye.orientation.up.to_array(),"vertical_fov_deg":(2.0*(1./v.projection.y_axis.y).atan()).to_degrees()})),
+            "traffic":self.resident.as_ref().map(|r|r.assets.traffic_state()),
             "route":self.sources.route,"train":self.sources.train,"cvars":i.settings.json(),
             "adapter":gpu.name,"driver":gpu.driver,"rt":format!("{:?}",self.renderer.path()),
             "upscaler":format!("{:?}",temporal.reconstruction),"frame_generation":format!("{:?}",temporal.generation),
             "ray_reconstruction":temporal.ray_reconstruction(),"lights":i.count,
-            "native_sampler":i.settings.render.native_anisotropy,"explicit_filter":i.settings.render.anisotropy!=0})
+            "coverage_samples":i.samples,"native_sampler":i.settings.render.native_anisotropy,"explicit_filter":i.settings.render.anisotropy!=0})
     }
     pub(super) fn apply(&mut self, settings: Settings) -> Result<()> {
         use openbve_render::lighting::{LightingPath, RtMode};

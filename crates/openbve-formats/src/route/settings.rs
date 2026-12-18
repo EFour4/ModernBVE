@@ -81,6 +81,7 @@ pub struct Settings {
     /// The route-wide set uses i32::MAX, as in Route.DynamicLight.
     pub light_sets: Map<i32, Vec<LightFrame>>,
     pub scripted_trains: Vec<String>,
+    pub services: Vec<ScriptedService>,
     pub train: String,
     pub download: String,
     pub destination: i32,
@@ -212,7 +213,13 @@ impl Settings {
                     }
                 }
                 "route.initialviewpoint" => s.viewpoint = v.into(),
-                "route.tfoxml" => s.scripted_trains.push(v.into()),
+                "route.tfoxml" => {
+                    s.scripted_trains.push(v.into());
+                    match xml::service(root, objects, c) {
+                        Ok(service) => s.services.push(service),
+                        Err(e) => warnings.push(c.warning(&format!("{v}: {e}"))),
+                    }
+                }
                 "train.interval" => {
                     let mut values: Vec<_> = c
                         .args

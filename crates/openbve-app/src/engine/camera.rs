@@ -194,6 +194,37 @@ impl Engine<'_> {
         self.rig.magnify(0.65);
         Ok(())
     }
+    /// Replay an inspected eye position without moving the train. Store the
+    /// offset in car coordinates so the camera keeps following the carriage.
+    pub(super) fn inspect_view(&mut self, world: [f64; 3], yaw: f64, pitch: f64) -> Result<()> {
+        let base = crate::scene::eye(
+            &self.world,
+            self.train()?,
+            Camera::Exterior,
+            self.car,
+            self.anchor,
+            self.remainder,
+        )?;
+        let basis = base.orientation;
+        let local =
+            |v: DVec3| DVec3::new(v.dot(basis.side), v.dot(basis.up), v.dot(basis.direction));
+        let forward = glam::DQuat::from_euler(
+            glam::EulerRot::YXZ,
+            yaw.to_radians(),
+            pitch.to_radians(),
+            0.,
+        ) * DVec3::Z;
+        let ray = local(forward);
+        *self.rig.alignment(Camera::Exterior) = Motion {
+            translation: local(DVec3::from_array(world) - base.position.0),
+            yaw: ray.x.atan2(ray.z),
+            pitch: -ray.y.clamp(-1., 1.).asin(),
+            ..Motion::default()
+        };
+        self.rig.transition = None;
+        self.rig.zoom = 1.;
+        Ok(())
+    }
     pub fn offset_cab(&mut self, metres: f64) {
         self.rig.alignment(Camera::Cab).translation.z = metres;
     }

@@ -47,6 +47,7 @@ pub struct Inputs<'a> {
     pub(super) destination: i32,
     pub(super) length: f64,
     pub(super) doors: [f64; 2],
+    pub(super) traffic_target: [bool; 2],
 }
 
 impl ScriptHost for Inputs<'_> {
@@ -153,12 +154,14 @@ impl ScriptHost for Inputs<'_> {
             RightDoors | RightDoorsIndex => self.doors[1],
             // FunctionScripts.cs:794-850 reads the commanded end state
             // separately from the current door animation fraction.
-            LeftDoorsTarget | LeftDoorsTargetIndex => {
-                f64::from(self.train.is_some_and(|t| t.doors.target()[0]))
-            }
-            RightDoorsTarget | RightDoorsTargetIndex => {
-                f64::from(self.train.is_some_and(|t| t.doors.target()[1]))
-            }
+            LeftDoorsTarget | LeftDoorsTargetIndex => f64::from(
+                self.train
+                    .map_or(self.traffic_target[0], |t| t.doors.target()[0]),
+            ),
+            RightDoorsTarget | RightDoorsTargetIndex => f64::from(
+                self.train
+                    .map_or(self.traffic_target[1], |t| t.doors.target()[1]),
+            ),
             LeftDoorButton => f64::from(self.train.is_some_and(|t| t.doors.buttons[0])),
             RightDoorButton => f64::from(self.train.is_some_and(|t| t.doors.buttons[1])),
             PlayerTrain => f64::from(!self.detached),
@@ -249,6 +252,7 @@ impl<'a> Inputs<'a> {
                 .destination(view.id)
                 .unwrap_or(r.settings.destination),
             length: train.length(),
+            traffic_target: [false; 2],
             doors: train
                 .render(driver, view.alpha)
                 .map_or_else(|| train.doors.fraction(), |s| s.doors),
