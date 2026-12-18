@@ -42,11 +42,8 @@ uint4 trace(RaytracingAccelerationStructure scene, float4 a, float4 b, uint flag
         ray.TMax = b.w;
         RayQuery<RAY_FLAG_NONE> query;
         query.TraceRayInline(scene, flags, 255, ray);
-        uint candidates=0;
+        // No traversal-order-dependent budget for rejected alpha texels.
         while (query.Proceed()) {
-            // Bound alpha traversal on overlapping leaf cards. Keep the
-            // closest confirmed hit if all 32 candidate tests are spent.
-            if (++candidates>32) {query.Abort();break;}
             if (query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE &&
                 covered(query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics())) {
                 query.CommitNonOpaqueTriangleHit();
@@ -140,7 +137,7 @@ void lighting(RaytracingAccelerationStructure scene,uint pixel,uint dst) {
     const uint miss=0xffffffffu;
     if (!word(frame(6)+pixel)) return;
     uint light=frame(16), g=word(light+1)+8*pixel;
-    if (word(g+3)==7u) return; // Interior uses its own lighting, no world rays.
+    if ((word(g+3)&255u)==7u) return; // Interior uses its own lighting, no world rays.
     // The sky and fully emissive pixels have no diffuse response. Keep
     // tracing black glossy surfaces, which can still reflect their surroundings.
     float rough=asfloat(word(g+7));
@@ -148,13 +145,19 @@ void lighting(RaytracingAccelerationStructure scene,uint pixel,uint dst) {
     bool path=word(light+22)!=0;
     uint seed=(pixel*16+word(light+11))*(path?18:6);
     float3 pos=load3f(g), n=load3f(g+4), sun=load3f(light+2);
-    // Allow for FP32 transform and interpolation error on distant,
-    // grazing concrete faces without detaching nearby contact shadows.
-    float3 p=pos+n*max(0.0005,0.000008*length(pos));
+    // Match unpack4x8snorm in trace.wgsl, including signed byte extension.
+    int3 packedFace=int3(word(g+3)<<16,word(g+3)<<8,word(g+3));
+    float3 face=float3(packedFace>>24)/127.;
+    float scale=min(0.002,0.000004*length(pos));
+    float3 p=pos+(dot(face,n)<0.?-face:face)*(0.00225+scale);
     uint center=miss, soft=miss;
     if (dot(n,sun)>0.) {
-        center=shadow(scene,p,sun);
-        soft=shadow(scene,p,normalize(sun+0.00465*disk(sun,seed)));
+        float cosine=dot(face,sun);
+        float grazing=1.-saturate(abs(cosine));
+        float3 origin=pos+(cosine<0.?-face:face)*(0.00225+scale+0.00075*grazing);
+        float4 ray=float4(origin,0.0001+scale+0.0005*grazing);
+        center=trace(scene,ray,float4(sun,1000.),RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH).x;
+        soft=trace(scene,ray,float4(normalize(sun+0.00465*disk(sun,seed)),1000.),RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH).x;
     }
     data.Store2(dst,uint2(center,soft));
     float3 xy=disk(n,seed+2);

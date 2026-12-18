@@ -27,7 +27,7 @@ fn check<D: AccelerationDevice>(device: openbve_rhi::Result<D>, name: &str) -> R
     };
     let info = device.adapter_info();
     eprintln!("{name} {info:?}");
-    if device.capabilities().ray_tracing != RayTracingTier::InlineRayQuery {
+    if name != "dx11" && device.capabilities().ray_tracing != RayTracingTier::InlineRayQuery {
         ensure!(!require, "inline ray queries required");
         return Ok(());
     }
@@ -41,13 +41,21 @@ fn check<D: AccelerationDevice>(device: openbve_rhi::Result<D>, name: &str) -> R
             })
             .to_vec(),
         indices: vec![0, 1, 2, 2, 3, 0],
+        batches: vec![openbve_formats::MaterialBatch {
+            first_index: 0,
+            index_count: 6,
+            double_sided: true,
+            material: Material::default(),
+        }],
         ..Default::default()
     };
     let mut atlas = MeshAtlas::default();
     let batches = atlas.insert(&mesh)?;
+    assert!(batches[0].double_sided);
     let meshlet = &batches[0].lods[0].meshlets[0];
     let mut page = RoutePage::upload_owned(&device, atlas)?;
-    let mut renderer = LitRenderer::new(&device, RtMode::On)?;
+    let inline = name != "dx11";
+    let mut renderer = LitRenderer::new(&device, if inline { RtMode::On } else { RtMode::Off })?;
     let mut image = RawImageRgba8 {
         width: 8,
         height: 8,
@@ -81,10 +89,14 @@ fn check<D: AccelerationDevice>(device: openbve_rhi::Result<D>, name: &str) -> R
         BlasKey::new(meshlet, None),
         BlasKey::new(meshlet, Some(state)),
     ];
-    assert!(!upload.prewarm(&device, &mut page, &mut keys, 1)?);
-    assert!(upload.prewarm(&device, &mut page, &mut keys, 1)?);
+    if inline {
+        assert!(!upload.prewarm(&device, &mut page, &mut keys, 1)?);
+        assert!(upload.prewarm(&device, &mut page, &mut keys, 1)?);
+    }
     renderer.install_textures(upload)?;
-    assert_eq!(page.resident_blas(), 2);
+    if inline {
+        assert_eq!(page.resident_blas(), 2);
+    }
     let camera = Camera {
         eye: pose(0.),
         projection: orthographic_lh(-1., 1., -1., 1., 0., 4., DepthMode::ReverseZ)?,
@@ -145,11 +157,13 @@ fn check<D: AccelerationDevice>(device: openbve_rhi::Result<D>, name: &str) -> R
                     sample(u.floor() as i32 + 2 * step),
                     sample(v.floor() as i32 - step),
                 );
-                assert_eq!(
-                    words[start + 6 * slot],
-                    if blocked { 1 } else { u32::MAX },
-                    "{name} at {x},{y} step {step} wrap {wrap}"
-                );
+                if inline {
+                    assert_eq!(
+                        words[start + 6 * slot],
+                        if blocked { 1 } else { u32::MAX },
+                        "{name} at {x},{y} step {step} wrap {wrap}"
+                    );
+                }
                 if x % 16 == 8 && y % 16 == 8 {
                     assert_eq!(
                         image.rgba[slot],
@@ -163,6 +177,61 @@ fn check<D: AccelerationDevice>(device: openbve_rhi::Result<D>, name: &str) -> R
             }
         }
         strip.extend_from_slice(image.rgba.as_flattened());
+    }
+    // 48 overlapping leaf cards in front of an offset, reversed Face2
+    // canopy. A fixed number of transparent candidate tests can miss the
+    // canopy, or incorrectly close a hole that passes through all layers.
+    state.wrap = [true; 2];
+    state.texture_shift = [0.; 2];
+    state.cull_back_face = false;
+    let mut draws = vec![wall];
+    for layer in 0..48 {
+        draws.push(Draw {
+            placement: Placement::Caster(pose(-0.1 - layer as f64 * 0.02)),
+            material: Some(state),
+            ..wall
+        });
+    }
+    let mut reverse = pose(-1.3);
+    reverse.orientation.side *= -1.;
+    reverse.orientation.direction *= -1.;
+    draws.push(Draw {
+        placement: Placement::Caster(reverse),
+        material: Some(state),
+        ..wall
+    });
+    for reversed in [false, true] {
+        if reversed {
+            draws[1..].reverse();
+        }
+        let mut adjacent_atlas = MeshAtlas::default();
+        adjacent_atlas.insert(&mesh)?;
+        let mut adjacent = RoutePage::upload(&device, &adjacent_atlas)?;
+        let frame = renderer.render(
+            &device,
+            camera,
+            &mut adjacent,
+            Scene {
+                draws: &draws,
+                runs: &[],
+                mips: &[],
+                roughness: &[],
+                sun: Vec3::NEG_Z,
+                probes: &[],
+            },
+        )?;
+        let current = frame.read(&device)?.current;
+        for y in 0..8 {
+            for x in 0..8 {
+                let shadow = bar(x, y) || bar(7 - x, y);
+                let red = current[(16 * y + 8) * 128 + 16 * x + 8][0];
+                assert_eq!(
+                    red < 125,
+                    shadow,
+                    "{name} leaked or filled leaf at {x},{y}, {red}"
+                );
+            }
+        }
     }
     if let Some(folder) = std::env::var_os("OPENBVE_RT_GOLDENS") {
         let path = std::path::PathBuf::from(folder);
@@ -191,5 +260,14 @@ fn dx12_cutout() -> Result<()> {
     check(
         openbve_rhi::dx12::Dx12Device::new_with_validation(AdapterPreference::HardwareIndex(0)),
         "dx12",
+    )
+}
+
+#[cfg(windows)]
+#[test]
+fn dx11_cutout() -> Result<()> {
+    check(
+        openbve_rhi::dx11::Dx11Device::new(AdapterPreference::Warp),
+        "dx11",
     )
 }

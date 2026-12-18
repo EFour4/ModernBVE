@@ -276,7 +276,29 @@ impl<'a> Inputs<'a> {
         }
     }
 
-    pub(super) fn at(&self, z: f64, pose: Pose) -> Self {
+    pub(crate) fn for_sound(
+        train: &'a Train,
+        camera: DVec3,
+        time: f64,
+        panel: Option<&'a [i32]>,
+        controls: openbve_sim::Controls,
+    ) -> Self {
+        Self {
+            train: Some(train),
+            camera,
+            panel,
+            controls,
+            time,
+            speed: train.speed(),
+            acceleration: train.acceleration(),
+            cars: train.cars().len(),
+            position: train.position(),
+            length: train.length(),
+            doors: train.doors.fraction(),
+            ..Default::default()
+        }
+    }
+    pub(crate) fn at(&self, z: f64, pose: Pose) -> Self {
         Self {
             distance: z - z.clamp(self.position - self.length, self.position),
             camera: self.camera - pose.position.0,

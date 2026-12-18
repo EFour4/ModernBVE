@@ -93,6 +93,7 @@ pub struct Train {
     power: brakes::NotchedHandle,
     pub doors: Doors,
     station: StationState,
+    boarding_departure: f64,
     next_station: usize,
 }
 
@@ -147,6 +148,7 @@ impl Train {
             power: Default::default(),
             doors: Default::default(),
             station: StationState::Approaching,
+            boarding_departure: 0.,
             next_station: 0,
         })
     }
@@ -226,6 +228,14 @@ impl Train {
     pub fn set_inverter(&mut self, drive: Option<Inverter>) {
         for car in self.cars.iter_mut().filter(|c| c.spec.motor) {
             car.inverter = drive.clone();
+        }
+    }
+    /// Station.cs keeps the departure countdown even when a terminal
+    /// prevents automatic departure. The clock is fixed on door opening.
+    pub fn boarding_clock(&self) -> Option<(usize, f64)> {
+        match self.station {
+            StationState::Boarding { station, .. } => Some((station, self.boarding_departure)),
+            _ => None,
         }
     }
     pub fn station(&self) -> StationState {

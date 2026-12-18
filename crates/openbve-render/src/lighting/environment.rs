@@ -78,7 +78,7 @@ impl Environment {
             }
             let pose = match d.placement {
                 Placement::Fixed(p) | Placement::Moving { current: p, .. } => p,
-                Placement::Spline(_) => continue,
+                Placement::Caster(_) | Placement::Spline(_) => continue,
             };
             let mesh = d.meshlet;
             let extent = mesh.max - mesh.min;

@@ -84,6 +84,7 @@ impl World<'_> {
             power: Default::default(),
             doors: train.doors.clone(),
             station: StationState::Approaching,
+            boarding_departure: 0.,
             next_station: train.next_station,
         };
         train.rebase(old_driver.checked_sub(first));

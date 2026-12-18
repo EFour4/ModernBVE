@@ -390,8 +390,12 @@ impl<D: AccelerationDevice> LitRenderer<D> {
                 }
                 let mut range = Range::new(draw.meshlet);
                 range.2 = matches!(surface, Surface::Cutout);
-                let (Some(blas), Placement::Fixed(p) | Placement::Moving { current: p, .. }) =
-                    (page.fixed.get(&range), draw.placement)
+                let (
+                    Some(blas),
+                    Placement::Fixed(p)
+                    | Placement::Caster(p)
+                    | Placement::Moving { current: p, .. },
+                ) = (page.fixed.get(&range), draw.placement)
                 else {
                     complete = false;
                     break;
@@ -437,8 +441,9 @@ impl<D: AccelerationDevice> LitRenderer<D> {
                 }
                 placement => {
                     page.stream(device, range)?;
-                    let model = if let Placement::Fixed(p) | Placement::Moving { current: p, .. } =
-                        placement
+                    let model = if let Placement::Fixed(p)
+                    | Placement::Caster(p)
+                    | Placement::Moving { current: p, .. } = placement
                     {
                         origin.model_matrix(p.position, p.orientation)
                     } else if let Placement::Spline(i) = placement {

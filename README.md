@@ -91,7 +91,7 @@ Select **Options → Quality → Graphics mode** or supply one of these switches
 
 | Mode | Command | Effect |
 | --- | --- | --- |
-| Classic | `--graphics classic` | Uses the route's ambient and directional colours and original day/night textures. Bypasses modern shadows, material inference, reflections and exposure. |
+| Classic | `--graphics classic` | Uses the route's ambient and directional colours, original day/night textures and cascaded sun shadows. Bypasses material inference, reflections and exposure. |
 | Enhanced | `--graphics enhanced` | Raster shadows, contact shading, screen-space reflections, material highlights, local lights and exposure on all three backends. |
 | Ray Traced | `--graphics ray-traced` | Adds hardware visibility and indirect and glossy rays on DX12 or Vulkan. Add `--rt path` for experimental multi-bounce lighting. |
 

@@ -38,10 +38,9 @@ fn trace(a:vec4f,b:vec4f,flags:u32)->vec4u {
     if a.w>=0. && b.w>a.w && b.w<=1e30 && all(abs(a.xyz)<=vec3f(1e30)) && all(abs(b.xyz)<=vec3f(1e30)) {
         var query:ray_query;
         rayQueryInitialize(&query,scene,RayDesc(flags,255u,a.w,b.w,a.xyz,b.xyz));
-        var candidates=0u;
+        // Reject transparent texels until a real intersection or BVH
+        // exhaustion. First-hit sun queries terminate on acceptance only.
         while rayQueryProceed(&query) {
-            candidates+=1u;
-            if candidates>32u {rayQueryTerminate(&query);break;}
             let candidate=rayQueryGetCandidateIntersection(&query);
             if candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE &&
                 covered(candidate.instance_custom_data,candidate.primitive_index,candidate.barycentrics){
@@ -146,7 +145,7 @@ fn lighting(pixel:u32,dst:u32) {
     if data[frame(6)+pixel]==0u {return;}
     let light=frame(16);
     let g=data[light+1]+8*pixel;
-    if data[g+3]==7u {return;} // Interior uses its own lighting, no world rays.
+    if (data[g+3]&255u)==7u {return;} // Interior uses its own lighting, no world rays.
     let rough=bitcast<f32>(data[g+7]);
     if (data[frame(4)+pixel]&0xffffffu)==0u && rough>=0.45 {return;}
     let path=data[light+22]!=0u;
@@ -154,12 +153,20 @@ fn lighting(pixel:u32,dst:u32) {
     let pos=load3f(g);
     let n=load3f(g+4);
     let sun=load3f(light+2);
-    let p=pos+n*max(0.0005,0.000008*length(pos));
+    let face=unpack4x8snorm(data[g+3]>>8u).xyz;
+    let scale=min(0.002,0.000004*length(pos));
+    let p=pos+select(face,-face,dot(face,n)<0.)*(0.00225+scale);
     var center=miss;
     var soft=miss;
     if dot(n,sun)>0. {
-        center=shadow(p,sun);
-        soft=shadow(p,normalize(sun+0.00465*disk(sun,seed)));
+        // A two-sided sheet can be wound either way. Bias into the
+        // light-facing half-space, independently of its painted normals.
+        let cosine=dot(face,sun);
+        let grazing=1.-saturate(abs(cosine));
+        let origin=pos+select(face,-face,cosine<0.)*(0.00225+scale+0.00075*grazing);
+        let ray=vec4f(origin,0.0001+scale+0.0005*grazing);
+        center=trace(ray,vec4f(sun,1000.),4u).x;
+        soft=trace(ray,vec4f(normalize(sun+0.00465*disk(sun,seed)),1000.),4u).x;
     }
     data[dst]=center;
     data[dst+1]=soft;

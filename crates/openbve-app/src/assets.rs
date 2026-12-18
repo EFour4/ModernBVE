@@ -22,6 +22,8 @@ mod environment;
 mod placements;
 mod signals;
 pub const PAGE_MARGIN: f64 = 250.;
+/// LibRender2/Shadows/Shadows.cs reserves 150 m for overhanging casters.
+const CASTER_MARGIN: f64 = 150.;
 
 pub fn page_reserve(viewing: f64) -> f64 {
     PAGE_MARGIN + viewing * 0.5
@@ -116,6 +118,7 @@ impl LoadReport {
 
 #[derive(Default)]
 struct Textures {
+    speakers: HashMap<PathBuf, Vec<Arc<crate::sound::world::Speaker>>>,
     legacy_lighting: bool,
     report: LoadReport,
     missing_states: std::collections::BTreeMap<(PathBuf, String), Vec<usize>>,
@@ -350,6 +353,14 @@ impl Textures {
         }
         let collection = load_animated(path, None)?;
 
+        if !collection.sounds.is_empty() {
+            let speakers = collection
+                .sounds
+                .iter()
+                .map(|s| Arc::new(crate::sound::world::Speaker::decode(s, &mut self.report)))
+                .collect();
+            self.speakers.insert(path.to_owned(), speakers);
+        }
         for warning in collection.warnings {
             if warning.message.starts_with("state ") && warning.message.ends_with(": missing asset")
             {
@@ -449,6 +460,7 @@ impl Assets {
                 }
             })
             .is_empty()
+            || self.textures.speakers.contains_key(path)
     }
     pub fn load_cab(&mut self, atlas: &mut MeshAtlas, path: &Path, live_panel: bool) -> Result<()> {
         self.cab = cab::load(&mut self.textures, atlas, path, live_panel)?;
@@ -640,6 +652,21 @@ impl Assets {
                 .collect::<Vec<_>>()
         };
         Playback {
+            speakers: self
+                .scenery
+                .iter()
+                .flat_map(|(z, pose, path)| {
+                    self.textures
+                        .speakers
+                        .get(path)
+                        .into_iter()
+                        .flatten()
+                        .enumerate()
+                        .map(|(i, speaker)| {
+                            crate::sound::world::Placement::new(*z, *pose, path, i, speaker)
+                        })
+                })
+                .collect(),
             draw_capacity: Default::default(),
             viewing: self.viewing,
             report: std::mem::take(&mut self.textures.report),
@@ -765,6 +792,7 @@ impl Instance {
         };
         let placement = match placement {
             Placement::Fixed(p) => Placement::Fixed(translate(p, frame)),
+            Placement::Caster(p) => Placement::Caster(translate(p, frame)),
             Placement::Moving { current, previous } => Placement::Moving {
                 current: translate(current, frame),
                 // The moving car transform is only part of the velocity.
@@ -775,7 +803,9 @@ impl Instance {
             other => other,
         };
         let visible = match (volume, placement) {
-            (Some(volume), Placement::Fixed(pose)) => Some(volume.for_model(pose)),
+            (Some(volume), Placement::Fixed(pose) | Placement::Caster(pose)) => {
+                Some(volume.for_model(pose))
+            }
             _ => None,
         };
         for part in parts {
@@ -816,6 +846,7 @@ pub struct CabGlyph {
     pub angle_x: f64,
 }
 pub struct Playback {
+    pub(crate) speakers: Arc<[crate::sound::world::Placement]>,
     draw_capacity: std::cell::Cell<usize>,
     viewing: ViewingDistance,
     pub report: LoadReport,
@@ -886,7 +917,11 @@ impl Playback {
     }
     #[cfg(test)]
     pub fn scenery(&self, ctx: &Inputs) -> Result<Vec<Draw<'_>>> {
-        self.scenery_in(ctx, None, ctx.position)
+        Ok(self
+            .scenery_in(ctx, None, ctx.position)?
+            .into_iter()
+            .filter(|draw| !matches!(draw.placement, Placement::Caster(_)))
+            .collect())
     }
     pub fn scenery_in(
         &self,
@@ -897,17 +932,22 @@ impl Playback {
         let mut draws = Vec::with_capacity(self.draw_capacity.get());
         let distance = self.viewing.metres();
         for (z, pose, instances, [near, far]) in &self.scenery {
-            if (z - camera_position).abs() > distance
-                && (*near >= camera_position + distance || *far <= camera_position - distance)
-            {
+            // Both the outgoing and the incoming atlas contain this band.
+            // Do not expose the extra geometry to the primary rasterizer.
+            let gap = (*near - camera_position).max(camera_position - *far);
+            let placement = if gap > distance + CASTER_MARGIN {
                 continue;
-            }
+            } else if gap >= distance && (z - camera_position).abs() > distance {
+                Placement::Caster(*pose)
+            } else {
+                Placement::Fixed(*pose)
+            };
             let mut host = ctx.at(*z, *pose);
             // Ordinary scenery has no assigned section. Only train and
             // signal instances use their corresponding live aspect.
             host.aspect = 0;
             for instance in instances {
-                instance.append(&host, Placement::Fixed(*pose), &mut draws, volume)?;
+                instance.append(&host, placement, &mut draws, volume)?;
             }
         }
         for signal in &self.signals {
@@ -1526,7 +1566,7 @@ mod tests {
         let path = base.join("route.csv");
         let r = openbve_formats::route::parse_route(
             &path,
-            "With Structure\n.Rail(0) box.csv\n.Ground(0) box.csv\n.WallL(1) box.csv\n.FreeObj(1) box.csv\nWith Track\n0,.Height 4,.RailStart 1;5;1;0,.Wall 1;-1;1\n10,.FreeObj 1;1;2;3\n25,.Rail 1;5;1;0\n600,.Pitch 0",
+            "With Structure\n.Rail(0) box.csv\n.Ground(0) box.csv\n.WallL(1) box.csv\n.FreeObj(1) box.csv\nWith Track\n0,.Height 4,.RailStart 1;5;1;0,.Wall 1;-1;1\n10,.FreeObj 1;1;2;3\n25,.Rail 1;5;1;0\n850,.Pitch 0",
             1,
         )?;
         let mut assets = Assets::with_viewing(ViewingDistance::new(220));
@@ -1549,10 +1589,11 @@ mod tests {
         // Include the furthest block when standing at the end of the
         // overlap, without instantiating the rest of the route.
         assert!(positions.iter().any(|v| v.z == 575.));
+        assert!(positions.iter().any(|v| v.z == 725.));
         assert!(
             positions
                 .iter()
-                .all(|v| v.z <= 220. + page_reserve(220.) + 16.)
+                .all(|v| v.z <= 220. + page_reserve(220.) + CASTER_MARGIN + 16.)
         );
         Ok(())
     }
@@ -1612,14 +1653,18 @@ mod tests {
         let path = dir.path().join("route.csv");
         let route = openbve_formats::route::parse_route(
             &path,
-            "Structure.FreeObj(1) post.csv\nWith Track\n0,.Pitch 0\n3250,.FreeObj 0;1\n3275,.FreeObj 0;1\n3500,.Pitch 0",
+            "Structure.FreeObj(1) post.csv\nWith Track\n0,.Pitch 0\n3250,.FreeObj 0;1\n3275,.FreeObj 0;1\n3425,.FreeObj 0;1\n3500,.Pitch 0",
             1,
         )?;
         let mut assets = Assets::with_viewing(ViewingDistance::new(2000));
         assets.load_route(&mut MeshAtlas::default(), &route, &path, 0.)?;
-        assert_eq!(assets.scenery.len(), 1);
+        // 3275 is resident as a caster at the hold boundary, 3425 is outside.
+        assert_eq!(assets.scenery.len(), 2);
         let playback = assets.playback();
         assert!(playback.scenery(&Inputs::default())?.is_empty());
+        let draws = playback.scenery_in(&Inputs::default(), None, 1250.)?;
+        assert_eq!(draws.len(), 2);
+        assert!(matches!(draws[1].placement, Placement::Caster(_)));
         assert_eq!(
             playback
                 .scenery(&Inputs {
@@ -1666,16 +1711,51 @@ With Track
     }
 
     #[test]
+    fn adjacent_pages_hold_an_addface2_caster_outside_primary_range() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("deck.csv"),
+            "CreateMeshBuilder\nAddVertex,-10,6,0\nAddVertex,10,6,0\nAddVertex,10,6,4\nAddFace2,0,1,2",
+        )?;
+        let path = dir.path().join("route.csv");
+        let route = openbve_formats::route::parse_route(
+            &path,
+            "Structure.FreeObj(1) deck.csv\nWith Track\n0,.Pitch 0\n1295,.FreeObj 0;1\n1500,.Pitch 0",
+            1,
+        )?;
+        let host = Inputs::default();
+        let mut poses = Vec::new();
+        for center in [0., 975.] {
+            let mut assets = Assets::default();
+            assets.load_route(&mut MeshAtlas::default(), &route, &path, center)?;
+            let page = assets.playback();
+            let draws = page.scenery_in(&host, None, 550.)?;
+            assert_eq!(draws.len(), 1);
+            let Placement::Caster(pose) = draws[0].placement else {
+                anyhow::bail!("deck entered the primary pass")
+            };
+            assert!(!draws[0].material.context("deck material")?.cull_back_face);
+            poses.push(pose.position);
+            assert!(matches!(
+                page.scenery_in(&host, None, 700.)?[0].placement,
+                Placement::Fixed(_)
+            ));
+        }
+        assert_eq!(poses[0], poses[1]);
+        Ok(())
+    }
+
+    #[test]
     fn viewing_distance_controls_both_resident_and_visible_objects() -> Result<()> {
         let dir = tempfile::tempdir()?;
         std::fs::write(dir.path().join("post.csv"), "CreateMeshBuilder\nCube,1,2,1")?;
         let path = dir.path().join("route.csv");
         let route = openbve_formats::route::parse_route(
             &path,
-            "Structure.FreeObj(1) post.csv\nWith Track\n0,.Pitch 0\n400,.FreeObj 0;1\n700,.FreeObj 0;1\n900,.Pitch 0",
+            "Structure.FreeObj(1) post.csv\nWith Track\n0,.Pitch 0\n400,.FreeObj 0;1\n700,.FreeObj 0;1\n750,.FreeObj 0;1\n900,.Pitch 0",
             1,
         )?;
-        for (metres, loaded, visible) in [(200, 1, 0), (600, 2, 1), (800, 2, 2)] {
+        for (metres, loaded, visible) in [(200, 2, 0), (600, 3, 1), (800, 3, 3)] {
             let mut assets = Assets::with_viewing(ViewingDistance::new(metres));
             assets.load_route(&mut MeshAtlas::default(), &route, &path, 0.)?;
             assert_eq!(assets.scenery.len(), loaded);

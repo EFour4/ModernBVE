@@ -30,7 +30,11 @@ fn diffuse_light(ao:f32, direct:f32, indirect:vec3f)->vec3f {
     return select(value,saturate(value),route_light());
 }
 
-fn finish(i:u32)->u32 {return data[light(1)+8*i+3];}
+fn finish(i:u32)->u32 {return data[light(1)+8*i+3]&255u;}
+fn face_normal(i:u32)->vec3f {
+    let face=unpack4x8snorm(data[light(1)+8*i+3]>>8u).xyz;
+    return select(normal(i),face,dot(face,face)>0.);
+}
 fn modern()->bool {return light(23)==2u;}
 fn authored(i:u32)->vec3f {
     // OpenBVE/Graphics/NewRenderer.cs:320-336, Colors.Color24.cs:128.

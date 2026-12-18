@@ -492,15 +492,13 @@ impl<D: Device> LightingPlan<'_, D> {
                 light,
             } => {
                 let size = self.resolution.div_ceil(8);
-                if !self.classic {
-                    encoder.dispatch(clear, buffer, [size, size, 4])?;
-                    if draws > 0 {
-                        encoder.dispatch(
-                            shadows,
-                            buffer,
-                            [draws.min(65535), 4, draws.div_ceil(65535)],
-                        )?;
-                    }
+                encoder.dispatch(clear, buffer, [size, size, 4])?;
+                if draws > 0 {
+                    encoder.dispatch(
+                        shadows,
+                        buffer,
+                        [draws.min(65535), 4, draws.div_ceil(65535)],
+                    )?;
                 }
                 encoder.dispatch(light, buffer, groups)?;
                 encoder.dispatch(self.composite, buffer, groups)?;

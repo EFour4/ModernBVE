@@ -225,17 +225,10 @@ pub(super) fn station(
         } else {
             StopMode::AllStop
         };
-        let (mut arrival_sound, arrival_radius) = sound(node, base, "arrivalsound")?;
-        let (mut departure_sound, departure_radius) = sound(node, base, "departuresound")?;
-        // StationXml.cs registers scalar DepartureSound into the arrival slot.
-        // Nested <DepartureSound><Filename> uses the departure slot.
-        if node
-            .child("departuresound")
-            .is_some_and(|n| n.first_element_child().is_none())
-            && !departure_sound.is_empty()
-        {
-            arrival_sound = std::mem::take(&mut departure_sound);
-        }
+        // Preserve both declarations. StationXml.cs accidentally overwrites
+        // ArrivalSound for scalar DepartureSound, unlike the nested form.
+        let (arrival_sound, arrival_radius) = sound(node, base, "arrivalsound")?;
+        let (departure_sound, departure_radius) = sound(node, base, "departuresound")?;
         Ok(Station {
             name: node.value("name").to_owned(),
             position: TrackDistance(c.position),

@@ -14,6 +14,9 @@ impl Clip {
     pub fn rate(&self) -> u32 {
         self.rate
     }
+    pub fn duration_seconds(&self) -> f64 {
+        self.samples.len() as f64 / f64::from(self.rate)
+    }
     pub fn samples(&self) -> &[f32] {
         &self.samples
     }

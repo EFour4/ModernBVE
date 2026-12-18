@@ -86,7 +86,12 @@ fn shadows(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) 
     let res=light(8);
     let base=light(7)+id.y*res*res;
     let scale=vec3f(f32(res),f32(res),1.);
-    for(var i=0u;i<count;i+=3){
+    // Distant small meshlets often have more triangles than covered
+    // samples. Give each lane its own triangle there, keeping the full
+    // wave on a single wall triangle for large projections.
+    let tiny=max(radius.x,radius.y)*f32(res)<12. && count>=12u;
+    let lanes=select(32u,1u,tiny);
+    for(var i=select(0u,lane*3u,tiny);i<count;i+=select(3u,96u,tiny)){
         let va=vertices+9*load(indices+i);
         let vb=vertices+9*load(indices+i+1);
         let vc=vertices+9*load(indices+i+2);
@@ -94,11 +99,12 @@ fn shadows(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) 
         let b=(mvp*vec4f(column(vb).xyz,1.)).xyz*scale;
         let c=(mvp*vec4f(column(vc).xyz,1.)).xyz*scale;
         let area=det(b.xy-a.xy,c.xy-a.xy);
+        // Both windings cast (AddFace2 sheets). Reject only degenerate area.
         if abs(area)<1e-9 { continue; }
         let lo=vec2u(clamp(floor(min(a.xy,min(b.xy,c.xy))),vec2f(0.),scale.xy));
         let hi=vec2u(clamp(ceil(max(a.xy,max(b.xy,c.xy))),vec2f(0.),scale.xy));
         let span=hi-lo;
-        for(var pixel=lane;pixel<span.x*span.y;pixel+=32u){
+        for(var pixel=lane%lanes;pixel<span.x*span.y;pixel+=lanes){
             let x=lo.x+pixel%span.x;
             let y=lo.y+pixel/span.x;
             let p=vec2f(f32(x),f32(y))+0.5;

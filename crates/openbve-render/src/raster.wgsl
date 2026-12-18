@@ -30,6 +30,7 @@ struct Sample {
     expected:f32,
     position:vec3f,
     normal:vec3f,
+    face:vec3f,
     draw_id:u32,
     early_key:u32,
 }
@@ -302,6 +303,7 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                             let axes=mat3x3f(model[0].xyz,model[1].xyz,model[2].xyz);
                             n=normalize(axes*(interpolated/vec3f(dot(axes[0],axes[0]),dot(axes[1],axes[1]),dot(axes[2],axes[2]))));
                         }
+                        result.face=face;
                         result.normal=n;
                         result.draw_id=id;
                     }
@@ -404,7 +406,9 @@ fn pixel_main(xy:vec2u,depth_only:bool){
             else if finish==6u {rough=bitcast<u32>(0.28-0.12*wet);}
             else if finish==1u || finish==5u {rough=bitcast<u32>(1.);}
         }
-        data[g+3]=finish;
+        // Authored shading normals can be tangent to the triangle. Keep
+        // the independent geometric normal in the unused finish bytes.
+        data[g+3]=finish|(pack4x8snorm(vec4f(nearest.face,0.))<<8u);
         data[g+7]=rough;
     }
 }

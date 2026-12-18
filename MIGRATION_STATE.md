@@ -551,3 +551,18 @@ RTX 5070 Ti, DX12, 2560 × 1440, TMLDN 20144 / SP1900 ver2022, 600 m viewing dis
 | TUM → TIS Ray Traced with DLAA Ray Reconstruction | 40.3 → 65.1 | 7.5 → 43.9 | 2557.8 → 55.6 |
 
 Warmup now precedes driving. Excluding the first two intervals, TUM → TIS maximum frame time fell from 354.9 to 55.6 ms. All 35 revised page swaps stayed within reserve. Classic's maximum increased, and the 1.5 ms streamed BLAS target remains a timing goal. In an isolated 1,030 m check, 134 of 135 batches met it, with a 2.63 ms peak. Local profiles, PNGs and per-pass results are in `target/runtime/benchmark.html`.
+
+### Beta 3 station audio and scenery shadows
+
+- Station PA follows boarding and decoded clip duration on initial spawn, stops and jumps. Scalar XML departure sounds now keep their own slot despite the C# overwrite. Track.Doppler and animated speakers use world coordinates. ATS replies queue at 120 Hz.
+- Isolated F1 mixer probes measured TUM/SIH departure RMS 0.03756 and LOW/SHS 0.00866. The initial stations declare no arrival clip. TMLDN ends at WKS without a departure clip. Fixtures cover arrival, XML, Doppler, animated chimes and single-tick ATS.
+- DX12 and Vulkan now test cutouts through the first covered sun hit. Geometric bias, blended cascade splits, a 150 m caster reserve and tighter SVGF rejection address moving shadows. Classic now renders four cascades. Tests exercise 48 layers, two-sided sheets, 2 mm decals and page replacement on DX12, Vulkan and DX11 WARP.
+- Native DX12 WKS to TSH, RTX 5070 Ti, 2560 × 1440, compared with the preserved `366bf75` profiles. Classic lighting rose from 0.29 to 3.02 ms. Classic and Ray Traced remain below baseline average FPS.
+
+| Mode | Average FPS | 1% low FPS | Maximum ms |
+| --- | ---: | ---: | ---: |
+| Classic | 113.5 to 92.2 | 73.3 to 50.6 | 44.88 to 26.47 |
+| Enhanced | 81.1 to 81.7 | 44.1 to 44.6 | 43.96 to 41.63 |
+| Ray Traced | 80.7 to 79.3 | 50.3 to 49.6 | 49.69 to 34.16 |
+
+All four checks and release build passed with 518 tests. All 108,369 LegacyContent hashes, timestamps and attributes matched. Local `target/runtime/pa-and-shadows-report.html` includes the PA waveforms, timing and 12 matched crop pairs. The probes measure PCM before the audio endpoint. Still images cannot rule out every moving shadow artifact.

@@ -655,6 +655,18 @@ impl<'a> Engine<'a> {
             )?;
         }
         self.audio.set_interior(self.camera == Camera::Cab);
+        self.audio.platform_tick(t, time, eye.position.0);
+        if let Some(page) = self.display.speakers() {
+            let host = crate::assets::Inputs::for_sound(
+                t,
+                eye.position.0,
+                time,
+                self.plugin.as_ref().map(|p| p.panel.as_slice()),
+                self.actual,
+            );
+            self.audio
+                .world_tick(page, &host, self.route, eye.position.0)?;
+        }
         self.audio.tick(t, self.route, eye.position.0)?;
         Ok(())
     }

@@ -112,6 +112,41 @@ fn validate<D: AccelerationDevice>(device: &D) -> Result<()> {
                 device.queue().read_buffer(&frame.buffer)?,
             ))
         };
+        // A decal just behind the visible face (or just in front of it as a
+        // shadow-only overlay) is part of the same wall, never a black stripe.
+        for delta in [-0.002, 0.002] {
+            let decal = Draw {
+                meshlet: mesh(&tilted),
+                placement: Placement::Caster(pose(0., 1.5 + delta)),
+                ..surface
+            };
+            let (image, _) = render(&mut renderer, &mut page, &[surface, decal], &[], &[])?;
+            assert!(
+                image.current.iter().all(|p| p[0] >= 195),
+                "2 mm acne {:?} {mode:?}",
+                image.current[center]
+            );
+            renderer.reset();
+        }
+        // A painted normal differs from the geometric face. A 2 mm lift
+        // along the shading normal would leave a ray inside the overlay.
+        let painted = Draw {
+            meshlet: mesh(&tilted),
+            ..surface
+        };
+        let overlay = Draw {
+            placement: Placement::Caster(pose(0., 1.498)),
+            ..surface
+        };
+        let (paint, words) = render(&mut renderer, &mut page, &[painted, overlay], &[], &[])?;
+        if inline {
+            let header = words[words[0] as usize + 16] as usize;
+            let first = words[header + 17] as usize;
+            assert!((0..64 * 64).all(|i| words[first + i * 6] == u32::MAX));
+        } else {
+            assert!(paint.current.iter().all(|p| p[0] >= 160));
+        }
+        renderer.reset();
         let (empty, _) = render(&mut renderer, &mut page, &[], &[], &[])?;
         assert!(empty.rgba.iter().all(|&c| c == [0; 4]));
         renderer.reset();
@@ -659,7 +694,7 @@ fn vulkan_golden() -> Result<()> {
 fn twin_wall_lamps_illuminate_a_250m_walkway() -> Result<()> {
     use openbve_formats::{Material, route::Lighting};
     use openbve_rhi::Device;
-    let device = openbve_rhi::dx12::Dx12Device::new(AdapterPreference::Auto)?;
+    let device = openbve_rhi::dx12::Dx12Device::new_with_validation(AdapterPreference::Auto)?;
     let mut atlas = MeshAtlas::default();
     let mut floor = quad(4.);
     for v in &mut floor.vertices {

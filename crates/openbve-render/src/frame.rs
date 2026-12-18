@@ -52,6 +52,8 @@ pub struct Camera {
 #[derive(Clone, Copy, Debug)]
 pub enum Placement {
     Fixed(Pose),
+    /// Resident overlap geometry. Visible to CSM and rays only.
+    Caster(Pose),
     Moving {
         current: Pose,
         previous: Pose,
@@ -295,7 +297,7 @@ impl VisibilityJob {
             }
             let model = |v: View, p: Pose| v.origin.model_matrix(p.position, p.orientation);
             let (now, old) = match draw.placement {
-                Placement::Fixed(p) => (model(view, p), model(previous, p)),
+                Placement::Fixed(p) | Placement::Caster(p) => (model(view, p), model(previous, p)),
                 Placement::Moving {
                     current,
                     previous: p,
@@ -326,7 +328,7 @@ impl VisibilityJob {
                     index_count: mesh.index_count,
                     base_vertex: 0,
                     first_instance: i as u32,
-                    instance_count: 1,
+                    instance_count: u32::from(!matches!(draw.placement, Placement::Caster(_))),
                 },
             });
         }

@@ -217,7 +217,7 @@ pub struct SoundFrame {
 }
 
 pub struct SoundInstance<'a> {
-    sound: &'a SoundBlock,
+    sound: std::borrow::Cow<'a, SoundBlock>,
     origin: TrackDistance,
     position: TrackDistance,
     follower: ScriptState,
@@ -227,8 +227,16 @@ pub struct SoundInstance<'a> {
 
 impl SoundBlock {
     pub fn instance_at(&self, origin: TrackDistance) -> SoundInstance<'_> {
+        SoundInstance::new(std::borrow::Cow::Borrowed(self), origin)
+    }
+    pub fn into_instance_at(self, origin: TrackDistance) -> SoundInstance<'static> {
+        SoundInstance::new(std::borrow::Cow::Owned(self), origin)
+    }
+}
+impl<'a> SoundInstance<'a> {
+    fn new(sound: std::borrow::Cow<'a, SoundBlock>, origin: TrackDistance) -> Self {
         SoundInstance {
-            sound: self,
+            sound,
             origin,
             position: origin,
             follower: ScriptState::default(),

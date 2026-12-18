@@ -14,7 +14,8 @@ pub(super) fn populate(
     let mut signals = Vec::new();
     // The train can move all the way to the stream hold boundary. Preserve
     // the requested sight distance even there, plus one frame of travel.
-    let radius = page_reserve(assets.viewing.metres()) + assets.viewing.metres() + 16.;
+    let radius =
+        page_reserve(assets.viewing.metres()) + assets.viewing.metres() + CASTER_MARGIN + 16.;
     let mut add = |kind: &'static str, model: i32, subtype: i32, z: f64, pose: Pose| {
         if (z - center).abs() > radius {
             return;

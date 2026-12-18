@@ -202,10 +202,11 @@ impl Train {
                     .enumerate()
                     .all(|(j, required)| !*required || self.doors.target[j])
             {
+                self.boarding_departure = s.departure.unwrap_or(0.).max(time + s.dwell);
                 let departure = if s.kind == StationType::Terminal {
                     f64::INFINITY
                 } else {
-                    s.departure.unwrap_or(0.).max(time + s.dwell)
+                    self.boarding_departure
                 };
                 self.station = StationState::Boarding {
                     station: i,

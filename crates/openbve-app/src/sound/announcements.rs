@@ -29,18 +29,53 @@ impl Soundscape {
         self.mic.load(route)?;
         let path = std::path::absolute(path)?;
         let folder = path.parent().context("route folder")?;
-        let root = folder
-            .ancestors()
-            .find(|p| {
-                p.file_name()
-                    .is_some_and(|n| n.eq_ignore_ascii_case("Railway"))
-            })
+        let railway = folder.ancestors().find(|p| {
+            p.file_name()
+                .is_some_and(|n| n.eq_ignore_ascii_case("Railway"))
+        });
+        let root = railway
             .and_then(|p| openbve_formats::vfs::combine_directory(p, "Sound").ok())
             .map(|p| p.0)
             .filter(|p| p.is_dir());
         let vfs = AssetVfs::new(root.as_deref().unwrap_or(folder))?;
-        let mut decoded = BTreeMap::new();
+        let mut decoded = BTreeMap::<String, Option<Clip>>::new();
         self.pa.log = std::env::var_os("OPENBVE_PAGE_PROFILE").is_some();
+        let package = AssetVfs::new(railway.unwrap_or(folder))?;
+        let mut decode = |file: &str| -> Option<Clip> {
+            if file.is_empty() {
+                return None;
+            }
+            if let Some(clip) = decoded.get(file) {
+                return clip.clone();
+            }
+            let load = || -> Result<Clip> {
+                // StationXML resolves against its own directory. Recheck the
+                // package boundary even for a pre-resolved absolute path.
+                let path = Path::new(file);
+                let asset = if path.is_absolute() {
+                    package.file(
+                        path.parent().context("station directory")?,
+                        path.file_name()
+                            .and_then(|s| s.to_str())
+                            .context("station sound")?,
+                    )?
+                } else {
+                    vfs.file(Path::new("."), file)?
+                };
+                Ok(Clip::decode(fs::read(asset.0)?)?)
+            };
+            let clip = match load() {
+                Ok(clip) => Some(clip),
+                Err(error) => {
+                    self.report.missing.push(file.to_owned());
+                    eprintln!("Skipping announcement {file}: {error}");
+                    None
+                }
+            };
+            decoded.insert(file.to_owned(), clip.clone());
+            clip
+        };
+        self.platform = platform::Platform::load(route, &mut decode, self.pa.log)?;
         for event in &route.events {
             // Player followers currently run on the primary rail only.
             let Event::Sound {
@@ -54,24 +89,10 @@ impl Soundscape {
             else {
                 continue;
             };
-            let clip = decoded.entry(file).or_insert_with(|| {
-                let load = || -> Result<Clip> {
-                    let file = vfs.file(Path::new("."), file)?.0;
-                    Ok(Clip::decode(fs::read(file)?)?)
-                };
-                match load() {
-                    Ok(clip) => Some(clip),
-                    Err(e) => {
-                        self.report.missing.push(file.clone());
-                        eprintln!("Skipping announcement {file}: {e}");
-                        None
-                    }
-                }
-            });
-            if let Some(clip) = clip {
+            if let Some(clip) = decode(file) {
                 self.pa.cues.push(Cue {
                     at: event.position.0,
-                    clip: clip.clone(),
+                    clip,
                     speed: *speed,
                     all: *all,
                     played: false,
@@ -91,6 +112,13 @@ impl Soundscape {
     }
 
     pub fn reset_announcements(&mut self) {
+        self.listener = None;
+        self.platform.reset(&mut self.mixer);
+        self.world.reset(&mut self.mixer);
+        self.commands.clear();
+        for slot in self.ats.values_mut() {
+            slot.update(&mut self.mixer, Emitter::default(), -10000);
+        }
         for car in self.pa.cars.drain(..) {
             for (voice, _) in car.voices {
                 self.mixer.stop(voice);

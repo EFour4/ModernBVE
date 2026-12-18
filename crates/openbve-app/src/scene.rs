@@ -240,6 +240,9 @@ fn resident_camera(requested: Camera, single_view: Option<bool>) -> Camera {
 }
 
 pub trait Display {
+    fn speakers(&self) -> Option<&std::sync::Arc<[crate::sound::world::Placement]>> {
+        None
+    }
     fn has_animated_cab(&self) -> bool;
     fn prepare_view(
         &mut self,
@@ -304,6 +307,9 @@ pub struct Graphics<'a, D: AccelerationDevice + DesktopDevice> {
     pub cab_draws: Vec<crate::assets::CabGlyph>,
 }
 impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
+    fn speakers(&self) -> Option<&std::sync::Arc<[crate::sound::world::Placement]>> {
+        self.resident.as_ref().map(|r| &r.assets.speakers)
+    }
     fn has_animated_cab(&self) -> bool {
         self.resident
             .as_ref()

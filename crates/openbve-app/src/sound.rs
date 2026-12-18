@@ -1,7 +1,11 @@
 //! One stereo block per simulation tick. Headless and desktop share this mixer.
 mod announcements;
 mod microphone;
+mod platform;
+#[cfg(test)]
+mod platform_tests;
 mod supervision;
+pub(crate) mod world;
 use anyhow::{Context, Result};
 use glam::DVec3;
 use openbve_audio::{
@@ -34,7 +38,7 @@ impl AtsSound {
     fn new(clip: Clip) -> Self {
         Self {
             clip,
-            last: 0,
+            last: -10000,
             voice: None,
             looping: false,
             gain: 1.,
@@ -191,6 +195,8 @@ pub struct Soundscape {
     cars: Vec<CarAudio>,
     rail: Option<RailSounds>,
     pa: announcements::Announcements,
+    platform: platform::Platform,
+    world: world::Sources,
     mic: microphone::Monitor,
     supervision: supervision::Alerts,
     uncouple_clips: [Option<(Clip, openbve_formats::cab::SupervisionSound)>; 2],
@@ -200,7 +206,7 @@ pub struct Soundscape {
     door_targets: [bool; 2],
     door_voices: Vec<[Option<VoiceId>; 2]>,
     ats: BTreeMap<usize, AtsSound>,
-    commands: Option<[i32; 256]>,
+    commands: std::collections::VecDeque<[i32; 256]>,
     listener: Option<DVec3>,
 }
 
@@ -227,7 +233,9 @@ impl Soundscape {
             door_targets: [false; 2],
             door_voices: Vec::new(),
             ats: BTreeMap::new(),
-            commands: None,
+            platform: Default::default(),
+            world: Default::default(),
+            commands: Default::default(),
             listener: None,
         };
         let Some(folder) = folder else {
@@ -421,7 +429,9 @@ impl Soundscape {
         }
     }
     pub fn plugin(&mut self, sound: &[i32; 256]) {
-        self.commands = Some(*sound);
+        // Consume one complete 120 Hz reply per mix. A subsequent CONTINUE
+        // cannot overwrite a pending PLAY, even during catch-up ticks.
+        self.commands.push_back(*sound);
     }
 
     pub fn uncouple(&mut self, end: openbve_sim::CouplerEnd) {
@@ -576,7 +586,7 @@ impl Soundscape {
                     velocity,
                     radius: 2.,
                 };
-                let commands = self.commands.take();
+                let commands = self.commands.pop_front();
                 for (index, slot) in &mut self.ats {
                     let command = commands
                         .as_ref()
@@ -800,7 +810,7 @@ mod tests {
             mixer.render(Listener::default(), &mut out);
             out[0][0]
         };
-        assert_eq!(sample(0), 0.); // LastSound starts at zero in ProxyPlugin.
+        assert!(sample(0) > 0.); // A first-tick loop must start even without a preceding stop.
         let half = sample(-5000);
         assert!(half > 0.);
         assert_eq!(sample(0), 2. * half);

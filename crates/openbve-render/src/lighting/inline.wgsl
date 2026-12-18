@@ -126,7 +126,7 @@ fn temporal(@builtin(global_invocation_id) id:vec3u) {
             let src=light(12)+8*j;
             let old=column(src);
             let old_n=unpack4x8snorm(data[src+6]).xyz;
-            if abs(depth-expected)<max(1e-6,0.02*expected) && dot(n,old_n)>0.95 && visibility==data[src+7] {
+            if abs(depth-expected)<max(1e-6,0.006*expected) && dot(n,old_n)>0.985 && visibility==data[src+7] {
                 let count=min(16.,old.w+1.);
                 sum=vec4f(mix(old.rgb,c,1./count),count);
                 moments=mix(column(src+4).xy,moments,1./count);
@@ -165,6 +165,7 @@ fn cache_tile(xy:vec2u,step_size:i32) {
         if any(pos<vec2i(0)) || any(pos>=extent) {
             // A real tap has binary visibility, so this excludes offscreen taps.
             taps[k].visibility=2u;
+            taps[k].depth=0.;
             continue;
         }
         let j=u32(pos.y)*data[1]+u32(pos.x);
@@ -182,7 +183,13 @@ fn wavelet(xy:vec2u,i:u32,step_size:i32)->vec3f{
     let moments=column(h+4).xy;
     let variance=max(0.,moments.y-moments.x*moments.x);
     let sigma=0.015+3.*sqrt(variance)+0.22/column(h).w;
-    let depth_scale=max(1e-6,center.depth*0.02*f32(step_size));
+    // Reverse Z is affine on a projected triangle. Estimate its local slope
+    // from the shallower of each pair of one-sided differences, so a pole
+    // at the edge cannot tilt the track plane towards the background.
+    let sx=vec2f(center.depth-taps[index-step_size].depth,taps[index+step_size].depth-center.depth);
+    let sy=vec2f(center.depth-taps[index-pitch*step_size].depth,taps[index+pitch*step_size].depth-center.depth);
+    let gradient=vec2f(select(sx.x,sx.y,abs(sx.y)<abs(sx.x)),select(sy.x,sy.y,abs(sy.y)<abs(sy.x)));
+    let depth_scale=max(1e-7,center.depth*0.005*f32(step_size));
     let center_luma=luma(center.color);
     var total=vec3f(0.);
     var weight=0.;
@@ -190,9 +197,9 @@ fn wavelet(xy:vec2u,i:u32,step_size:i32)->vec3f{
         for(var x=-1;x<=1;x++){
             let tap=taps[index+(y*pitch+x)*step_size];
             if tap.visibility!=center.visibility {continue;}
-            let dz=abs(center.depth-tap.depth);
+            let dz=abs(center.depth+dot(gradient,vec2f(f32(x),f32(y)))-tap.depth);
             let edge=exp(-abs(luma(tap.color)-center_luma)/sigma-dz/depth_scale);
-            let w=f32((2-abs(x))*(2-abs(y)))*edge*pow(saturate(dot(center.n,tap.n)),32.);
+            let w=f32((2-abs(x))*(2-abs(y)))*edge*pow(saturate(dot(center.n,tap.n)),64.);
             total+=w*tap.color;
             weight+=w;
         }
