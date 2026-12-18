@@ -1,5 +1,36 @@
 # Changelog
 
+## ModernBVE v1.14.1.4rs beta 3
+
+Git tag `v1.14.1.4rs-beta.3`, Cargo version `1.14.1-rs.4.beta.3`. Windows x64 release based on runtime commit `2797f41`.
+
+> [!WARNING]
+> **Public Beta Notice**
+>
+> Expect bugs and edge cases. Use [ModernBVE issues](https://github.com/EFour4/ModernBVE/issues) for reports, never upstream OpenBVE. ModernBVE treats installed `LegacyContent` and `UserData` as strictly read-only. Plugins run against isolated temporary copies with your account permissions.
+
+### Graphics and streaming
+
+- Added Classic with four cascaded shadow maps, Enhanced and Ray Traced modes. Clustered local lighting passed a 250 m twin-wall tunnel test in Enhanced and Ray Traced.
+- Overlapped two DX12 frames in flight, scaled prefetch with train speed and paced scenery uploads. Added per-pass CPU and DX12 GPU profiling to F10 and `--profile-log`.
+- Removed the 32-candidate alpha cutoff and tested 48 overlapping cutout layers. Applied geometric normal bias, blended cascade transitions and tighter shadow history checks. Retained two-sided `AddFace2` casters and a 150 m reserve across page swaps.
+- Preserved uncompressed mip 0 RGBA8 for HMI/TMS panels and baked luma for paired day/night CSV and B3D textures. Updated animated dynamic route maps (DRM) on view changes and restored section-aware `.SigF` and compatibility signals.
+
+### Audio, physics and controls
+
+- Primed shared-mode WASAPI, added automatic conversion for USB DAC sample rates and recovered from endpoint errors across reloads. F9 shows connection failures.
+- Added boarding and pre-departure announcements for `Track.Sta` and `Station.xml`, including initial stops and jumps. Kept scalar XML departure clips independent of arrivals. Added world-space `Track.Doppler`, animated speakers and state-change chimes. Queued 120 Hz ATS commands to preserve single-tick sounds.
+- Matched F1 cab motion to `DriverBody` and `Track.Accuracy`. Restored combined-handle Hold Brake (**HLD** / **抑速檔**) between neutral and B1.
+- Restored the four-column `formMain` Controls editor, About and Report Problem. Covered 114 default keyboard assignments across 110 commands, including the Ctrl+F9 switch map, uncoupling, driver supervision, cylinder cocks and microphone sound.
+
+### Verification and limits
+
+518 workspace tests passed. Four-cascade shadows increased Classic GPU time. The [release notes](RELEASE_NOTES.md) include the measured frame rates, installation instructions and [Beta 4+ roadmap](README.md#planned-roadmap-beta-4).
+
+### Reference Codebase Attribution
+
+The original [OpenBVE v1.14.1.4](https://github.com/leezer3/OpenBVE) C# source is the primary specification for behavior, file formats, physics and UI. ModernBVE also uses MIT-licensed components from `openbve-route-studio` and `bve-fidelity`.
+
 ## ModernBVE v1.14.1.4rs beta 2
 
 Git tag `v1.14.1.4rs-beta.2`, Cargo version `1.14.1-rs.4.beta.2`.
@@ -16,7 +47,7 @@ Git tag `v1.14.1.4rs-beta.2`, Cargo version `1.14.1-rs.4.beta.2`.
 - Missing track announcements, stale announcement state after jumps and needle resets at scenery boundaries.
 - Late background changes, excessive ray tracing preparation work and loss of ambient lighting inside path-traced tunnels.
 
-See the [release notes](RELEASE_NOTES.md) for screenshots, measurements and limitations.
+See the [beta 2 release](https://github.com/EFour4/ModernBVE/releases/tag/v1.14.1.4rs-beta.2) for screenshots, measurements and limitations.
 
 ## ModernBVE v1.14.1.4rs beta 1
 
@@ -40,4 +71,4 @@ First public beta. Git tag `v1.14.1.4rs-beta.1`, Cargo version `1.14.1-rs.4.beta
 
 ### Known limits
 
-Some settings, specialist controls, plugin combinations and content formats remain incomplete. See [release notes](RELEASE_NOTES.md).
+Some settings, specialist controls, plugin combinations and content formats remain incomplete. See the [beta 1 release](https://github.com/EFour4/ModernBVE/releases/tag/v1.14.1.4rs-beta.1).

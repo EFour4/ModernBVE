@@ -566,3 +566,9 @@ Warmup now precedes driving. Excluding the first two intervals, TUM → TIS maxi
 | Ray Traced | 80.7 to 79.3 | 50.3 to 49.6 | 49.69 to 34.16 |
 
 All four checks and release build passed with 518 tests. All 108,369 LegacyContent hashes, timestamps and attributes matched. Local `target/runtime/pa-and-shadows-report.html` includes the PA waveforms, timing and 12 matched crop pairs. The probes measure PCM before the audio endpoint. Still images cannot rule out every moving shadow artifact.
+
+### Beta 3 Windows portable release
+
+- [ModernBVE v1.14.1.4rs beta 3](https://github.com/EFour4/ModernBVE/releases/tag/v1.14.1.4rs-beta.3) uses the unchanged runtime from `2797f41`. Release changes cover documentation and ignore rules.
+- `ModernBVE-v1.14.1.4rs-beta3-win64.zip` contains 20,571,755 bytes. SHA-256 `764d9ccc7d3b8aa9e729e289faf297fb422ffabb41a5f55439086969398182c2`.
+- Verified the x64 executable, x86 ATS worker and assemblies, DXC pair, 638 runtime assets including 501 compatibility files, four licenses and dependency notices. An isolated extraction passed `--version`, About and hardware DX12 HUD checks with Windows SDK fallback disabled. All 108,369 original content hashes, timestamps and attributes matched.

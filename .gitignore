@@ -1,6 +1,10 @@
 /target/
 /logs/
 /Settings/
+/LegacyContent/
+/UserData/
+/Railway/
+/Train/
 /.codex/
 /.codex-attachments/
 /dist/
