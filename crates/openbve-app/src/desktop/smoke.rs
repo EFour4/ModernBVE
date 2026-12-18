@@ -187,12 +187,185 @@ fn exercise_mode<D: AccelerationDevice + PresentDevice>(
         );
         interpolated |= device.vendor_presents() > 1;
     }
+    if std::env::var_os("MODERNBVE_TEST_LIVE").is_some() {
+        let hw = crate::hardware::native(device.adapter_info().hardware, crate::Backend::Dx12);
+        live_settings(&mut engine, &window, hw)?;
+    }
     if temporal.generation == openbve_rhi::Generation::Dlss {
         ensure!(
             interpolated,
             "DLSS-G presented no additional frames (test window focused: {})",
             window.has_focus()
         );
+    }
+    Ok(())
+}
+
+fn capture(engine: &mut Engine<'_>, label: &str) -> Result<()> {
+    if std::env::var_os("MODERNBVE_TEST_CAPTURE").is_none() {
+        return Ok(());
+    }
+    let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../target/runtime");
+    std::fs::create_dir_all(&dir)?;
+    let view = engine.view(Output::Composited)?;
+    let pixels: Vec<_> = view
+        .pixels
+        .iter()
+        .flat_map(|p| {
+            let [_, r, g, b] = p.to_be_bytes();
+            [r, g, b]
+        })
+        .collect();
+    image::save_buffer(
+        dir.join(format!("stage-c-live-{label}.png")),
+        &pixels,
+        view.width,
+        view.height,
+        image::ColorType::Rgb8,
+    )?;
+    Ok(())
+}
+
+// Opt-in DX12 test. Keep a single simulator, train, route and window while
+// exercising the same pause menu, settings callbacks and renderer as Apply.
+fn live_settings(
+    engine: &mut Engine<'_>,
+    window: &Arc<Window>,
+    hw: openbve_rhi::HardwareCapabilities,
+) -> Result<()> {
+    use winit::keyboard::KeyCode::*;
+    crate::hardware::activate(hw);
+    engine.preferences(crate::Config::parse("[display]\nGraphics Backend = DirectX 12\n[quality]\nVRAM Budget = 64\nshadowresolution = Low\n"));
+    let _ = window.request_inner_size(PhysicalSize::new(1280, 800));
+    let size = window.inner_size();
+    let frame = |engine: &mut Engine<'_>| -> Result<()> {
+        engine.view(Output::Window {
+            handle: WindowHandle::new(window.clone())?,
+            dpi: window.scale_factor(),
+            extent: [size.width, size.height],
+            fps: None,
+        })?;
+        Ok(())
+    };
+    let original = engine.live_state().0;
+    frame(engine)?;
+    let original_position = engine.live_state().1["camera"]["world"].clone();
+    let mut scenarios = vec![
+        ("Classic", "classic", "off", "quality", 600, 4, 1),
+        ("Enhanced", "enhanced", "native", "quality", 600, 8, 1),
+    ];
+    if hw.hardware_rt {
+        scenarios.push(("Ray Traced", "rt", "native", "quality", 900, 16, 1));
+        scenarios.push(("Path Traced", "pt", "native", "quality", 900, 16, 1));
+        if hw.dlss {
+            scenarios.push(("Ray Traced", "rt", "dlss4", "quality", 900, 16, 1));
+            scenarios.push(("Ray Traced", "rt", "dlss4", "balanced", 900, 16, 1));
+            if hw.rr {
+                scenarios.push(("Ray Traced", "rt", "dlss4", "quality", 900, 16, 0));
+            }
+            if hw.fg {
+                for n in 2..=if hw.mfg { 4 } else { 2 } {
+                    scenarios.push(("Ray Traced", "rt", "dlss4", "quality", 900, 16, n));
+                }
+            }
+        }
+    }
+    if hw.fsr {
+        for n in 1..=2 {
+            scenarios.push(("Enhanced", "enhanced", "fsr3", "quality", 900, 16, n));
+        }
+    }
+    scenarios.push(("Enhanced", "enhanced", "native", "quality", 600, 8, 1));
+    for (lighting, id, up, profile, distance, aniso, frames) in scenarios {
+        for key in [Escape, ArrowDown, ArrowDown, ArrowDown, ArrowDown, Enter] {
+            engine.menu_key(key)?;
+        }
+        ensure!(engine.ui.paused(), "menu must pause the simulation");
+        let draft = engine
+            .ui
+            .options
+            .as_mut()
+            .context("Esc > Options missing")?
+            .get_mut();
+        draft.change_setting("upscaler", up)?;
+        draft.change_setting("profile", profile)?;
+        draft.change_setting("viewingDistance", &distance.to_string())?;
+        draft.change_setting("anisotropicFilteringLevel", &aniso.to_string())?;
+        draft.change_setting("Graphics Mode", lighting)?;
+        let fg = match (frames > 1, up) {
+            (false, _) => "off",
+            (true, "dlss4") => "dlss",
+            _ => "fsr3",
+        };
+        if hw.fg || hw.fsr {
+            draft.change_setting("frameGeneration", fg)?;
+            if frames > 1 {
+                draft.change_setting("multiplier", &frames.to_string())?;
+            }
+        }
+        if hw.rr {
+            draft.change_setting(
+                "rayReconstruction",
+                if frames == 0 { "true" } else { "false" },
+            )?;
+        }
+        let config = draft.options.clone();
+        eprintln!("Applying {id} {up} {profile} {fg} {frames}");
+        frame(engine)?;
+        if engine.live_state().1["upscaler"] == "Native" && matches!(up, "native" | "off") {
+            capture(engine, &format!("menu-{id}"))?;
+        }
+        engine.apply_live(config)?;
+        engine.ui.options = None;
+        engine.ui.menu = crate::overlay::Menu::Hidden;
+        if engine.needs_loading()? {
+            let start = std::time::Instant::now();
+            while !engine.preload(window.clone())? {
+                ensure!(start.elapsed().as_secs() < 60, "live preload timeout");
+            }
+        }
+        for _ in 0..3 {
+            frame(engine)?;
+        }
+        let (tick, state) = engine.live_state();
+        eprintln!("LIVE {tick} {state}");
+        assert_eq!(tick, original);
+        assert_eq!(state["camera"]["world"], original_position);
+        if frames > 1 {
+            assert_eq!(state["multiplier"], frames);
+        }
+        assert_eq!(state["ray_reconstruction"], frames == 0);
+        assert_eq!(state["cvars"]["light.mode"], id);
+        assert_eq!(state["cvars"]["r.anisotropy"], aniso);
+        assert_eq!(
+            state["viewing_distance"].as_f64(),
+            Some(f64::from(distance))
+        );
+        assert_eq!(
+            state["upscaler"],
+            match up {
+                "dlss4" if frames == 0 => "DlssRR",
+                "dlss4" => "Dlss",
+                "fsr3" => "Fsr3",
+                _ => "Native",
+            }
+        );
+        assert_eq!(
+            state["frame_generation"],
+            match fg {
+                "dlss" => "Dlss",
+                "fsr3" => "Fsr3",
+                _ => "Off",
+            }
+        );
+        if state["upscaler"] == "Native" {
+            capture(engine, id)?;
+        } else {
+            assert_eq!(
+                state["temporal_profile"],
+                if profile == "quality" { 3 } else { 2 }
+            );
+        }
     }
     Ok(())
 }

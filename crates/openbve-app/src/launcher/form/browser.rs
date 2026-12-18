@@ -213,19 +213,21 @@ struct Worker<I, O> {
     generation: u64,
 }
 impl<I: Send + 'static, O: Send + 'static> Worker<I, O> {
-    fn new(task: impl Fn(I) -> Result<O> + Send + 'static) -> Result<Self> {
+    fn new(active: bool, task: impl Fn(I) -> Result<O> + Send + 'static) -> Result<Self> {
         let (send, jobs) = mpsc::channel::<(u64, I)>();
         let (done, receive) = mpsc::channel();
-        std::thread::Builder::new()
-            .name("launcher preview".into())
-            .spawn(move || {
-                while let Ok(job) = jobs.recv() {
-                    let (id, input) = jobs.try_iter().last().unwrap_or(job);
-                    if done.send((id, task(input))).is_err() {
-                        break;
+        if active {
+            std::thread::Builder::new()
+                .name("launcher preview".into())
+                .spawn(move || {
+                    while let Ok(job) = jobs.recv() {
+                        let (id, input) = jobs.try_iter().last().unwrap_or(job);
+                        if done.send((id, task(input))).is_err() {
+                            break;
+                        }
                     }
-                }
-            })?;
+                })?;
+        }
         Ok(Self {
             send,
             receive,
@@ -331,6 +333,7 @@ pub(super) struct Browser {
     pub tab: usize,
     pub offset: usize,
     pub encoding: usize,
+    pub highlighted: Option<usize>,
     pub selected: Option<PathBuf>,
     pub detail: Option<Preview>,
     pub detail_tab: usize,
@@ -343,7 +346,7 @@ pub(super) struct Browser {
     preview: Worker<(PathBuf, usize), Preview>,
 }
 impl Browser {
-    pub fn new(options: &Options, index: usize) -> Result<Self> {
+    pub fn new(options: &Options, index: usize, active: bool) -> Result<Self> {
         let train = index == 1;
         let base = legacy();
         let subdir = if train { "Train" } else { "Railway/Route" };
@@ -359,16 +362,22 @@ impl Browser {
             .position(|e| Some(e.0) == options.get("encoding", section))
             .unwrap_or(0);
         let index_file = settings().join(format!("{section}-index.tsv"));
-        let rows = cached(&index_file, &dir);
-        let mut scan = Worker::new(move |(path, typed)| {
+        let rows = if active {
+            cached(&index_file, &dir)
+        } else {
+            Vec::new()
+        };
+        let mut scan = Worker::new(active, move |(path, typed)| {
             let listing = browse(path, train, typed)?;
             if !listing.dir.as_os_str().is_empty() && settings().is_dir() && !cfg!(test) {
                 let _ = cache_index(&index_file, &listing.dir, &listing.rows);
             }
             Ok(listing)
         })?;
-        scan.queue((dir.clone(), false));
-        let preview = Worker::new(move |(path, encoding): (PathBuf, usize)| {
+        if active {
+            scan.queue((dir.clone(), false));
+        }
+        let preview = Worker::new(active, move |(path, encoding): (PathBuf, usize)| {
             inspect(&path, train, ENCODINGS[encoding].1)
         })?;
         let recent = options
@@ -388,13 +397,14 @@ impl Browser {
             tab: 0,
             offset: 0,
             encoding,
+            highlighted: None,
             selected: None,
             detail: None,
             detail_tab: 0,
             scroll: 0,
             scan_error: String::new(),
             error: String::new(),
-            loading: true,
+            loading: active,
             history: vec![],
             scan,
             preview,
@@ -406,6 +416,22 @@ impl Browser {
         } else {
             &self.rows
         }
+    }
+    pub fn folders(&self) -> Vec<PathBuf> {
+        let mut list: Vec<PathBuf> = Vec::new();
+        for path in std::iter::once(self.dir.as_path())
+            .chain(self.history.iter().rev().map(|(path, _)| path.as_path()))
+            .chain(self.recent.iter().filter_map(|item| item.path.parent()))
+            .chain([self.root.as_path()])
+        {
+            if !list.iter().any(|dir| dir == path) {
+                list.push(path.to_owned());
+                if list.len() == 10 {
+                    break;
+                }
+            }
+        }
+        list
     }
     pub fn can_back(&self) -> bool {
         !self.history.is_empty()
@@ -423,7 +449,7 @@ impl Browser {
     }
     fn load(&mut self, path: PathBuf, typed: bool, offset: usize) {
         self.clear_selection();
-        self.detail_tab = 0;
+        self.highlighted = None;
         self.dir = path;
         self.tab = 0;
         self.rows.clear();
@@ -444,6 +470,7 @@ impl Browser {
         self.select(path);
     }
     pub fn select(&mut self, path: PathBuf) {
+        self.highlighted = None;
         self.error.clear();
         self.scroll = 0;
         self.detail = None;
@@ -503,4 +530,26 @@ impl Browser {
             .saturating_sub(2);
         Ok(())
     }
+}
+
+#[test]
+fn settings_preview_decodes_train_and_route() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let route = tmp.path().join("example.csv");
+    let mut data = b"With Route\n.Comment ".to_vec();
+    data.extend([0xa4, 0xa4, 0xa4, 0xe5]); // 中文 in Big5
+    data.extend(b"\nWith Track\n0,.Pitch 0\n100,.Pitch 0");
+    std::fs::write(&route, data)?;
+    assert!(
+        inspect(&route, false, Some(TextEncoding::Big5))?
+            .text
+            .contains("中文")
+    );
+    std::fs::write(tmp.path().join("train.dat"), [])?;
+    std::fs::write(tmp.path().join("train.txt"), [0x93, 0xfa, 0x96, 0x7b])?;
+    assert_eq!(
+        inspect(tmp.path(), true, Some(TextEncoding::ShiftJis))?.text,
+        "日本"
+    );
+    Ok(())
 }

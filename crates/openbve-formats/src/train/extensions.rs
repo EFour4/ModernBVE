@@ -38,6 +38,28 @@ pub struct Exterior {
     /// Effective [rear, front] positions assuming any referenced object loads.
     pub axles: [f64; 2],
 }
+impl Consist {
+    /// Loading.cs calls TrainBase.Reverse(false). Keep the cab interior facing forward.
+    pub fn reverse(&mut self, dat: &mut TrainDat) {
+        if self.cars.is_empty() {
+            return;
+        }
+        self.cars.reverse();
+        dat.cab.car.0 = (self.cars.len() - 1).saturating_sub(dat.cab.car.0);
+        for car in &mut self.cars {
+            std::mem::swap(&mut car.front_bogie, &mut car.rear_bogie);
+            for model in [&mut car.body, &mut car.front_bogie, &mut car.rear_bogie] {
+                model.reversed = !model.reversed;
+                model.axles = [-model.axles[1], -model.axles[0]];
+            }
+        }
+        // Connections belong to gaps. Move the trailing dummy back to the tail.
+        for i in 1..self.cars.len() {
+            let (left, right) = self.cars.split_at_mut(i);
+            std::mem::swap(&mut left[i - 1].coupler, &mut right[0].coupler);
+        }
+    }
+}
 impl Exterior {
     fn new(radius: f64) -> Self {
         Self {

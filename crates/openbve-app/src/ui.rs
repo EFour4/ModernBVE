@@ -556,3 +556,28 @@ fn no_fallback_boxes_in_test_languages() -> Result<()> {
     }
     Ok(())
 }
+
+/// formMain.Start.LoadCompatibilitySignalSets discovers titles, not filenames.
+/// Only paths discovered under the installation tree may be used by the renderer.
+pub fn signal_sets() -> &'static [(String, PathBuf)] {
+    static SETS: std::sync::OnceLock<Vec<(String, PathBuf)>> = std::sync::OnceLock::new();
+    SETS.get_or_init(|| {
+        let mut sets = std::fs::read_dir(asset().join("Compatibility/Signals"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.extension()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("xml"))
+            })
+            .filter_map(|path| {
+                let data = openbve_formats::route::read_compatibility_signals(&path).ok()?;
+                (!data.name.is_empty() && !data.heads.is_empty()).then_some((data.name, path))
+            })
+            .collect::<Vec<_>>();
+        sets.sort();
+        sets.dedup_by(|a, b| a.0 == b.0);
+        sets
+    })
+}

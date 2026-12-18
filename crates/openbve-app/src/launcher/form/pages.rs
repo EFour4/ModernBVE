@@ -1,6 +1,7 @@
 // Native option keys and invariant enum values stay separate from translated text.
 use super::*;
 mod devices;
+mod impact;
 pub(super) use devices::Devices;
 
 pub(super) fn language(code: &str) -> Result<Language> {
@@ -74,6 +75,7 @@ pub(super) struct Setting {
     pub(super) section: &'static str,
     pub(super) key: &'static str,
     caption: Text,
+    impact: ([usize; 3], Text),
     kind: Kind,
     range: Range,
     pub(super) choices: Vec<String>,
@@ -263,6 +265,8 @@ pub(super) fn fields() -> Result<Vec<Setting>> {
             ),
         };
         out.push(Setting {
+            impact: impact::description(key)
+                .with_context(|| format!("missing performance description for {key}"))?,
             tab,
             col,
             group,
@@ -283,6 +287,8 @@ impl Form {
         self.options_tab = tab;
     }
     pub(super) fn select_setting(&mut self, index: usize, val: &str) -> Result<()> {
+        self.inspect = Some(index);
+        self.options.set("quality", "preset", "Custom")?;
         let f = &self.fields[index];
         let o = &mut self.options;
         let k = f.key;
@@ -335,6 +341,9 @@ impl Form {
                 val
             },
         )?;
+        if k == "frameGeneration" && val != "dlss" {
+            o.set("quality", "multiplier", "2")?;
+        }
         match k {
             "Graphics Backend" if val != "DirectX 12" => {
                 clear_rr(o)?;
@@ -423,10 +432,13 @@ impl Form {
     }
 
     pub(super) fn options_page(&mut self, ui: &mut Ui, w: i32, h: i32) {
+        self.bar(ui, w);
+        let hw = self.capabilities();
+        let h = h - 60;
         let lang = &self.lang;
         self.widgets.tabs(
             ui,
-            [162, 36, w - 164, h - 39],
+            [162, 65, w - 164, h - 68],
             &["tab0", "tab1", "tab2", "tab3"].map(|k| term(lang, k)),
             self.options_tab,
             Hit::OptionsTab,
@@ -434,22 +446,26 @@ impl Form {
         let mut popup = None;
         let mut tip = None;
         let bg = SECTIONS[3].3;
-        ui.rect([163, 59, w - 167, h - 63], bg);
+        ui.rect([163, 88, w - 167, h - 92], bg);
         let columns = if self.options_tab == 2 { 1 } else { 2 };
         let width = (w - 174) / columns - 4;
         let mut end = 0;
         for col in 0..columns {
             let x = 168 + col * (width + 6);
-            let mut y = 64;
+            let mut y = 93;
             let items: Vec<_> = self
                 .fields
                 .iter()
                 .enumerate()
-                .filter(|(_, f)| f.tab == self.options_tab && f.col == col as usize)
+                .filter(|(_, f)| {
+                    f.tab == self.options_tab
+                        && f.col == col as usize
+                        && crate::hardware::visible(hw, f.key, "")
+                })
                 .collect();
             let groups = items.chunk_by(|a, b| a.1.group.0 == b.1.group.0).count() as i32;
             let row = ((h - y - 6 - 26 * groups) / (items.len() as i32).max(1))
-                .clamp(18, if columns == 1 { 36 } else { 28 });
+                .clamp(15, if columns == 1 { 36 } else { 28 });
             for rows in items.chunk_by(|a, b| a.1.group.0 == b.1.group.0) {
                 group(
                     ui,
@@ -473,16 +489,23 @@ impl Form {
                     let bx = x + width - side - 8;
                     let bw = side;
                     let box_rect = [bx, y + 1, bw, row - 3];
-                    let blocked = !self
-                        .devices
-                        .supports(key, "", &self.graphics, &self.options);
+                    if contains(line, self.widgets.pointer) && self.popup.is_none() {
+                        self.inspect = Some(i);
+                    }
+                    let blocked = (key == "antiAliasingLevel"
+                        && matches!(
+                            self.options.get("quality", "upscaler"),
+                            Some("dlss4" | "fsr3")
+                        ))
+                        || self.live
+                            && matches!(
+                                key,
+                                "Graphics Backend" | "GPU Adapter" | "Reverse Consist"
+                            );
                     let color = if blocked { 0x717771 } else { INK };
-                    if blocked && contains(line, self.widgets.pointer) {
-                        tip = Some(if key == "antiAliasingLevel" {
-                            "temporalAA"
-                        } else {
-                            "missing"
-                        });
+                    if blocked && key == "antiAliasingLevel" && contains(line, self.widgets.pointer)
+                    {
+                        tip = Some("temporalAA");
                     }
                     if !matches!(f.kind, Kind::Check | Kind::Radio) {
                         if key == "code" {
@@ -689,23 +712,26 @@ impl Form {
         }
         if let Some((i, [left, top, bw, bh])) = popup {
             let f = &self.fields[i];
-            let rows = f.choices.len().clamp(1, 19);
-            let cols = f.choices.len().div_ceil(rows).max(1) as i32;
+            let choices = f
+                .choices
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| crate::hardware::visible(hw, f.key, v))
+                .collect::<Vec<_>>();
+            let rows = choices.len().clamp(1, 19);
+            let cols = choices.len().div_ceil(rows).max(1) as i32;
             let width = bw.max(195).min((w - 16) / cols);
             let x = left.min(w - 8 - width * cols);
             let y = (top + bh).min(h - 8 - rows as i32 * 23);
-            for (n, value) in f.choices.iter().enumerate() {
+            for (n, (original, value)) in choices.into_iter().enumerate() {
                 let r = [
                     x + (n / rows) as i32 * width,
                     y + (n % rows) as i32 * 23,
                     width,
                     23,
                 ];
-                let enabled = self
-                    .devices
-                    .supports(f.key, value, &self.graphics, &self.options);
                 let hot = contains(r, self.widgets.pointer);
-                let selected = enabled && (hot || value == f.value(&self.options));
+                let selected = hot || value == f.value(&self.options);
                 ui.rect(r, if selected { SELECT } else { WHITE });
                 let title = f.name(lang, value);
                 label(
@@ -713,22 +739,13 @@ impl Form {
                     [r[0] + 6, r[1], width - 8, 23],
                     &title,
                     false,
-                    if selected {
-                        WHITE
-                    } else if enabled {
-                        INK
-                    } else {
-                        EDGE
-                    },
+                    if selected { WHITE } else { INK },
                 );
-                if enabled {
-                    self.widgets.hit(r, Hit::Choice(n));
-                } else if hot {
-                    tip = Some(if value == "cnn" { "removed" } else { "missing" });
-                }
+                self.widgets.hit(r, Hit::Choice(original));
             }
             ui.border([x, y, width * cols, rows as i32 * 23], EDGE);
         }
+        self.footer(ui, w, h);
         if let Some(id) = tip {
             let [x, y] = self.widgets.pointer;
             let text = term(lang, id);
@@ -770,6 +787,7 @@ impl Form {
     }
     pub(super) fn option_hit(&mut self, index: usize) -> Result<()> {
         if self.fields[index].kind == Kind::Spin {
+            self.inspect = Some(index);
             self.number = Some((index, String::new()));
             return Ok(());
         }
@@ -787,6 +805,16 @@ impl Form {
     }
     pub(super) fn choose(&mut self, n: usize) -> Result<()> {
         match self.popup.take() {
+            Some(Hit::Signals) => {
+                if let Some((title, _)) = crate::ui::signal_sets().get(n) {
+                    self.options.set("route", "Default Signals", title)?;
+                }
+            }
+            Some(Hit::History(i)) => {
+                if let Some(path) = self.panes[i].folders().get(n) {
+                    self.navigate(i, path.clone(), true);
+                }
+            }
             Some(Hit::Mode) => self.options.set("simulation", "mode", MODES[n])?,
             Some(Hit::Browser(i, 2)) => {
                 self.options.set(
@@ -936,7 +964,7 @@ fn arrow(ui: &mut Ui, [x, y, w, h]: Rect, up: bool, c: u32) {
         );
     }
 }
-fn check(ui: &mut Ui, [x, y, w, h]: Rect, title: &str, on: bool, enabled: bool) {
+pub(super) fn check(ui: &mut Ui, [x, y, w, h]: Rect, title: &str, on: bool, enabled: bool) {
     let r = [x, y + (h - 13) / 2, 13, 13];
     ui.rect(
         r,

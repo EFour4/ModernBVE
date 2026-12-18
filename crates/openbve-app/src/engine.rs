@@ -113,6 +113,7 @@ pub enum Action {
 
 pub struct Engine<'a> {
     pub debug: terminal::Session,
+    preferences: crate::Config,
     route: &'a Route,
     world: World<'a>,
     id: TrainId,
@@ -121,6 +122,7 @@ pub struct Engine<'a> {
     automatic: bool,
     timetable: bool,
     cab_offset: f64,
+    cab_sway: bool,
     wiper_speed: u8,
     time_factor: f64,
     axis_emergency: bool,
@@ -168,7 +170,7 @@ impl<'a> Engine<'a> {
         route: &'a Route,
         mut train: Train,
         plugin: Option<Safety>,
-        audio: Soundscape,
+        mut audio: Soundscape,
         display: Box<dyn Display + 'a>,
         extent: [u32; 2],
         label: String,
@@ -190,11 +192,13 @@ impl<'a> Engine<'a> {
                 .get("simulation", "loadingsway")
                 .is_some_and(|s| s.eq_ignore_ascii_case("true")),
         );
+        audio.apply_preferences(&settings);
         audio.configure_doors(&mut train);
         let anchor = camera::track_anchor(&train);
         let id = world.add(train, Driver::Manual(controls));
         Self {
             debug: Default::default(),
+            preferences: settings.clone(),
             time_factor: settings
                 .get("simulation", "acceleratedtimefactor")
                 .and_then(|v| v.parse::<u32>().ok())
@@ -216,6 +220,7 @@ impl<'a> Engine<'a> {
             automatic: false,
             timetable: false,
             cab_offset: 0.,
+            cab_sway: enabled("cabSway"),
             wiper_speed: 0,
             rig: Default::default(),
             trace_cab_motion: std::env::var("OPENBVE_CAB_MOTION").is_ok_and(|s| s == "1"),
@@ -813,6 +818,9 @@ impl<'a> Engine<'a> {
                 diagnostics.push(format!("{label}   CPU {:.2}   GPU {gpu} ms", t.cpu[i]));
             }
         }
+        if let Output::Window { extent, .. } = &output {
+            self.extent = *extent;
+        }
         let [width, height] = self.extent;
         let mut view = View {
             pixels: Vec::new(),
@@ -871,6 +879,11 @@ impl<'a> Engine<'a> {
             }
             Some("route-info") => self.ui.route_info.cycle(),
             _ => {}
+        }
+        if preview == Some("live-options") {
+            self.ui.menu = crate::overlay::Menu::Main;
+            self.ui.selected = 4;
+            self.menu_key(winit::keyboard::KeyCode::Enter)?;
         }
         if preview == Some("timetable") {
             self.timetable = true;
@@ -1089,6 +1102,39 @@ impl Engine<'_> {
         }
         Ok(())
     }
+    #[cfg(all(windows, test))]
+    pub fn live_state(&self) -> (u64, serde_json::Value) {
+        (self.world.ticks(), self.display.state())
+    }
+    pub fn preferences(&mut self, config: crate::Config) {
+        self.preferences = config;
+    }
+    pub fn apply_live(&mut self, mut config: crate::Config) -> Result<()> {
+        crate::hardware::sanitize(&mut config, crate::hardware::current())?;
+        let mode = self.display.update_options(&config)?;
+        self.audio.apply_preferences(&config);
+        let t = self.world.train_mut(self.id).context("missing player")?;
+        t.configure_roll(
+            config.get("simulation", "toppling") != Some("false"),
+            config.get("simulation", "derailments") != Some("false"),
+        );
+        t.configure_loading_sway(config.get("simulation", "loadingsway") == Some("true"));
+        self.axis_emergency = config.get("controls", "joystickAxisEB") != Some("false");
+        self.time_factor = config
+            .get("simulation", "acceleratedtimefactor")
+            .and_then(|v| v.parse::<u32>().ok())
+            .unwrap_or(5)
+            .clamp(2, 100) as f64;
+        self.cab_sway = config.get("simulation", "cabSway") != Some("false");
+        self.ui.console.disabled = config.get("verbosity", "terminal") == Some("false");
+        self.label = format!(
+            "{} {mode}",
+            self.label.split_whitespace().next().unwrap_or_default()
+        );
+        crate::crash::update_settings(&config);
+        self.preferences = config;
+        Ok(())
+    }
     pub fn needs_loading(&mut self) -> Result<bool> {
         let z = if self.camera == Camera::Track {
             self.anchor
@@ -1176,7 +1222,7 @@ impl Engine<'_> {
             Menu::Errors => (ui.load_log.get().map_or(0, Vec::len)
                 + usize::from(ui.audio_error.is_some()))
             .saturating_sub(1),
-            _ => 4,
+            _ => 5,
         };
         match key {
             Escape => {
@@ -1236,6 +1282,12 @@ impl Engine<'_> {
                     ui.selected = 1;
                 }
                 (Menu::Main, 4) => {
+                    ui.options = Some(std::cell::RefCell::new(crate::launcher::Form::in_game(
+                        self.preferences.clone(),
+                        crate::ui::controls()?,
+                    )?));
+                }
+                (Menu::Main, 5) => {
                     ui.menu = Menu::Quit;
                     ui.selected = 0;
                 }

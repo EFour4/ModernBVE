@@ -15,6 +15,7 @@ display.fullscreenWidth;n0:8192:1:0;Width;寬度;幅
 display.fullscreenHeight;n0:8192:1:0;Height;高度;高さ
 display.fullscreenBits;32|24|16;Color depth;色深;色深度
 @01;Sound;聲效;サウンド
+sound.volume;s0:100:1:100;Volume (%);音量（%）;音量（%）
 sound.number;n16:1024:1:40;Allowed sounds;允許聲效數目;同時再生数
 sound.range;Medium|Low|High;Range;有效範圍;可聴範囲
 @01;Controls;控制;操作
@@ -71,6 +72,7 @@ display.cameraTransitionSpeed;n0:10:0.1:0.4;Duration (s);過渡時間（秒）;�
 Parsers.xObject;1|0|2;X parser;X 物件解析器;X パーサー
 Parsers.objObject;0|1;OBJ parser;OBJ 物件解析器;OBJ パーサー
 @11;Simulation details;模擬效果詳情;シミュレーション
+simulation.cabSway;+;Cab sway;駕駛室晃動;運転台の揺れ
 simulation.toppling;+;Toppling;震動;転覆
 simulation.collisions;+;Collisions;碰撞;衝突
 simulation.derailments;+;Derailment;出軌;脱線
@@ -84,6 +86,7 @@ packages.mstsDirectory;folder;MSTS directory;MSTS 安裝目錄;MSTS インスト
 packages.compression;Zip|TarGZ|BZ2;Compression format;套件壓縮格式;圧縮形式
 @30;Backend and memory;圖形後端與記憶體;描画 API とメモリ
 display.Graphics Backend;Vulkan 1.3|DirectX 12|DirectX 11|Auto;Graphics backend;圖形後端;描画 API
+train.Reverse Consist;-;Reverse consist;反轉列車編組;編成を反転
 display.GPU Adapter;Auto|0|1|2|3|4|5|6|7;GPU adapter;顯示卡;GPU アダプター
 display.uiscalefactor;auto|75|90|100|110|125|150|175|200|225|250|300;UI scale;介面縮放;UI の拡大率
 quality.VRAM Budget;n0:65536:128:0;VRAM budget (MiB);顯示記憶體（MiB）;VRAM 予算（MiB）

@@ -89,7 +89,7 @@ struct Voice {
 }
 
 impl Voice {
-    fn render(&mut self, listener: Listener, rate: u32, out: &mut [[f32; 2]]) {
+    fn render(&mut self, listener: Listener, rate: u32, out: &mut [[f32; 2]], audible: bool) {
         let source = self.emitter;
         let offset = source.position - listener.position;
         let direction = offset.normalize_or_zero();
@@ -110,6 +110,13 @@ impl Voice {
             return;
         }
         let samples = self.clip.samples();
+        if !audible {
+            self.cursor += step * out.len() as f64;
+            if self.looping {
+                self.cursor %= samples.len() as f64;
+            }
+            return;
+        }
         for frame in out {
             let i = self.cursor as usize;
             let Some(&a) = samples.get(i) else {
@@ -186,6 +193,7 @@ impl Echo {
 
 /// Deterministic headless stereo mixer. Floating point output has headroom above unity.
 pub struct Mixer {
+    limit: usize,
     rate: u32,
     voices: Vec<Voice>,
     next: u64,
@@ -200,6 +208,7 @@ impl Mixer {
         Ok(Self {
             rate,
             voices: Vec::new(),
+            limit: usize::MAX,
             next: 0,
             echo: None,
         })
@@ -228,6 +237,9 @@ impl Mixer {
             None
         };
         Ok(())
+    }
+    pub fn set_voice_limit(&mut self, n: usize) {
+        self.limit = n.max(1);
     }
     pub fn voices(&self) -> usize {
         self.voices.len()
@@ -265,8 +277,19 @@ impl Mixer {
     }
     pub fn render(&mut self, listener: Listener, out: &mut [[f32; 2]]) {
         out.fill([0.; 2]);
-        for voice in &mut self.voices {
-            voice.render(listener, self.rate, out);
+        // Virtualize quiet voices while preserving loop phase and one-shot lifetimes.
+        if self.voices.len() > self.limit {
+            let gain = |v: &Voice| {
+                v.emitter
+                    .stereo_gain(listener, v.playback.gain)
+                    .into_iter()
+                    .sum::<f32>()
+            };
+            self.voices
+                .select_nth_unstable_by(self.limit, |a, b| gain(b).total_cmp(&gain(a)));
+        }
+        for (i, voice) in self.voices.iter_mut().enumerate() {
+            voice.render(listener, self.rate, out, i < self.limit);
         }
         self.voices
             .retain(|v| v.looping || v.cursor < (v.clip.samples().len() as f64));

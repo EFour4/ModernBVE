@@ -493,7 +493,15 @@ impl Engine<'_> {
             }
         } else {
             if mode == Camera::Cab && self.display.has_animated_cab() {
-                seated_pose(&mut pose, view, train.driver_motion(alpha));
+                seated_pose(
+                    &mut pose,
+                    view,
+                    if self.cab_sway {
+                        train.driver_motion(alpha)
+                    } else {
+                        DriverMotion::default()
+                    },
+                );
             } else {
                 let local =
                     glam::DQuat::from_euler(glam::EulerRot::YXZ, view.yaw, view.pitch, view.roll);

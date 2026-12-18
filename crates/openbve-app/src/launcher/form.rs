@@ -115,8 +115,9 @@ enum Hit {
     Item(usize, usize),
     Detail(usize, usize),
     Location(usize),
-    Back(usize),
-    Up(usize),
+    History(usize),
+    Signals,
+    Reverse,
     Root(usize),
     Scroll(usize, i32),
     Map,
@@ -124,6 +125,9 @@ enum Hit {
     Edit(EditAction),
     Setting(usize),
     OptionsTab(usize),
+    Preset(usize),
+    AutoDetect,
+    Apply,
     Adjust(usize, i32),
     Slide(usize, i32, i32),
     Plugin(usize),
@@ -272,12 +276,19 @@ pub struct Form {
     slider: Option<(usize, i32, i32)>,
     number: Option<(usize, String)>,
     options_tab: usize,
+    live: bool,
+    pub apply: bool,
+    inspect: Option<usize>,
+    hw: openbve_rhi::HardwareCapabilities,
     popup: Option<Hit>,
     status: String,
 }
 
 impl Form {
     pub fn new(options: Options, controls: Controls) -> Result<Self> {
+        Self::create(options, controls, false)
+    }
+    fn create(options: Options, controls: Controls, live: bool) -> Result<Self> {
         let fields = pages::fields()?;
         let mut options = options;
         options.canonical_filtering()?;
@@ -306,8 +317,15 @@ impl Form {
             .collect();
         Ok(Self {
             about: false,
+            live,
+            apply: false,
+            inspect: None,
+            hw: crate::hardware::current(),
             graphics: String::new(),
-            panes: [Browser::new(&options, 0)?, Browser::new(&options, 1)?],
+            panes: [
+                Browser::new(&options, 0, !live)?,
+                Browser::new(&options, 1, !live)?,
+            ],
             focus: 0,
             address: None,
             clipboard: None,
@@ -349,6 +367,20 @@ impl Form {
                 p.loading || (p.selected.is_some() && p.detail.is_none() && p.error.is_empty())
             })
     }
+    pub fn preview_settings(&mut self, kind: &str, route: &Path, train: &Path) -> Result<()> {
+        self.panes[0].encoding = 3;
+        self.preview(route, train, false)?;
+        self.panes[0].detail_tab = 4;
+        self.panes[1].detail_tab = 4;
+        self.options.set("route", "Default Signals", "KCR")?;
+        self.options.set("train", "Reverse Consist", "true")?;
+        self.popup = match kind {
+            "start-history" => Some(Hit::History(0)),
+            "start-signals" => Some(Hit::Signals),
+            _ => None,
+        };
+        Ok(())
+    }
     pub fn preview(&mut self, route: &Path, train: &Path, gradient: bool) -> Result<()> {
         self.panes[0].capture(route, false)?;
         self.panes[1].capture(train, true)?;
@@ -361,6 +393,10 @@ impl Form {
         Ok(())
     }
     pub fn draw(&mut self, ui: &mut Ui, w: i32, h: i32) -> Result<()> {
+        if self.live {
+            self.live_draw(ui, w, h);
+            return Ok(());
+        }
         if self.panes[0].poll(&mut self.options, false)? && self.default_train {
             self.suggest();
         }
@@ -442,6 +478,10 @@ impl Form {
         self.editor.release();
         self.dragging = false;
     }
+    pub fn press(&mut self) {
+        let [x, y] = self.widgets.pointer;
+        self.click(x, y, false);
+    }
     pub fn click(&mut self, x: i32, y: i32, double: bool) {
         self.move_to(x, y);
         self.status.clear();
@@ -483,7 +523,13 @@ impl Form {
             }
             Hit::Link(link) => link.open()?,
             Hit::DismissAbout => {}
-            Hit::OptionsTab(index) => self.options_tab = index,
+            Hit::OptionsTab(index) => {
+                self.options_tab = index;
+                self.inspect = None;
+            }
+            Hit::Preset(i) => self.preset(i)?,
+            Hit::AutoDetect => self.preset(crate::hardware::auto(self.capabilities()))?,
+            Hit::Apply => self.apply = true,
             Hit::Close => self.action = Some(Action::Close),
             Hit::Page(i) => {
                 self.page = i;
@@ -491,7 +537,19 @@ impl Form {
                 self.popup = None;
             }
             Hit::Start => self.launch()?,
-            Hit::Mode | Hit::Browser(_, 2) => self.popup = Some(hit),
+            Hit::Reverse => {
+                let state = self.options.get("train", "Reverse Consist") != Some("true");
+                self.options.set(
+                    "train",
+                    "Reverse Consist",
+                    if state { "true" } else { "false" },
+                )?;
+            }
+            Hit::History(i) => {
+                self.focus = i;
+                self.popup = Some(hit);
+            }
+            Hit::Signals | Hit::Mode | Hit::Browser(_, 2) => self.popup = Some(hit),
             Hit::Setting(i) => self.option_hit(i)?,
             Hit::Adjust(i, d) => self.setting_input(i, d)?,
             Hit::Slide(i, start, w) => {
@@ -507,6 +565,7 @@ impl Form {
             }
             Hit::Browser(i, n) => {
                 self.focus = i;
+                self.panes[i].highlighted = None;
                 self.panes[i].tab = n;
                 self.panes[i].offset = 0;
             }
@@ -514,8 +573,10 @@ impl Form {
                 self.focus = i;
                 if let Some(item) = self.panes[i].items().get(index).cloned() {
                     if item.folder {
-                        if !double {
+                        if double {
                             self.navigate(i, item.path, false);
+                        } else {
+                            self.panes[i].highlighted = Some(index);
                         }
                     } else {
                         if i == 1 {
@@ -529,8 +590,7 @@ impl Form {
             }
             Hit::Location(i) => self.focus_address(i, double),
             Hit::Root(i) => self.navigate(i, self.panes[i].root.clone(), false),
-            Hit::Back(i) => self.go_back(i),
-            Hit::Up(i) => self.go_up(i),
+
             Hit::Detail(i, n) => {
                 self.panes[i].detail_tab = n;
                 self.panes[i].scroll = 0;
@@ -616,6 +676,11 @@ impl Form {
             }
             return;
         }
+        if self.live && code == KeyCode::Enter && modifiers == 2 {
+            self.finish_number();
+            self.apply = true;
+            return;
+        }
         if self.page == 3 && self.edit_number(code, text) {
             return;
         }
@@ -655,5 +720,86 @@ impl Form {
         self.action = Some(Action::Start(selection(0)?, selection(1)?));
         self.options = next;
         Ok(())
+    }
+}
+
+impl Form {
+    #[cfg(all(windows, test))]
+    pub fn change_setting(&mut self, key: &str, val: &str) -> Result<()> {
+        let index = self
+            .fields
+            .iter()
+            .position(|f| f.key == key)
+            .context("missing setting")?;
+        anyhow::ensure!(
+            crate::hardware::visible(crate::hardware::current(), key, val),
+            "hidden option {key}={val}"
+        );
+        self.select_setting(index, val)
+    }
+    pub fn in_game(c: Options, controls: Controls) -> Result<Self> {
+        let mut form = Self::create(c, controls, true)?;
+        form.options_preview(3);
+        Ok(form)
+    }
+    pub fn failure(&mut self, msg: String) {
+        self.apply = false;
+        self.status = msg;
+    }
+    fn live_draw(&mut self, ui: &mut Ui, w: i32, h: i32) {
+        self.widgets.hits.clear();
+        self.widgets.active_page = self.page;
+        ui.fill([0, 0, w, h], 0x101d28, 185);
+        ui.rect([160, 0, w - 160, h], SECTIONS[3].3);
+        ui.rect([160, 0, w - 160, 32], 0x597737);
+        let title = pages::term(
+            &self.lang,
+            if self.page == 2 {
+                "panel.controls"
+            } else {
+                "panel.options"
+            },
+        );
+        ui.text(172, 7, title, 16, true, WHITE);
+        ui.brand(29, 22, 100);
+        for (n, id, key) in [
+            (0, Hit::Page(3), "panel.options"),
+            (1, Hit::Page(2), "panel.controls"),
+            (2, Hit::Apply, "apply"),
+            (3, Hit::Close, "cancel"),
+        ] {
+            self.widgets.button(
+                ui,
+                [9, 148 + n * 37, 142, 29],
+                id,
+                pages::term(&self.lang, key),
+                true,
+            );
+        }
+        label(
+            ui,
+            [18, 306, 138, 25],
+            "Ctrl + Enter   /   Esc",
+            false,
+            WHITE,
+        );
+        let mut y = 343;
+        for s in [
+            self.hw.architecture,
+            &format!("{} MiB", self.hw.dedicated >> 20),
+            &format!("{} CPU", self.hw.logical),
+        ] {
+            label(ui, [18, y, 136, 20], s, false, WHITE);
+            y += 22;
+        }
+        if !self.status.is_empty() {
+            ui.rect([7, 425, 146, 180], 0xffefde);
+            start::paragraph(ui, [10, 430, 140, 166], &self.status, 0);
+        }
+        if self.page == 2 {
+            self.controls_page(ui, w, h);
+        } else {
+            self.options_page(ui, w, h);
+        }
     }
 }

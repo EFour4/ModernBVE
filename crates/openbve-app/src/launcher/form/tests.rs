@@ -41,10 +41,13 @@ fn navigate_outside_default_root_and_remember_independent_folders() -> Result<()
         form.navigate(i, root.clone(), false);
         settle_browser(&mut form, &mut ui)?;
         assert_eq!(form.panes[i].rows[0].name, "..");
-        click_control(&mut form, Hit::Up(i))?;
+        form.focus = i;
+        form.key(KeyCode::Backspace, "", 0);
         settle_browser(&mut form, &mut ui)?;
         assert_eq!(form.panes[i].dir, temp.path());
-        click_control(&mut form, Hit::Back(i))?;
+        click_control(&mut form, Hit::History(i))?;
+        settle_browser(&mut form, &mut ui)?;
+        click_control(&mut form, Hit::Choice(1))?;
         settle_browser(&mut form, &mut ui)?;
         assert_eq!(form.panes[i].dir, root);
         form.panes[i].offset = 7;
@@ -297,7 +300,7 @@ fn options_pages_round_trip_each_control_and_preserve_unrelated_scalars() -> Res
 }
 
 #[test]
-fn missing_content_on_first_launch_keeps_details_hidden() -> Result<()> {
+fn missing_content_on_first_launch_keeps_details_visible() -> Result<()> {
     let mut form = Form::new(Options::default(), Controls::default())?;
     let mut ui = Ui::new()?;
     for pane in &mut form.panes {
@@ -306,7 +309,7 @@ fn missing_content_on_first_launch_keeps_details_hidden() -> Result<()> {
     }
     ui.begin([859, 661]);
     form.draw(&mut ui, 859, 661)?;
-    assert_eq!(form.details, [[0; 4]; 2]);
+    assert!(form.details.iter().all(|r| r[2] > 0 && r[3] > 0));
     assert!(form.panes.iter().all(|p| !p.scan_error.is_empty()));
     Ok(())
 }
@@ -336,14 +339,14 @@ fn runtime_sidebar_and_train_default_tab_match_formmain() -> Result<()> {
     }
     assert_eq!(hit(&form, Hit::Close)?, [8, 629, 144, 26]);
     assert_eq!(form.lists[0][2], form.lists[1][2]);
-    assert!(hit(&form, Hit::Detail(0, 0)).is_err());
-    assert!(hit(&form, Hit::Detail(1, 0)).is_err());
+    assert!(hit(&form, Hit::Detail(0, 0)).is_ok());
+    assert!(hit(&form, Hit::Detail(1, 0)).is_ok());
     assert!(hit(&form, Hit::Browser(0, 2)).is_err());
     form.panes[0].selected = Some(form.panes[0].root.join("Harbour.csv"));
     form.panes[0].detail = Some(Default::default());
     draw(&mut form, &mut ui)?;
     let settings = hit(&form, Hit::Detail(0, 4))?;
-    assert!(hit(&form, Hit::Detail(1, 0)).is_err());
+    assert!(hit(&form, Hit::Detail(1, 0)).is_ok());
     assert!(hit(&form, Hit::Detail(0, 2))?[0] < hit(&form, Hit::Detail(0, 3))?[0]);
     form.click(settings[0] + 2, settings[1] + 4, false);
     draw(&mut form, &mut ui)?;
@@ -467,5 +470,96 @@ fn missing_default_train_clears_selection_and_disables_start() -> Result<()> {
     assert!(f.panes[1].error.contains("Absent train"));
     assert!(f.launch().is_err());
     assert!(f.options.recent(RECENT[0]).is_empty());
+    Ok(())
+}
+
+#[test]
+fn reverse_spawn_parity() -> Result<()> {
+    let mut dat = crate::demo_train()?;
+    let mut consist = dat.consist()?;
+    let mut car = consist.cars[0].clone();
+    car.body.axles = [-6., 8.];
+    car.front_bogie.axles = [-1., 2.];
+    car.length = 22.;
+    consist.cars[0].coupler.distances = [0.12, 0.25];
+    consist.cars.push(car);
+    let last = consist.cars.len() - 1;
+    let old = dat.cab.car.0;
+    consist.reverse(&mut dat);
+    assert_eq!(dat.cab.car.0, last - old);
+    assert_eq!(consist.cars[0].length, 22.);
+    assert_eq!(consist.cars[0].body.axles, [-8., 6.]);
+    assert_eq!(consist.cars[0].rear_bogie.axles, [-2., 1.]);
+    assert!(consist.cars[0].body.reversed);
+    assert_eq!(consist.cars[last - 1].coupler.distances, [0.12, 0.25]);
+    consist.reverse(&mut dat);
+    assert_eq!(dat.cab.car.0, old);
+    assert!(!consist.cars[last].body.reversed);
+    Ok(())
+}
+
+#[test]
+fn pause_options_gate_real_hit_targets_and_hold_edits_until_apply() -> Result<()> {
+    let mut ui = Ui::new()?;
+    let mut f = Form::in_game(
+        Options::parse("[display]\nGraphics Backend = DirectX 12\n[train]\nReverse Consist = true"),
+        Controls::default(),
+    )?;
+    let field = |key: &str| {
+        f.fields
+            .iter()
+            .position(|s| s.key == key)
+            .context("test field")
+    };
+    let fixed = [
+        field("Graphics Backend")?,
+        field("Reverse Consist")?,
+        field("GPU Adapter")?,
+    ];
+    let pipeline = field("Graphics Mode")?;
+    let rt = field("rtSun")?;
+    let dlss = field("dlssPreset")?;
+    let fg = field("multiplier")?;
+    let draw = |f: &mut Form, ui: &mut Ui| -> Result<()> {
+        ui.begin([859, 661]);
+        f.draw(ui, 859, 661)
+    };
+    for name in openbve_rhi::hardware::PROFILES {
+        f.hw = openbve_rhi::HardwareCapabilities::simulated(name).context("profile")?;
+        draw(&mut f, &mut ui)?;
+        click_control(&mut f, Hit::AutoDetect)?;
+        draw(&mut f, &mut ui)?;
+        assert_eq!(
+            f.options.get("quality", "preset"),
+            Some(crate::hardware::PRESETS[crate::hardware::auto(f.hw)])
+        );
+        let visible = |f: &Form, hit| f.widgets.hits.iter().any(|(_, h)| *h == hit);
+        for i in fixed {
+            assert!(!visible(&f, Hit::Setting(i)));
+        }
+        assert_eq!(f.options.get("train", "Reverse Consist"), Some("true"));
+        assert_eq!(
+            visible(&f, Hit::Preset(4)),
+            crate::hardware::overdrive(f.hw)
+        );
+        assert_eq!(visible(&f, Hit::Setting(rt)), f.hw.hardware_rt);
+        assert_eq!(visible(&f, Hit::Setting(dlss)), f.hw.dlss);
+        click_control(&mut f, Hit::Setting(fg))?;
+        draw(&mut f, &mut ui)?;
+        assert_eq!(visible(&f, Hit::Choice(2)), f.hw.mfg);
+        f.key(KeyCode::Escape, "", 0);
+        draw(&mut f, &mut ui)?;
+        click_control(&mut f, Hit::Setting(pipeline))?;
+        draw(&mut f, &mut ui)?;
+        assert_eq!(visible(&f, Hit::Choice(3)), f.hw.hardware_rt);
+        assert_eq!(visible(&f, Hit::Choice(4)), f.hw.hardware_rt);
+        click_control(&mut f, Hit::Choice(1))?;
+        assert_eq!(f.options.get("quality", "preset"), Some("Custom"));
+        assert_eq!(f.options.get("quality", "Graphics Mode"), Some("Classic"));
+        assert!(!f.apply && f.action.is_none());
+    }
+    draw(&mut f, &mut ui)?;
+    click_control(&mut f, Hit::Apply)?;
+    assert!(f.apply);
     Ok(())
 }

@@ -345,3 +345,31 @@ fn car_drives_looping_and_transient_voices() -> Result<(), AudioError> {
     assert_eq!(mixer.voices(), 0);
     Ok(())
 }
+
+#[test]
+fn live_voice_limit_keeps_loop_phase_and_expires_virtual_one_shots() -> Result<(), AudioError> {
+    let mut mixer = Mixer::new(8000)?;
+    let near = Emitter::default();
+    let quiet = Playback {
+        gain: 0.25,
+        ..Default::default()
+    };
+    mixer.play(
+        Clip::mono(8000, vec![0.; 4])?,
+        near,
+        Playback::default(),
+        true,
+    );
+    let loop_id = mixer.play(Clip::mono(8000, vec![0., 0., 1., 0.])?, near, quiet, true);
+    let once = mixer.play(Clip::mono(8000, vec![1.; 2])?, near, quiet, false);
+    mixer.set_voice_limit(1);
+    let mut out = [[0.; 2]; 2];
+    mixer.render(Listener::default(), &mut out);
+    assert_eq!(out, [[0.; 2]; 2]);
+    assert!(!mixer.is_playing(once));
+    assert!(mixer.is_playing(loop_id));
+    mixer.set_voice_limit(2);
+    mixer.render(Listener::default(), &mut out);
+    assert!(out[0][0] > 0.1 && out[1][0] == 0.);
+    Ok(())
+}

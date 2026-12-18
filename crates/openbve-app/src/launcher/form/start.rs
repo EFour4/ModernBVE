@@ -70,9 +70,7 @@ impl Form {
                 SECTIONS[0].3,
             );
             self.browser(ui, i, [x + 8, y + 16, lh - 16, group_height - 24]);
-            // formMain.Start keeps each groupbox hidden until its own selection.
-            self.details[i] = [0; 4];
-            if self.panes[i].selected.is_some() || !self.panes[i].error.is_empty() {
+            {
                 group(
                     ui,
                     right,
@@ -127,6 +125,47 @@ impl Form {
             ready,
         );
         match self.popup {
+            Some(Hit::History(i)) => {
+                if let Some(([x, y, width, height], _)) = self
+                    .widgets
+                    .hits
+                    .iter()
+                    .find(|(_, hit)| *hit == Hit::Location(i))
+                    .copied()
+                {
+                    let folders = self.panes[i].folders();
+                    let top = (y + height).min(h - 19 * folders.len() as i32);
+                    for (n, path) in folders.iter().enumerate() {
+                        let row = [x, top + 19 * n as i32, width + 22, 19];
+                        let selected = n == 0 || contains(row, self.widgets.pointer);
+                        ui.rect(row, if selected { SELECT } else { 0xffffff });
+                        label(
+                            ui,
+                            [row[0] + 3, row[1], row[2] - 5, 19],
+                            &path.to_string_lossy(),
+                            false,
+                            if selected { 0xffffff } else { INK },
+                        );
+                        self.widgets.hit(row, Hit::Choice(n));
+                    }
+                }
+            }
+            Some(Hit::Signals) => {
+                let [x, y, width, _] = self.details[0];
+                let left = x + width / 3;
+                let sets = crate::ui::signal_sets();
+                for (n, (name, _)) in sets.iter().enumerate() {
+                    let row = [left, y + 25 + 17 * n as i32, width - width / 3 - 5, 17];
+                    let over = contains(row, self.widgets.pointer);
+                    ui.rect(row, if over { SELECT } else { 0xffffff });
+                    label(ui, row, name, false, if over { 0xffffff } else { INK });
+                    self.widgets.hit(row, Hit::Choice(n));
+                }
+                ui.border(
+                    [left, y + 25, width - width / 3 - 5, sets.len() as i32 * 17],
+                    SELECT,
+                );
+            }
             Some(Hit::Mode) => {
                 for (n, value) in MODES.iter().enumerate() {
                     let name = tr(
@@ -146,7 +185,8 @@ impl Form {
             Some(Hit::Browser(i, 2)) => {
                 let y = self.details[i][1];
                 for (n, (name, _)) in ENCODINGS.iter().enumerate() {
-                    let top = (y + 32).min(h - 8 - 24 * ENCODINGS.len() as i32);
+                    let top = (y + 28 + if i == 0 { 25 } else { 0 })
+                        .min(h - 8 - 24 * ENCODINGS.len() as i32);
                     self.widgets.button(
                         ui,
                         [w - 167, top + 24 * n as i32, 136, 24],
@@ -257,7 +297,9 @@ impl Form {
         for (n, item) in items.iter().enumerate().skip(p.offset).take(visible) {
             let y = top + ((n - p.offset) as i32) * ROW;
             let row = [x + 5, y, list_w, ROW];
-            let selected = p.selected.as_ref() == Some(&item.path);
+            let selected = p
+                .highlighted
+                .map_or_else(|| p.selected.as_ref() == Some(&item.path), |j| j == n);
             if selected {
                 let highlight = (ui.width(&item.name, 12, false) + 3).min(list_w - 19);
                 ui.rect([x + 24, y, highlight, ROW], SELECT);
@@ -349,6 +391,39 @@ impl Form {
             let split = aw / 3;
             let left = ax + split;
             let width = aw - split - 5;
+            let native = |key: &'static str| pages::term(&self.lang, key);
+            if index == 0 {
+                label(
+                    ui,
+                    [ax + 3, ay + 3, split - 6, 22],
+                    native("defaultSignals"),
+                    false,
+                    INK,
+                );
+                let title = self
+                    .options
+                    .get("route", "Default Signals")
+                    .unwrap_or("Japanese");
+                self.widgets.button(
+                    ui,
+                    [left, ay + 3, width, 22],
+                    Hit::Signals,
+                    &format!("{title}   ▾"),
+                    true,
+                );
+            } else {
+                let row = [left, ay + 54, width, 21];
+                pages::check(
+                    ui,
+                    row,
+                    native("reverseConsist"),
+                    self.options.get("train", "Reverse Consist") == Some("true"),
+                    true,
+                );
+                self.widgets.hit(row, Hit::Reverse);
+            }
+            let offset = if index == 0 { 25 } else { 0 };
+            let ay = ay + offset;
             label(
                 ui,
                 [ax + 3, ay + 3, split - 6, 22],
@@ -379,6 +454,8 @@ impl Form {
                     true,
                 );
             }
+            let ay = ay + 25 - offset;
+            let ah = ah - 25;
             label(
                 ui,
                 [ax + 3, ay + 54, split - 6, 22],

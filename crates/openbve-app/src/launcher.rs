@@ -2,7 +2,7 @@
 mod form;
 use crate::ui::{self, Ui};
 use anyhow::{Context, Result};
-use form::Form;
+pub(crate) use form::Form;
 use openbve_rhi::Buffer;
 use openbve_rhi::{BufferKind, CommandEncoder, Device, PresentDevice, Queue, WindowHandle};
 use std::{
@@ -343,7 +343,9 @@ pub fn run<D: PresentDevice>(
     customize: bool,
 ) -> Result<Action> {
     std::fs::create_dir_all(ui::settings())?;
-    let mut form = Form::new(ui::options()?, ui::controls()?)?;
+    let mut options = ui::options()?;
+    crate::hardware::initial(&mut options, crate::hardware::current())?;
+    let mut form = Form::new(options, ui::controls()?)?;
     form.graphics = format!("{backend:?} · {}", device.adapter_info().name);
     if customize {
         form.customize();
@@ -391,10 +393,21 @@ pub fn preview<D: Device>(
         "zh-HK".into()
     };
     options.set("language", "code", &lang)?;
+    let hw = crate::hardware::current();
+    crate::hardware::initial(&mut options, hw)?;
+    if kind.starts_with("options") && std::env::var_os("MODERNBVE_PREVIEW_AUTO").is_some() {
+        crate::hardware::preset(&mut options, hw, crate::hardware::auto(hw))?;
+    }
     let mut form = Form::new(options, ui::controls()?)?;
     form.graphics = format!("{backend:?} · {}", device.adapter_info().name);
     if let Some(tab) = kind.strip_prefix("options") {
         form.options_preview(tab.parse::<usize>()? - 1);
+    } else if kind.starts_with("start-") {
+        form.preview_settings(
+            kind,
+            route.context("preview requires /route")?,
+            train.context("preview requires /train")?,
+        )?;
     } else if matches!(kind, "controls" | "about") {
         form.customize();
         form.key(winit::keyboard::KeyCode::Home, "", 0);

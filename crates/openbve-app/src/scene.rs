@@ -244,6 +244,7 @@ pub trait Display {
     fn state(&self) -> serde_json::Value;
     fn inspector(&mut self) -> &mut inspect::Inspector;
     fn configure(&mut self, settings: inspect::Settings) -> Result<()>;
+    fn update_options(&mut self, c: &crate::Config) -> Result<String>;
     fn speakers(&self) -> Option<&std::sync::Arc<[crate::sound::world::Placement]>> {
         None
     }
@@ -324,6 +325,9 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
     fn inspector(&mut self) -> &mut inspect::Inspector {
         &mut self.inspector
     }
+    fn update_options(&mut self, c: &crate::Config) -> Result<String> {
+        self.apply_options(c)
+    }
     fn configure(&mut self, settings: inspect::Settings) -> Result<()> {
         self.apply(settings)
     }
@@ -361,7 +365,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         self.last_camera = None;
         self.previous.clear();
         self.overlay.reposition();
-        self.renderer.reset();
+        self.renderer.release_page();
         self.streaming = Default::default();
         self.resident = None;
     }

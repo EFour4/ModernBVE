@@ -35,6 +35,7 @@ pub enum Menu {
 }
 #[derive(Default)]
 pub struct State {
+    pub options: Option<std::cell::RefCell<crate::launcher::Form>>,
     pub console: crate::debug::Console,
     pub audio_error: Option<String>,
     pub load_log: std::sync::OnceLock<Vec<String>>,
@@ -303,6 +304,12 @@ impl Overlay {
         let t = view.world.train(view.id).context("player train")?;
         let state = view.ui;
         ui.begin(extent);
+        if let Some(options) = &state.options {
+            ui.scale = sources.ui_scale.resolve(dpi).fit(extent, [859, 661]);
+            let [w, h] = ui.scale.extent(extent);
+            options.borrow_mut().draw(ui, w, h)?;
+            return Ok(ui);
+        }
         if let Some(map) = &state.switch_map {
             ui.scale = sources.ui_scale.resolve(dpi).fit(extent, [400, 225]);
             map.draw(ui, &skin.lang, view.world, ui.scale.extent(extent));
@@ -764,9 +771,23 @@ fn menu(ui: &mut Ui, skin: &Skin, s: &State, r: &Route, t: &Train, [w, h]: [i32;
             ("jump", "Jump to station"),
             ("exit", "Exit to main menu"),
             ("customize_controls", "Customize controls"),
+            ("options", "Options"),
             ("quit", "Quit"),
         ]
-        .map(|(a, b)| tr(a, b))
+        .map(|(a, b)| {
+            if a == "options" {
+                skin.lang
+                    .get("panel.options")
+                    .unwrap_or(match skin.lang.code.as_str() {
+                        "zh-TW" | "zh-HK" => "選項",
+                        "ja-JP" => "設定",
+                        _ => "Options",
+                    })
+                    .to_owned()
+            } else {
+                tr(a, b)
+            }
+        })
         .to_vec(),
         Menu::Controls => [tr("back", "Back"), tr("reset", "Reset to defaults")]
             .into_iter()

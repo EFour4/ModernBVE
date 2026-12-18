@@ -14,6 +14,7 @@ pub use traffic::{ScriptedService, TravelPoint};
 /// lists the inclusive upper aspect of each state, in declaration order.
 #[derive(Debug)]
 pub struct CompatibilitySignals {
+    pub name: String,
     pub heads: Vec<Vec<(i32, String)>>,
     pub post: String,
 }
@@ -56,6 +57,7 @@ pub fn read_compatibility_signals(path: &Path) -> Result<CompatibilitySignals, F
         file => file,
     };
     Ok(CompatibilitySignals {
+        name: set.value("SignalSetName").trim().to_owned(),
         heads,
         post: post.to_owned(),
     })

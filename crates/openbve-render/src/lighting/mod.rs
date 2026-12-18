@@ -146,6 +146,15 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             route_light: None,
         })
     }
+    /// Material arrays are device resources independent of the lighting pipeline.
+    pub fn take_materials(&mut self, old: &mut Self) {
+        std::mem::swap(&mut self.base.materials, &mut old.base.materials);
+    }
+    pub fn release_page(&mut self) {
+        self.reset();
+        self.pool = scene::Pool::new();
+        self.base.materials = crate::material::Materials::empty();
+    }
     pub fn set_diagnostics(&mut self, settings: crate::Diagnostics) {
         let mut previous = self.base.diagnostics;
         previous.pick = settings.pick;

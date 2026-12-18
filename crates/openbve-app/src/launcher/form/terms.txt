@@ -98,3 +98,26 @@ Routes;Routes;路線;路線
 Trains;Trains;列車;車両
 Objects;Objects;物件;オブジェクト
 Sounds;Sounds;聲音;音声
+defaultSignals;Default Signals;預設信號機;標準信号機
+reverseConsist;Reverse Consist;反轉列車編組;編成を反転
+preset0;Low;省電相容;低負荷
+preset1;Medium;平衡流暢;標準
+preset2;High;高畫質;高画質
+preset3;Ultra;極致畫質;最高画質
+preset4;Overdrive;路徑追蹤;パストレース
+preset5;Custom;自訂;カスタム
+detect;Auto-detect;依硬體自動最佳化;自動設定
+gpuImpact;GPU;GPU 影響;GPU 負荷
+cpuImpact;CPU;CPU 影響;CPU 負荷
+memImpact;VRAM;VRAM 影響;VRAM 負荷
+impact0;None;無;なし
+impact1;Low;低;低
+impact2;Medium;中;中
+impact3;High;高;高
+impact4;Very high;極高;最高
+live;On Apply;即時生效;適用時
+routeReload;Next route load;下次載入路線生效;次の路線読込時
+restart;Restart required;需重啟模擬器;再起動が必要
+overBudget;Over safe budget;超出安全預算;予算超過
+apply;Apply;套用;適用
+cancel;Cancel;取消;キャンセル

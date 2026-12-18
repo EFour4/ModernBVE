@@ -74,7 +74,6 @@ struct Plugin {
 pub(in super::super) struct Devices {
     plugins: Vec<Plugin>,
     pub(in super::super) selected: Option<usize>,
-    sdk: crate::ui::TemporalSupport,
     pub(in super::super) scroll: usize,
 }
 const ENABLED: &str = "enableInputDevicePlugins";
@@ -85,7 +84,6 @@ impl Devices {
     pub(in super::super) fn discover() -> Self {
         let base = crate::ui::install_dir();
         let mut result = Self {
-            sdk: crate::ui::TemporalSupport::detect(&base),
             ..Default::default()
         };
         for path in [
@@ -137,35 +135,6 @@ $v=[Diagnostics.FileVersionInfo]::GetVersionInfo($env:MODERNBVE_DLL)
         }
         result.plugins.sort_by(|a, b| a.name.cmp(&b.name));
         result
-    }
-    pub(super) fn supports(&self, k: &str, v: &str, gpu: &str, o: &Options) -> bool {
-        let nv = gpu.contains("NVIDIA") || gpu.contains("RTX");
-        let dlss = self.sdk.dlss && nv;
-        match k {
-            "antiAliasingLevel" => !matches!(
-                o.get("quality", "upscaler"),
-                Some("dlss4" | "dlss" | "dlaa" | "dlss-rr" | "dlaa-rr" | "fsr3" | "fsr3-native")
-            ),
-            "dlssPreset" => dlss && self.sdk.advanced && v != "cnn",
-            "rrPreset" => self.sdk.rr && nv && self.sdk.advanced,
-            "rayReconstruction" | "denoiser" if k == "rayReconstruction" || v == "rr" => {
-                self.sdk.rr && nv
-            }
-            "multiplier" => {
-                self.sdk.fg
-                    && nv
-                    && self.sdk.advanced
-                    && o.get("quality", "frameGeneration") == Some("dlss")
-                    && (matches!(v, "" | "2") || gpu.contains("RTX 50"))
-            }
-            "reflex" => self.sdk.fg && nv && self.sdk.advanced,
-            "frameGeneration" if v == "dlss" => self.sdk.fg && nv,
-            "upscaler" if v == "dlss4" => dlss,
-            "upscaler" | "frameGeneration" if v == "fsr3" => self.sdk.fsr,
-            "profile" | "sharpness" => self.sdk.advanced && (dlss || self.sdk.fsr),
-            "Graphics Backend" if !cfg!(windows) && v.starts_with("DirectX") => false,
-            _ => true,
-        }
     }
     pub(in super::super) fn toggle(&self, o: &mut Options) -> Result<()> {
         if let Some(plugin) = self.selected.and_then(|i| self.plugins.get(i)) {

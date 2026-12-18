@@ -40,7 +40,7 @@ pub use resources::{Dx12Buffer, Dx12Texture};
 pub struct Dx12Device(
     Rc<Native>,
     RefCell<stream::Transfers>,
-    Option<Rc<temporal::Session>>,
+    RefCell<Option<Rc<temporal::Session>>>,
     Rc<Frames>,
 );
 pub struct Dx12Queue(Rc<Native>, Rc<Frames>);
@@ -102,7 +102,7 @@ impl Dx12Device {
             None
         };
         let mut device = Self::new_with_settings(preference, debug, settings)?;
-        device.2 = session;
+        device.2 = RefCell::new(session);
         Ok(device)
     }
     pub fn new(preference: AdapterPreference) -> Result<Self> {
@@ -278,7 +278,7 @@ impl Dx12Device {
                 caps,
             }),
             Default::default(),
-            None,
+            Default::default(),
             Default::default(),
         ))
     }

@@ -183,6 +183,7 @@ impl RailSounds {
 pub struct Soundscape {
     pub report: crate::assets::LoadReport,
     pub muted: bool,
+    volume: f32,
     #[cfg(windows)]
     output: Option<openbve_audio::OutputStream<BLOCK>>,
     #[cfg(not(windows))]
@@ -217,6 +218,7 @@ impl Soundscape {
             output: None,
             output_error: None,
             muted: false,
+            volume: 1.,
             peak: 0.,
             samples: 0,
             mixer: Mixer::new(RATE)?,
@@ -374,6 +376,20 @@ impl Soundscape {
 
     /// CarBase.DetermineDoorClosingSpeed averages both sides independently
     /// for each direction. Keep the deterministic nominal pitch of one.
+    pub fn apply_preferences(&mut self, c: &crate::Config) {
+        self.volume = f32::from(
+            c.get("sound", "volume")
+                .and_then(|s| s.parse::<u8>().ok())
+                .unwrap_or(100)
+                .min(100),
+        ) / 100.;
+        self.mixer.set_voice_limit(
+            c.get("sound", "number")
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(40)
+                .clamp(16, 1024),
+        );
+    }
     pub fn configure_doors(&self, train: &mut Train) {
         for (clips, seconds) in self.doors.iter().zip([
             &mut train.doors.open_seconds,
@@ -615,6 +631,9 @@ impl Soundscape {
         let mut block = [[0.; 2]; BLOCK];
         self.mixer.render(ear, &mut block);
         self.mic.mix(ear, &mut block, self.muted);
+        for v in block.iter_mut().flatten() {
+            *v *= self.volume;
+        }
         #[cfg(windows)]
         if !self.muted
             && let Some(output) = &self.output

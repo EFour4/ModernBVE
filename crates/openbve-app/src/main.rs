@@ -82,6 +82,14 @@ fn device_settings(config: &Config) -> openbve_rhi::GraphicsSettings {
     }
 }
 
+fn shadow_resolution(config: &Config) -> u32 {
+    match config.get("quality", "shadowresolution") {
+        Some("Medium") => 1024,
+        Some("High") => 2048,
+        Some("Ultra") => 4096,
+        _ => 512,
+    }
+}
 fn scene_settings(
     config: &Config,
     reconstruction: openbve_rhi::Reconstruction,
@@ -171,7 +179,25 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
     let hw = hardware::restrict(opts.hw.unwrap_or(physical), backend);
     hardware::activate(hw);
     let mut config = ui::options()?;
-    hardware::sanitize(&mut config, hw)?;
+    let first_launch = !ui::settings().join("options.cfg").is_file();
+    let sampler = device_settings(&config).anisotropy;
+    hardware::initial(&mut config, hw)?;
+    if first_launch && !opts.explicit_lighting {
+        opts.apply_preferences(&config)?;
+        #[cfg(windows)]
+        if !opts.explicit_temporal
+            && opts.temporal()?.enabled()
+            && let Err(e) = device.switch_temporal(opts.temporal()?)
+        {
+            debug::log(
+                debug::Level::Warn,
+                "rhi",
+                format!("Auto-detected temporal mode unavailable: {e}"),
+            );
+            opts.clear_temporal();
+            config.set("quality", "upscaler", "native")?;
+        }
+    }
     if (!physical.hardware_rt || !hw.hardware_rt) && !opts.explicit_lighting {
         if opts.graphics == Some(cli::Graphics::RayTraced) {
             opts.graphics = Some(cli::Graphics::Enhanced);
@@ -181,6 +207,7 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
     crash::context(&format!(
         "{backend:?} {} driver {} {physical:?} effective {hw:?}
 route={:?} train={:?}
+Settings
 {}",
         info.name,
         info.driver,
@@ -202,7 +229,7 @@ route={:?} train={:?}
     }
     if let Some(
         kind @ ("map" | "gradient" | "controls" | "about" | "options1" | "options2" | "options3"
-        | "options4"),
+        | "options4" | "start-settings" | "start-signals" | "start-history"),
     ) = opts.preview.as_deref()
     {
         launcher::preview(
@@ -299,17 +326,21 @@ route={:?} train={:?}
             _ => None,
         }
     };
-    let route = match &opts.route {
+    let mut route = match &opts.route {
         Some(path) => read_route(path, encoding("route"), 1)
             .with_context(|| format!("loading route {}", path.display()))?,
         None => demo_route()?,
     };
+    route.settings.compatibility_signals = config
+        .get("route", "Default Signals")
+        .unwrap_or("Japanese")
+        .to_owned();
     let route = std::sync::Arc::new(route);
     let mut plugin_warning = None;
     let (train, plugin, consist) = if let Some(folder) = &opts.train {
         let vfs = AssetVfs::new(folder)?;
         let file = |name| vfs.file(Path::new("."), name).map(|file| file.0);
-        let dat = read_train_dat(&file("train.dat")?, encoding("train"))
+        let mut dat = read_train_dat(&file("train.dat")?, encoding("train"))
             .with_context(|| format!("loading train {}", folder.display()))?;
         let ext = file("extensions.cfg")?;
         let mut consist = if ext.is_file() {
@@ -333,6 +364,9 @@ route={:?} train={:?}
         } else {
             None
         };
+        if config.get("train", "Reverse Consist") == Some("true") {
+            consist.reverse(&mut dat);
+        }
         let mut train = Train::with_consist(dat, consist.clone(), opts.start_position, 0.)?;
         if let Some(device) = supervision {
             train.configure_supervision(device);
@@ -385,12 +419,7 @@ route={:?} train={:?}
     } else {
         opts.capture_size.unwrap_or([640, 360])
     };
-    let resolution = match config.get("quality", "shadowresolution") {
-        Some("Medium") => 1024,
-        Some("High") => 2048,
-        Some("Ultra") => 4096,
-        _ => 512,
-    };
+    let resolution = shadow_resolution(&config);
     let resolution = if headless && opts.dump_frame.is_none() && !opts.debug_hold {
         64
     } else {
@@ -446,14 +475,13 @@ route={:?} train={:?}
     } else {
         "enhanced"
     };
+    let mut inspector = scene::inspect::Inspector::new(mode, &config, sampler, samples, resolution);
+    let aniso = device_settings(&config).anisotropy;
+    if sampler != aniso {
+        inspector.settings.render.anisotropy = aniso;
+    }
     let display = Graphics {
-        inspector: scene::inspect::Inspector::new(
-            mode,
-            &config,
-            device_settings(&config).anisotropy,
-            samples,
-            resolution,
-        ),
+        inspector,
         presenter: None,
         progress: None,
         renderer,
@@ -495,6 +523,72 @@ route={:?} train={:?}
         extent,
         label,
     );
+    // Pause-menu controls describe the running session, including backend fallback.
+    config.set(
+        "display",
+        "Graphics Backend",
+        match backend {
+            Backend::Vulkan => "Vulkan 1.3",
+            Backend::Dx12 => "DirectX 12",
+            Backend::Dx11 => "DirectX 11",
+        },
+    )?;
+    if opts.explicit_lighting {
+        config.set("quality", "Graphics Mode", graphics)?;
+        config.set(
+            "quality",
+            "Ray Tracing",
+            match mode {
+                "pt" => "Path",
+                "rt" => "On",
+                _ => "Off",
+            },
+        )?;
+        config.set("quality", "preset", "Custom")?;
+    }
+    if opts.explicit_temporal
+        || !temporal.enabled()
+            && config
+                .get("quality", "frameGeneration")
+                .is_some_and(|v| v != "off")
+        || !temporal.enabled()
+            && config
+                .get("quality", "upscaler")
+                .is_some_and(|v| !matches!(v, "native" | "off"))
+    {
+        use openbve_rhi::{Generation, Reconstruction as R};
+        config.set(
+            "quality",
+            "upscaler",
+            match temporal.reconstruction {
+                R::Native => "native",
+                R::Fsr3 | R::FsrNative => "fsr3",
+                _ => "dlss4",
+            },
+        )?;
+        if matches!(temporal.reconstruction, R::FsrNative | R::Dlaa | R::DlaaRR) {
+            config.set("quality", "profile", "nativeAA")?;
+        }
+        config.set(
+            "quality",
+            "frameGeneration",
+            match temporal.generation {
+                Generation::Off => "off",
+                Generation::Dlss => "dlss",
+                Generation::Fsr3 => "fsr3",
+            },
+        )?;
+        config.set(
+            "quality",
+            "rayReconstruction",
+            if temporal.ray_reconstruction() {
+                "true"
+            } else {
+                "false"
+            },
+        )?;
+    }
+    engine.preferences(config.clone());
     engine.debug.hold = opts.debug_hold;
     engine.profile_log = opts.profile_log;
     engine.ui.console.disabled = config.get("verbosity", "terminal") == Some("false");

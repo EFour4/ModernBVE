@@ -246,8 +246,90 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             "route":self.sources.route,"train":self.sources.train,"cvars":i.settings.json(),
             "adapter":gpu.name,"driver":gpu.driver,"rt":format!("{:?}",self.renderer.path()),
             "upscaler":format!("{:?}",temporal.reconstruction),"frame_generation":format!("{:?}",temporal.generation),
-            "ray_reconstruction":temporal.ray_reconstruction(),"lights":i.count,
+            "multiplier":temporal.tuning.multiplier,"ray_reconstruction":temporal.ray_reconstruction(),"lights":i.count,
+            "viewing_distance":self.sources.viewing.metres(),"budget_mib":self.sources.budget>>20,"temporal_profile":temporal.tuning.profile,"shadow_resolution":i.resolution,
             "coverage_samples":i.samples,"native_sampler":i.settings.render.native_anisotropy,"explicit_filter":i.settings.render.anisotropy!=0})
+    }
+    pub(super) fn apply_options(&mut self, c: &crate::Config) -> Result<String> {
+        use openbve_render::lighting::{LightingPath, RtMode};
+        let opts = crate::Options::live(c)?;
+        let temporal = opts.temporal()?;
+        let (viewing, samples) = crate::scene_settings(c, temporal.reconstruction);
+        let hw = crate::hardware::current();
+        let cap = hw
+            .texture_budget()
+            .min(self.device.adapter_info().hardware.texture_budget());
+        let budget = opts
+            .budget
+            .filter(|&m| m != 0)
+            .map_or(cap, |m| cap.min(u64::from(m) << 20));
+        let resolution = crate::shadow_resolution(c);
+        let classic = opts.graphics == Some(crate::cli::Graphics::Classic);
+        let trace = hw.hardware_rt && opts.rt != RtMode::Off && !classic;
+        let mode = if classic {
+            "classic"
+        } else if trace && opts.rt == RtMode::Path {
+            "pt"
+        } else if trace {
+            "rt"
+        } else {
+            "enhanced"
+        };
+        let native = self.inspector.settings.render.native_anisotropy;
+        let mut next = Inspector::new(mode, c, native, samples, resolution);
+        let aniso = crate::device_settings(c).anisotropy;
+        // The device sampler is immutable. The diagnostic gradient path accepts arbitrary tap counts.
+        if aniso != native {
+            next.settings.render.anisotropy = aniso;
+        }
+        next.settings.bc7 = self.sources.bc7;
+        let replacement = if mode != self.inspector.settings.mode {
+            let mut new = LitRenderer::new(self.device, if trace { opts.rt } else { RtMode::Off })?;
+            ensure!(
+                !trace || new.path() == LightingPath::Inline,
+                "hardware ray queries unavailable"
+            );
+            new.set_classic(classic)?;
+            Some(new)
+        } else {
+            None
+        };
+        if self.sources.temporal != temporal {
+            self.presenter = None;
+            self.device.switch_temporal(temporal)?;
+            self.sources.temporal = temporal;
+        }
+        if let Some(mut new) = replacement {
+            new.take_materials(&mut self.renderer);
+            self.renderer = new;
+        }
+        self.renderer.set_shadow_resolution(resolution)?;
+        self.renderer.set_coverage_samples(samples)?;
+        self.renderer
+            .set_ray_reconstruction(temporal.ray_reconstruction())?;
+        next.pending = self.inspector.pending.take();
+        self.inspector = next;
+        self.previous.clear();
+        self.renderer.reset();
+        self.overlay = Default::default();
+        if self.sources.viewing.metres() != viewing.metres() || self.sources.budget != budget {
+            self.sources.viewing = viewing;
+            self.sources.budget = budget;
+            self.sources.page_target = budget / 2;
+            self.reposition();
+        }
+        let label = format!(
+            "{mode} {:?} FG:{:?}",
+            temporal.reconstruction, temporal.generation
+        );
+        crate::debug::info(
+            "render",
+            format!(
+                "Applied live {label} {temporal:?}, viewing {} m, anisotropy {aniso}, samples {samples}",
+                viewing.metres()
+            ),
+        );
+        Ok(label)
     }
     pub(super) fn apply(&mut self, settings: Settings) -> Result<()> {
         use openbve_render::lighting::{LightingPath, RtMode};

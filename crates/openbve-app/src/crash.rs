@@ -54,6 +54,13 @@ pub fn context(s: &str) {
         s.clone_into(&mut c);
     }
 }
+pub fn update_settings(c: &crate::Config) {
+    if let Ok(mut context) = CONTEXT.lock()
+        && let Some((header, _)) = context.split_once("\nSettings\n")
+    {
+        *context = format!("{header}\nSettings\n{}", c.as_str());
+    }
+}
 pub fn position(m: f64) {
     POSITION.store(m.to_bits(), Ordering::Relaxed);
 }

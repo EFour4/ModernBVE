@@ -325,6 +325,14 @@ pub struct Options {
 }
 
 impl Options {
+    pub fn live(config: &crate::Config) -> Result<Self> {
+        let mut settings = Self {
+            route: Some(PathBuf::new()),
+            ..Default::default()
+        };
+        settings.apply_preferences(config)?;
+        Ok(settings)
+    }
     /// Retain process-wide command line overrides across Start and Exit to menu.
     /// Read the launcher preferences again for each transition.
     pub fn session_flags(&self) -> Self {
@@ -461,6 +469,19 @@ impl Options {
                 && matches!(self.upscale.as_deref(), Some("dlaa" | "dlss4" | "dlss"))
             {
                 self.rr = Some(true);
+            }
+            if openbve_rhi::TemporalOptions::parse(
+                self.upscale.as_deref().unwrap_or("native"),
+                self.generation.as_deref().unwrap_or("off"),
+            )
+            .is_err()
+            {
+                crate::debug::log(
+                    crate::debug::Level::Warn,
+                    "rhi",
+                    "Incompatible saved upscaler and frame generator. Disabling frame generation.",
+                );
+                self.generation = None;
             }
             self.restrict_saved_temporal(&crate::ui::TemporalSupport::detect(
                 &crate::ui::install_dir(),
@@ -651,6 +672,7 @@ impl Options {
                                 | "about"
                                 | "gradient"
                                 | "hud"
+                                | "live-options"
                                 | "timetable"
                                 | "jump"
                                 | "departure"
@@ -667,6 +689,9 @@ impl Options {
                                 | "options2"
                                 | "options3"
                                 | "options4"
+                                | "start-settings"
+                                | "start-signals"
+                                | "start-history"
                                 | "return-cab"
                                 | "ats"
                                 | "instruments"
@@ -794,6 +819,9 @@ impl Options {
                             | "options2"
                             | "options3"
                             | "options4"
+                            | "start-settings"
+                            | "start-signals"
+                            | "start-history"
                     )
                 ),
             "launcher previews have a fixed layout"

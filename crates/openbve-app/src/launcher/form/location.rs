@@ -141,7 +141,7 @@ fn display(dir: &Path) -> String {
 impl Form {
     pub(super) fn location_bar(&mut self, ui: &mut Ui, i: usize, [x, y, w, h]: Rect) {
         let pane = &self.panes[i];
-        let r = [x, y, w - 52, h];
+        let r = [x, y, w - 22, h];
         sunken(ui, r);
         self.widgets.hit(r, Hit::Location(i));
         let width = r[2] - 8;
@@ -157,20 +157,8 @@ impl Form {
         if self.focus == i && self.address.is_some() {
             ui.border(r, SELECT);
         }
-        self.widgets.button(
-            ui,
-            [x + w - 50, y, 24, h],
-            Hit::Back(i),
-            "←",
-            pane.can_back(),
-        );
-        self.widgets.button(
-            ui,
-            [x + w - 24, y, 24, h],
-            Hit::Up(i),
-            "↑",
-            browser::parent(&pane.dir).is_some(),
-        );
+        self.widgets
+            .button(ui, [x + w - 22, y, 22, h], Hit::History(i), "▾", true);
     }
     pub(super) fn focus_address(&mut self, i: usize, all: bool) {
         self.panes[i].tab = 0;
@@ -255,6 +243,32 @@ impl Form {
             || (code == KeyCode::Backspace && self.address.is_none() && self.panes[i].tab == 0)
         {
             self.go_up(i);
+        } else if self.address.is_none()
+            && matches!(code, KeyCode::Enter | KeyCode::NumpadEnter)
+            && let Some(item) = self.panes[i]
+                .highlighted
+                .and_then(|j| self.panes[i].items().get(j))
+                .cloned()
+        {
+            if item.folder {
+                self.navigate(i, item.path, false);
+            } else {
+                self.panes[i].select_saved(item.path, &self.options, i == 1);
+            }
+        } else if self.address.is_none() && matches!(code, KeyCode::ArrowUp | KeyCode::ArrowDown) {
+            let p = &mut self.panes[i];
+            let count = p.items().len();
+            if count > 0 {
+                let index = p
+                    .highlighted
+                    .map_or(p.offset, |j| {
+                        j.saturating_add_signed(if code == KeyCode::ArrowUp { -1 } else { 1 })
+                    })
+                    .min(count - 1);
+                p.highlighted = Some(index);
+                let rows = (self.lists[i][3] / ROW).max(1) as usize;
+                p.offset = p.offset.min(index).max((index + 1).saturating_sub(rows));
+            }
         } else if code == KeyCode::Tab {
             self.focus_address(1 - i, true);
         } else if let Some(edit) = &mut self.address {

@@ -89,11 +89,16 @@ struct Compatibility {
     set: CompatibilitySignals,
 }
 impl Compatibility {
-    fn load() -> Result<Self> {
+    fn load(name: &str) -> Result<Self> {
         let root = crate::ui::asset().join("Compatibility/Signals");
         Ok(Self {
             vfs: AssetVfs::new(&root)?,
-            set: read_compatibility_signals(&root.join("Japanese.xml"))?,
+            set: read_compatibility_signals(
+                &crate::ui::signal_sets()
+                    .iter()
+                    .find(|(title, _)| title == name)
+                    .map_or_else(|| root.join("Japanese.xml"), |(_, path)| path.clone()),
+            )?,
         })
     }
 
@@ -135,7 +140,8 @@ pub(super) fn place(
         let builtins = || {
             compatibility
                 .get_or_init(|| {
-                    Compatibility::load().map_err(|e| format!("Compatibility signals: {e}"))
+                    Compatibility::load(&route.settings.compatibility_signals)
+                        .map_err(|e| format!("Compatibility signals: {e}"))
                 })
                 .as_ref()
                 .map_err(|msg| anyhow::anyhow!("{msg}"))
@@ -521,7 +527,21 @@ mod tests {
         assert_eq!(assets.signals[0].pose.position.0, DVec3::new(-2., 4.8, 30.));
         assert_eq!(assets.signals[0].section, 1);
         assert_eq!(assets.signals[1].section, 3);
-        let defaults = Compatibility::load()?;
+        let defaults = Compatibility::load("Japanese")?;
+        let kcr = Compatibility::load("KCR")?;
+        assert_eq!(kcr.set.name, "KCR");
+        assert_ne!(kcr.set.heads[0], defaults.set.heads[0]);
+        let mut alternate = Assets::default();
+        let mut kcr_atlas = MeshAtlas::default();
+        let states = kcr.load_head(&mut alternate, &mut kcr_atlas, 0)?;
+        assert!(states.iter().all(|(_, models)| !models.is_empty()));
+        assert!(!kcr_atlas.indices().is_empty());
+        assert!(
+            alternate
+                .models
+                .keys()
+                .any(|path| path.to_string_lossy().contains("KCR"))
+        );
         let mut check = Assets::default();
         let mut atlas = MeshAtlas::default();
         for (index, count) in [2, 2, 3, 4, 4, 5, 5, 6, 3].into_iter().enumerate() {

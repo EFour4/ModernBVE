@@ -93,6 +93,7 @@ pub struct Settings {
     pub timetable_night: Map<i32, String>,
     pub backgrounds: Map<i32, Background>,
     pub structures: Map<(String, i32, i32), String>,
+    pub compatibility_signals: String,
     pub signals: Map<i32, SignalModel>,
     pub signal_speeds: Map<i32, f64>,
     pub ground_cycles: Map<i32, Vec<i32>>,

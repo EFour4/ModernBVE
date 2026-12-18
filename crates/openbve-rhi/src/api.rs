@@ -738,6 +738,15 @@ impl WindowHandle {
 }
 
 pub trait PresentDevice: Device {
+    /// Called between frames, after the old presentation proxy and its submissions retire.
+    fn switch_temporal(&self, next: crate::TemporalOptions) -> Result<()> {
+        if next.enabled() {
+            return Err(RhiError::Unavailable(
+                "No vendor temporal bridge on this backend".into(),
+            ));
+        }
+        Ok(())
+    }
     fn profile_frame(&self, _frame: u64) -> Result<Option<(u64, crate::profile::Times)>> {
         Ok(None)
     }

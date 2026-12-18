@@ -189,6 +189,7 @@ impl Simulator<'_> {
         self.last_frame = now;
         if self.loaded
             && !self.engine.ui.console.open
+            && self.engine.ui.options.is_none()
             && self.window.as_ref().is_some_and(|w| w.has_focus())
         {
             self.input.mode = Mode::from_ui(&self.engine.ui);
@@ -319,7 +320,96 @@ impl Simulator<'_> {
         Ok(())
     }
 
+    fn options_event(&mut self, event: &WindowEvent) -> Result<bool> {
+        use winit::event::{MouseButton, MouseScrollDelta};
+        let Some(cell) = &mut self.engine.ui.options else {
+            return Ok(false);
+        };
+        let form = cell.get_mut();
+        match event {
+            WindowEvent::CursorMoved { position, .. } => {
+                if let Some(w) = &self.window {
+                    let scale = self
+                        .ui_scale
+                        .resolve(w.scale_factor())
+                        .fit(w.inner_size().into(), [859, 661]);
+                    let [x, y] = scale.pointer([position.x, position.y]);
+                    form.move_to(x, y);
+                }
+            }
+            WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state,
+                ..
+            } => {
+                if state.is_pressed() {
+                    form.press();
+                } else {
+                    form.release();
+                }
+            }
+            WindowEvent::MouseWheel { delta, .. } => form.wheel(match delta {
+                MouseScrollDelta::LineDelta(_, y) => y.signum() as i32,
+                MouseScrollDelta::PixelDelta(p) => p.y.signum() as i32,
+            }),
+            WindowEvent::KeyboardInput { event, .. } => {
+                if event.state.is_pressed()
+                    && let PhysicalKey::Code(code) = event.physical_key
+                {
+                    form.key(
+                        code,
+                        event.text.as_deref().unwrap_or_default(),
+                        super::modifier_bits(self.input.modifiers),
+                    );
+                }
+            }
+            WindowEvent::Focused(false) => {
+                form.release();
+                return Ok(false);
+            }
+            _ => return Ok(false),
+        }
+        if form.action.is_some() {
+            self.engine.ui.options = None;
+            return Ok(true);
+        }
+        if form.apply {
+            let mut config = form.options.clone();
+            let bindings = form.controls.clone();
+            let applied = (|| -> Result<()> {
+                crate::hardware::sanitize(&mut config, crate::hardware::current())?;
+                self.engine.apply_live(config.clone())?;
+                let root = crate::ui::settings();
+                std::fs::create_dir_all(&root)?;
+                config.save(&root.join("options.cfg"))?;
+                if self.input.config.as_ref() != Some(&bindings) {
+                    bindings.save(&root.join("Default.controls"))?;
+                    self.engine.ui.commands = commands(&bindings);
+                    self.input.config = Some(bindings);
+                }
+                self.input.disabled = config.get("controls", "useJoysticks") == Some("false");
+                self.input.deadzone = config
+                    .get("controls", "joystickAxisthreshold")
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0.);
+                Ok(())
+            })();
+            if let Err(e) = applied {
+                if let Some(cell) = &mut self.engine.ui.options {
+                    cell.get_mut().failure(format!("{e:#}"));
+                }
+            } else {
+                self.engine.ui.options = None;
+                self.engine.ui.menu = crate::overlay::Menu::Hidden;
+            }
+            self.last_frame = Instant::now();
+        }
+        Ok(true)
+    }
     fn handle(&mut self, event_loop: &ActiveEventLoop, event: WindowEvent) -> Result<()> {
+        if self.options_event(&event)? {
+            return Ok(());
+        }
         match event {
             WindowEvent::CloseRequested => event_loop.exit(),
             WindowEvent::Focused(false) => {

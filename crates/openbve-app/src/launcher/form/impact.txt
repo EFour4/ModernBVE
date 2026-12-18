@@ -1,0 +1,68 @@
+# GPU, CPU, memory (0–3, GPU up to 4) / keys / English / Traditional Chinese / Japanese
+000;code;Selects menu and message language.;選擇選單及訊息語言。;メニューと案内の言語を選びます。
+101;mode;Runs in a window or fills the monitor.;切換視窗與全螢幕顯示。;ウィンドウ表示と全画面表示を切り替えます。
+110;vsync;Synchronizes presentation to the monitor to prevent tearing.;配合螢幕更新率，避免畫面撕裂。;モニターの更新に合わせて画面のずれを防ぎます。
+220;fpslimit;Caps presentation rate to reduce load. Zero removes the cap.;限制幀率以減輕負荷，零代表不限。;負荷を抑えるために表示速度を制限します。0 は無制限です。
+101;hudSize|folder;Changes the size and layout of driving indicators.;調整行車指示的大小和配置。;運転表示の大きさと配置を変更します。
+001;font;Selects the typeface for interface text.;選擇介面字型。;画面の文字に使うフォントを選びます。
+312;windowWidth|windowHeight;Sets window pixels. Auto uses the monitor work area.;設定視窗像素，自動模式使用螢幕工作區。;ウィンドウの画素数を指定します。自動では作業領域に合わせます。
+312;fullscreenWidth|fullscreenHeight;Sets fullscreen pixels. Auto uses desktop resolution.;設定全螢幕像素，自動模式使用桌面解像度。;全画面の画素数を指定します。自動ではデスクトップに合わせます。
+101;fullscreenBits;Chooses the preferred fullscreen colour depth.;選擇全螢幕色深。;全画面で優先する色深度を選びます。
+010;useJoysticks;Allows driving input from connected controllers.;接受已連接控制器的駕駛輸入。;接続したコントローラーの運転入力を受け付けます。
+000;joystickAxisEB;Lets the end of the brake axis apply emergency braking.;允許煞車軸末端啟動緊急煞車。;ブレーキ軸の端で非常ブレーキをかけます。
+000;joystickAxisthreshold;Ignores small axis movements near the centre.;忽略軸心附近的微小移動。;軸の中心付近の小さな動きを無視します。
+000;raildrivermph;Chooses km/h or mph on the RailDriver speed display.;設定 RailDriver 速度顯示單位。;RailDriver 速度計の単位を指定します。
+000;calibration;Opens the system controller calibration panel.;開啟系統控制器校準面板。;システムのコントローラー調整画面を開きます。
+010;kioskMode|kioskModeTimer;Sets the idle timeout for automatic control in kiosk mode.;設定展示模式自動接管前的閒置時間。;展示モードで自動運転に移るまでの待ち時間を設定します。
+000;showWarningMessages|showErrorMessages;Controls which loading messages appear while driving.;選擇行車時顯示的載入訊息。;走行中に表示する読込メッセージを選びます。
+010;accessibility;Requests additional guidance while driving.;啟用行車輔助提示。;運転中の補助案内を有効にします。
+101;timetablemode;Chooses an authored or generated timetable.;選擇路線提供或自動生成的時間表。;路線付属または自動生成の時刻表を選びます。
+201;motionBlur;Sets the strength of motion trails.;設定運動殘影強度。;動きに伴う残像の強さを設定します。
+100;nearclipscenery|nearclipcab|nearclipbase;Hides geometry closer to the camera than this distance.;不顯示比此距離更接近鏡頭的物件。;カメラからこの距離より近い物体を非表示にします。
+023;loadInAdvance;Requests early asset loading at the cost of more memory.;預先載入資源，增加記憶體用量。;メモリを多く使って素材を先読みします。
+021;unloadtextures;Releases unused textures so later pages can reuse memory.;釋放閒置紋理，供後續場景使用。;未使用のテクスチャを解放してメモリを再利用します。
+110;oldtransparencymode;Adjusts transparency rules for older objects.;調整舊物件的透明處理方式。;旧式の物体の透過処理を調整します。
+010;enablebvetshacks;Applies compatibility rules to older route and object files.;為舊路線和物件套用相容性修正。;古い路線と物体に互換処理を適用します。
+030;acceleratedtimefactor;Sets the simulation rate when time acceleration is active.;設定加速時間時的模擬倍率。;時間加速中のシミュレーション倍率を設定します。
+000;cursor;Selects the pointer image for cab controls.;選擇駕駛室操控游標圖像。;運転台の操作に使うカーソル画像を選びます。
+011;panel2extended;Enables extended handling of legacy Panel2 cab controls.;啟用舊版 Panel2 駕駛室的延伸處理。;旧式の Panel2 運転台の拡張処理を有効にします。
+313;shadowresolution;Larger shadow maps resolve finer edges and use more memory.;較大陰影貼圖能保留細節，但佔用更多記憶體。;影の解像度を上げると細部が鮮明になりメモリ使用量が増えます。
+322;shadowdrawdistance;Extends the range of sun shadows from the camera.;調整鏡頭前方日照陰影的範圍。;カメラから日照の影を描く距離を設定します。
+323;shadowcascades;Splits the shadow range into separately rendered depth bands.;將陰影範圍分為多段獨立繪製。;影の範囲を複数の距離帯に分けて描画します。
+100;shadowstrength;Adjusts how dark sunlight shadows appear.;調整日照陰影的深淺。;日照による影の濃さを調整します。
+100;shadowbias|shadownormalbias;Offsets shadow tests to reduce self-shadow stripes.;偏移陰影測試位置，減少自陰影條紋。;影の判定位置をずらして縞模様を抑えます。
+300;shadowsmooth|shadowfilterradius;Filters shadow edges over neighbouring samples.;取樣鄰近陰影，柔化邊緣。;周囲のサンプルを使って影の輪郭をぼかします。
+120;shadowfiltercascades;Rejects shadow casters outside each cascade.;剔除各級聯範圍外的投影物件。;各距離帯の外側にある影の描画を省きます。
+010;cameraInteriorTransition|cameraExteriorTransition|cameraTransitionSpeed;Controls smoothing when switching camera views.;調整切換視角時的平滑過渡。;視点を切り替える際の滑らかさを調整します。
+020;xObject|objObject;Selects the loader for this model format.;選擇此模型格式的讀取器。;この形式のモデルを読み込む処理を選択します。
+010;collisions;Enables collision response between trains.;啟用列車之間的碰撞反應。;列車同士の衝突判定を有効にします。
+010;derailments;Allows a train to leave the rails under excessive forces.;容許列車在受力過大時出軌。;大きな力を受けたときの脱線を有効にします。
+010;blackbox;Requests recording of driving events for review.;記錄行車事件以供回顧。;振り返り用に運転操作を記録します。
+000;routeDirectory|trainDirectory|otherDirectory|mstsDirectory;Selects a package destination without moving existing files.;選擇套件目錄，現有檔案保持原位。;既存ファイルを移動せずにパッケージの保存先を指定します。
+020;compression;Chooses the archive format for new packages.;選擇新套件的壓縮格式。;新規パッケージの圧縮形式を選びます。
+101;uiscalefactor;Scales interface elements independently of scene resolution.;獨立調整介面大小，場景解像度維持不變。;描画解像度に関係なく表示部品を拡大縮小します。
+010;debugLog;Records detailed diagnostic events and enables the debug bridge.;記錄詳細診斷事件並啟用除錯橋接。;詳細な診断ログとデバッグ接続を有効にします。
+000;logs;Opens the folder containing the current session log.;開啟本次行車的日誌資料夾。;現在のログがあるフォルダーを開きます。
+010;console;Opens a command window for live logs and commands.;開啟命令視窗以查看日誌及輸入指令。;ログ表示とコマンド入力用のウィンドウを開きます。
+010;terminal;Allows F12 or backquote to open the in-game console.;允許使用 F12 或反引號開啟遊戲內終端機。;F12 またはバッククォートでゲーム内端末を開きます。
+010;mcpBridge;Allows authenticated local debugging of this session.;允許經驗證的本機除錯連線。;認証済みのローカルデバッグ接続を許可します。
+423;Graphics Mode;Selects raster, clustered or traced lighting.;選擇光柵、叢集光照或光線追蹤。;ラスタ、クラスタ照明、光線追跡を切り替えます。
+212;upscaler|profile|dlssPreset;Reconstructs the output from the selected render resolution.;以選定的內部解像度重建畫面。;内部解像度から表示画像を再構成します。
+212;frameGeneration|multiplier;Adds intermediate display frames while physics stays at 120 Hz.;插入顯示幀，物理模擬維持 120 Hz。;物理演算は120 Hzのまま補間フレームを生成します。
+312;rayReconstruction|rrPreset|denoiser;Filters noise in traced light and reflections.;消除追蹤光線和反射的雜訊。;光線追跡と反射のノイズを除きます。
+312;rtSun|cutoutLayers;Tests sunlight through foliage and fences.;計算穿過樹葉和圍欄的日光。;草木やフェンスを通る日光を判定します。
+412;rtgi|giBounces|giDistance|spp;More samples and longer paths improve indirect light at extra cost.;增加採樣和反彈可改善間接光照，但耗時較長。;サンプル数や反射回数を増やすと間接光が改善します。
+312;reflections|roughness;Controls which surfaces receive traced reflections.;決定哪些表面呈現光追反射。;光線追跡の反射を適用する面を選びます。
+311;rtao;Traces nearby geometry for contact shading.;追蹤附近物件以產生接觸陰影。;周囲の物体による接触影を計算します。
+333;viewingDistance;Longer sight lines load more objects ahead and behind.;增加距離會載入前後更多景物。;距離を延ばすと前後の読込対象が増えます。
+200;anisotropicFilteringLevel|interpolation;Keeps text and surfaces clear at oblique angles.;令斜視的文字和表面保持清晰。;斜めから見た文字や路面のぼけを抑えます。
+100;transparencyMode|sharpness;Trades fine texture detail against distant shimmer.;在紋理細節和遠景閃爍之間取捨。;細部の鮮明さと遠景のちらつきを調整します。
+412;antiAliasingLevel;Extra coverage samples smooth geometry edges.;增加覆蓋採樣令輪廓更平滑。;追加サンプルで輪郭のギザギザを軽減します。
+123;VRAM Budget;Limits resident textures in MiB. Zero selects a safe automatic limit.;限制常駐紋理容量，零表示自動分配。;常駐テクスチャの上限です。0 は自動設定です。
+010;cabSway|toppling|loadingsway;Controls body movement and cab motion during travel or boarding.;控制行駛或乘降時的車身及駕駛室晃動。;走行中や乗降時の車体と運転台の揺れを調整します。
+000;volume;Scales the mixed audio without changing mute.;調節整體音量，保留靜音狀態。;消音設定を保ったまま全体音量を変更します。
+020;number|range;Controls the number or reach of audible sources.;調節可聞音源數目或範圍。;聞こえる音源の数や範囲を調整します。
+000;Reverse Consist;Reverses car order, exteriors and driver car index at spawn.;載入時反轉車序、車身方向和司機車廂編號。;読込時に車両の順序と向き、運転車の位置を反転します。
+212;Graphics Backend|GPU Adapter;Selects the graphics API or device used to create the renderer.;選擇繪圖介面或使用的顯示卡。;描画に使う API または GPU を選びます。
+110;reflex;Reduces the queue between input and display.;縮短輸入與顯示之間的排隊時間。;入力から表示までの待ち時間を抑えます。
+111;capsuleFit|legacyGlow;Adjusts tube lighting and legacy glow sheets.;調整管狀燈光與舊式光暈。;蛍光灯と旧式の発光表現を調整します。

@@ -76,14 +76,34 @@ impl Dx12Device {
 }
 impl PresentDevice for Dx12Device {
     type Swapchain = Dx12Swapchain;
+    fn switch_temporal(&self, next: crate::TemporalOptions) -> Result<()> {
+        let mut slot = self.2.borrow_mut();
+        if slot.as_ref().is_some_and(|s| Rc::strong_count(s) > 1) {
+            return Err(RhiError::Invalid("temporal swapchain still in use"));
+        }
+        // Each Streamline session owns process-global state. Close it before reinitializing.
+        let old = slot.take().map(|s| s.options);
+        if next.enabled() {
+            match temporal::Session::open(next) {
+                Ok(s) => *slot = Some(Rc::new(s)),
+                Err(error) => {
+                    if let Some(previous) = old {
+                        *slot = Some(Rc::new(temporal::Session::open(previous)?));
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(())
+    }
     fn profile_frame(&self, frame: u64) -> Result<Option<(u64, crate::profile::Times)>> {
         self.3.clock.borrow_mut().next(&self.0, frame)
     }
     fn vendor_presents(&self) -> u32 {
-        self.2.as_ref().map_or(0, |s| s.presents())
+        self.2.borrow().as_ref().map_or(0, |s| s.presents())
     }
     fn begin_simulation(&self) -> Result<()> {
-        self.2.as_ref().map_or(Ok(()), |s| s.notify(0))
+        self.2.borrow().as_ref().map_or(Ok(()), |s| s.notify(0))
     }
     fn begin_render(&self) -> Result<()> {
         self.3.active.set(true);
@@ -93,7 +113,7 @@ impl PresentDevice for Dx12Device {
             .clears
             .borrow_mut()
             .retain(|(s, _, _)| s.value > completed);
-        self.2.as_ref().map_or(Ok(()), |s| s.notify(5))
+        self.2.borrow().as_ref().map_or(Ok(()), |s| s.notify(5))
     }
     fn create_swapchain(
         &self,
@@ -108,8 +128,8 @@ impl PresentDevice for Dx12Device {
         fragment: crate::Shader<'static>,
         options: crate::TemporalOptions,
     ) -> Result<Dx12Swapchain> {
-        let session = self
-            .2
+        let session = self.2.borrow();
+        let session = session
             .as_ref()
             .filter(|s| s.options == options)
             .ok_or(RhiError::Invalid("missing temporal session"))?;
