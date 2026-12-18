@@ -135,6 +135,30 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn desktop_profile_preserves_paths_and_never_enables_validation() -> Result<()> {
+        let args = [
+            "/route=Line.csv",
+            "--start-position",
+            "775",
+            "--profile-run",
+            "7625",
+            "130",
+            "--profile-log",
+            "test run.csv",
+            "--capture-size",
+            "2560",
+            "1440",
+        ];
+        let options = Options::parse(args.map(OsString::from))?;
+        assert!(!options.gpu_validation);
+        assert!(options.frames.is_none());
+        assert_eq!(options.profile_run, Some((7625., 130.)));
+        assert_eq!(options.profile_log, Some("test run.csv".into()));
+        assert!(Options::parse(["--profile-log", "settings.cfg"].map(OsString::from)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn gpu_flags_and_dump_select_a_single_headless_frame() -> Result<()> {
         let opts = Options::parse(
             [
@@ -240,7 +264,10 @@ pub enum Backend {
 
 #[derive(Default)]
 pub struct Options {
+    pub profile_log: Option<PathBuf>,
+    pub profile_run: Option<(f64, f64)>,
     pub capture_size: Option<[u32; 2]>,
+    pub cab_offset: Option<f64>,
     pub cab_view: Option<[f64; 3]>,
     pub route: Option<PathBuf>,
     pub adapter: Option<u32>,
@@ -271,6 +298,7 @@ impl Options {
     /// Read the launcher preferences again for each transition.
     pub fn session_flags(&self) -> Self {
         Self {
+            profile_log: self.profile_log.clone(),
             backend: self.backend,
             rt: self.rt,
             graphics: self.graphics,
@@ -423,6 +451,8 @@ impl Options {
                     })
                 }
                 "--frame-generation" => out.generation = Some(value()?),
+                "--profile-log" => out.profile_log = Some(value()?.into()),
+                "--profile-run" => out.profile_run = Some((value()?.parse()?, value()?.parse()?)),
                 "--capture-size" => {
                     let (w, h) = (value()?.parse::<u32>()?, value()?.parse::<u32>()?);
                     ensure!(
@@ -432,6 +462,14 @@ impl Options {
                         "invalid capture dimensions"
                     );
                     out.capture_size = Some([w, h]);
+                }
+                "--cab-offset" => {
+                    let metres = value()?.parse::<f64>()?;
+                    ensure!(
+                        (-5.0..=5.).contains(&metres),
+                        "expected longitudinal cab offset in metres"
+                    );
+                    out.cab_offset = Some(metres);
                 }
                 "--cab-view" => {
                     let [yaw, pitch, zoom] = [
@@ -547,6 +585,29 @@ impl Options {
             out.msts_engine.is_none() || out.train.is_some(),
             "--msts-engine requires /train=<BVE train folder> (cylinder-cock metadata only)"
         );
+        if let Some(path) = &out.profile_log {
+            ensure!(
+                out.frames.is_none()
+                    && out.dump_frame.is_none()
+                    && path
+                        .extension()
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("csv")),
+                "--profile-log requires a desktop session and a .csv output"
+            );
+        }
+        if let Some((end, kmh)) = out.profile_run {
+            ensure!(
+                out.profile_log.is_some()
+                    && out.explicit_start
+                    && out.route.is_some()
+                    && out.frames.is_none()
+                    && out.dump_frame.is_none()
+                    && end.is_finite()
+                    && end != out.start_position
+                    && (1.0..=200.).contains(&kmh),
+                "--profile-run END_METRES KMH requires a desktop route, --start-position, --profile-log and speed 1 to 200 km/h"
+            );
+        }
         ensure!(
             out.hz.is_none() || out.frames.is_some(),
             "--headless-hz requires --headless-frames"
@@ -556,8 +617,8 @@ impl Options {
             "--preview requires --dump-frame"
         );
         ensure!(
-            out.capture_size.is_none() || out.dump_frame.is_some(),
-            "--capture-size requires --dump-frame"
+            out.capture_size.is_none() || out.dump_frame.is_some() || out.profile_run.is_some(),
+            "--capture-size requires --dump-frame or --profile-run"
         );
         ensure!(
             out.capture_size.is_none()

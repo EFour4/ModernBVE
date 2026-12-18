@@ -34,6 +34,15 @@ pub struct StereoOutput {
     _apartment: Apartment,
 }
 
+impl Drop for StereoOutput {
+    fn drop(&mut self) {
+        // SAFETY: the client was started on this worker. Its interfaces and
+        // COM initialization remain live until after Stop returns.
+        unsafe {
+            let _ = self.device.Stop();
+        }
+    }
+}
 impl StereoOutput {
     pub fn open() -> Result<Self> {
         let pcm = WAVEFORMATEX {
@@ -45,10 +54,18 @@ impl StereoOutput {
             wBitsPerSample: 16,
             cbSize: 0,
         };
-        // SAFETY: COM is initialized on this STA before any interfaces are acquired.
+        // SAFETY: this dedicated worker owns its MTA for the entire session.
         // Shared-mode Initialize copies our valid stereo format synchronously.
         unsafe {
-            CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
+            let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+            // S_OK and S_FALSE both increment the apartment count. Never
+            // balance a failed call or borrow an incompatible apartment.
+            if hr == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+                return Err(RhiError::Invalid(
+                    "audio worker already has a non-MTA COM apartment",
+                ));
+            }
+            hr.ok()?;
             let apartment = Apartment(std::marker::PhantomData);
             let devices: IMMDeviceEnumerator =
                 CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
@@ -57,13 +74,15 @@ impl StereoOutput {
             device.Initialize(
                 AUDCLNT_SHAREMODE_SHARED,
                 AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM | AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY,
-                1_000_000,
+                500_000,
                 0,
                 &pcm,
                 None,
             )?;
             let frames = device.GetBufferSize()?;
-            let stream = device.GetService()?;
+            let stream: IAudioRenderClient = device.GetService()?;
+            stream.GetBuffer(frames)?;
+            stream.ReleaseBuffer(frames, AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)?;
             device.Start()?;
             Ok(Self {
                 stream,
@@ -75,14 +94,19 @@ impl StereoOutput {
     }
 
     /// Never stall simulation to catch up after a window drag.
-    pub fn submit(&mut self, stereo: &[[f32; 2]]) -> Result<()> {
+    pub fn submit(&mut self, stereo: &[[f32; 2]]) -> Result<bool> {
         let count =
             u32::try_from(stereo.len()).map_err(|_| RhiError::Invalid("audio block size"))?;
         // SAFETY: The stream is exclusively held during the GetBuffer/ReleaseBuffer
         // pair. Each frame provides exactly four writable bytes, no pointer escapes.
         unsafe {
+            if count > self.frames {
+                return Err(RhiError::Invalid(
+                    "WASAPI buffer smaller than one mix block",
+                ));
+            }
             if count == 0 || count > self.frames.saturating_sub(self.device.GetCurrentPadding()?) {
-                return Ok(());
+                return Ok(false);
             }
             let pcm = self.stream.GetBuffer(count)?;
             for (i, sample) in stereo.iter().flatten().enumerate() {
@@ -91,7 +115,7 @@ impl StereoOutput {
             }
             self.stream.ReleaseBuffer(count, 0)?;
         }
-        Ok(())
+        Ok(true)
     }
 }
 use windows::Win32::UI::Input::XboxController::*;

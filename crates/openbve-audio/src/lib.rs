@@ -9,6 +9,8 @@ mod car;
 mod decode;
 mod flac;
 mod mixer;
+mod stream;
+pub use stream::OutputStream;
 
 pub use car::*;
 pub use decode::Clip;

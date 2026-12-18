@@ -14,6 +14,7 @@ type Event = unsafe extern "C" fn(Ptr, u32) -> i32;
 type Presents = unsafe extern "C" fn(Ptr) -> u32;
 
 pub(super) struct Session {
+    pub double_buffered: bool,
     context: Ptr,
     chain: Chain,
     render: Render,
@@ -75,7 +76,11 @@ impl Session {
             if context.is_null() {
                 return Err(RhiError::Driver("missing temporal session"));
             }
+            let double_buffered = dll
+                .get::<unsafe extern "C" fn() -> u32>(b"temporalSlots")
+                .is_ok_and(|slots| slots() >= 2);
             Ok(Self {
+                double_buffered,
                 context,
                 chain,
                 render,
@@ -144,7 +149,7 @@ impl Session {
             ));
         }
         // SAFETY: packed word ranges were checked above. List and resource
-        // are from this queue and live through synchronous submission.
+        // are retained by the swapchain until the present fence retires.
         status(unsafe {
             (self.render)(self.context, list.as_raw(), storage.allocation.as_raw(), f)
         })

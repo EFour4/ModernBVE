@@ -16,6 +16,14 @@ pub struct RayVolume {
 
 impl RayVolume {
     pub fn new(camera: Camera, sun: Vec3, path_tracing: bool) -> Self {
+        Self::with_distance(camera, sun, path_tracing, 400.)
+    }
+    pub(super) fn with_distance(
+        camera: Camera,
+        sun: Vec3,
+        path_tracing: bool,
+        distance: f32,
+    ) -> Self {
         let origin = FloatingOrigin::new(camera.eye.position);
         let vp =
             camera.projection * origin.view_matrix(camera.eye.position, camera.eye.orientation);
@@ -25,11 +33,12 @@ impl RayVolume {
         let b = w * (1. + 2. / camera.extent[1].max(1) as f32);
         let planes = [w, a + x, a - x, b + y, b - y].map(|p| {
             let n = p.truncate().normalize_or_zero();
-            // trace.{hlsl,wgsl}: 150 m glossy ray, or up to 3 x 40 m diffuse
-            // bounce followed by a 1 km sun ray. Allow 5 m of sun-disc
+            // Match trace.{hlsl,wgsl}. Up to three diffuse bounces
+            // can be followed by a 1 km sun ray. Allow 5 m of sun-disc
             // spread plus 1 m of transform and surface-offset tolerance.
-            let margin = if path_tracing { 126. } else { 46. };
-            let reach = (margin + 1000. * (-n.dot(sun.normalize_or_zero())).max(0.)).max(151.);
+            let margin = distance * if path_tracing { 3. } else { 1. } + 6.;
+            let reach =
+                (margin + 1000. * (-n.dot(sun.normalize_or_zero())).max(0.)).max(distance + 1.);
             n.extend(reach)
         });
         Self { origin, planes }
@@ -83,7 +92,12 @@ impl<D: AccelerationDevice> crate::TextureUpload<D> {
             .ok_or(Invalid("textures not uploaded"))?;
         let mut batch = Vec::new();
         let mut seen = std::collections::HashSet::new();
+        // Duplicate keys and fully transparent faces count against CPU
+        // time too. Leave the unprocessed suffix for the next redraw.
+        let start = std::time::Instant::now();
+        let initial = keys.len();
         while batch.len() < limit
+            && (keys.len() == initial || start.elapsed().as_micros() < 1000)
             && let Some(key) = keys.pop()
         {
             let Some(cutout) = materials.caster(key.material)? else {
@@ -155,6 +169,7 @@ impl Range {
 /// prewarm ahead of visibility to overlap native compaction with streaming.
 pub struct RoutePage<'a, D: AccelerationDevice> {
     pub(super) gpu: GpuAtlas<D>,
+    pub(super) identity: std::sync::Arc<()>,
     source: std::borrow::Cow<'a, MeshAtlas>,
     fixed: HashMap<Range, D::Blas>,
     pending: Vec<Range>,
@@ -222,6 +237,7 @@ impl<D: AccelerationDevice> PageUpload<D> {
             source: std::borrow::Cow::Owned(
                 self.source.take().ok_or(Invalid("missing mesh source"))?,
             ),
+            identity: Default::default(),
             fixed: HashMap::new(),
             pending: Vec::new(),
         }))
@@ -233,6 +249,7 @@ impl<'a, D: AccelerationDevice> RoutePage<'a, D> {
         Ok(Self {
             gpu: source.upload(device)?,
             source: std::borrow::Cow::Borrowed(source),
+            identity: Default::default(),
             fixed: HashMap::new(),
             pending: Vec::new(),
         })
@@ -242,6 +259,7 @@ impl<'a, D: AccelerationDevice> RoutePage<'a, D> {
         Ok(Self {
             gpu: source.upload(device)?,
             source: std::borrow::Cow::Owned(source),
+            identity: Default::default(),
             fixed: HashMap::new(),
             pending: Vec::new(),
         })
@@ -484,7 +502,7 @@ fn ray_volume_keeps_offscreen_casters_and_reflections() -> anyhow::Result<()> {
     };
     assert!(visible(&point(Vec3::Z * 2000.)));
     assert!(visible(&point(Vec3::Y * 990.)));
-    assert!(visible(&point(-Vec3::Z * 149.)));
+    assert!(visible(&point(-Vec3::Z * 350.)));
     assert!(!visible(&point(-Vec3::Z * 500.)));
     Ok(())
 }

@@ -144,6 +144,7 @@ pub struct Readback {
 
 pub struct Frame<D: Device> {
     pub buffer: D::Buffer,
+    resident: Option<(std::sync::Arc<()>, u32)>,
     /// Packed RGBA8 word offset, top-left row first.
     pub color: u32,
     /// Presentation source after optional native-resolution reconstruction.
@@ -157,6 +158,14 @@ pub struct Frame<D: Device> {
     view: View,
 }
 
+#[derive(Debug, Default)]
+pub struct TileStats {
+    pub tiles: usize,
+    pub spilled: usize,
+    pub exhausted: usize,
+    pub peak: u32,
+}
+
 impl<D: Device> Frame<D> {
     /// Pre-TAA color and nearest depth (word offsets), and pixel jitter.
     pub fn temporal_input(&self) -> (u32, u32, [f32; 2]) {
@@ -166,6 +175,32 @@ impl<D: Device> Frame<D> {
     /// The previous frame is unavailable or invalid for this projection.
     pub fn temporal_reset(&self) -> bool {
         self.reset_history
+    }
+
+    /// Synchronous inspection for a diagnostic capture only. Distinguish
+    /// ordinary spill-list use from a tile forced to scan the full scene.
+    pub fn tile_stats(&self, device: &D) -> Result<TileStats> {
+        let data = device.queue().read_buffer(&self.buffer)?;
+        let base = *data.first().ok_or(Invalid("empty frame"))? as usize;
+        let header = data
+            .get(base..base + 48)
+            .ok_or(Invalid("truncated frame header"))?;
+        let start = header[3] as usize;
+        let count = header[15] as usize;
+        let bins = data
+            .get(start..start + 130 * count)
+            .ok_or(Invalid("truncated tile bins"))?;
+        let mut stats = TileStats {
+            tiles: count,
+            ..Default::default()
+        };
+        for bin in bins.as_chunks::<130>().0 {
+            let entries = bin[0] & 0x7fff_ffff;
+            stats.spilled += usize::from(entries > 128);
+            stats.exhausted += usize::from(bin[0] >> 31 != 0);
+            stats.peak = stats.peak.max(entries);
+        }
+        Ok(stats)
     }
 
     pub fn read(&self, device: &D) -> Result<Readback> {
@@ -215,7 +250,7 @@ pub struct Renderer<D: Device> {
     phase: u32,
     last: Option<Frame<D>>,
     history_valid: bool,
-    spare: Option<D::Buffer>,
+    spare: Option<Frame<D>>,
     candidates: Vec<Candidate>,
     transforms: Vec<(Mat4, Mat4)>,
     input_words: Vec<u32>,
@@ -360,6 +395,12 @@ impl<D: Device> Renderer<D> {
     pub(crate) fn invalidate_history(&mut self) {
         self.history_valid = false;
         self.phase = 0;
+        self.invalidate_residency();
+    }
+    pub(crate) fn invalidate_residency(&mut self) {
+        for f in [&mut self.last, &mut self.spare].into_iter().flatten() {
+            f.resident = None;
+        }
     }
 
     /// Set the number of spatial samples per pixel in both visibility passes.
@@ -401,6 +442,7 @@ impl<D: Device> Renderer<D> {
             camera,
             FrameScene {
                 prepared: None,
+                identity: None,
                 atlas,
                 draws,
                 runs,
@@ -438,6 +480,7 @@ impl<D: Device> Renderer<D> {
         lighting: Option<LightingPlan<'_, D>>,
     ) -> Result<&Frame<D>> {
         let FrameScene {
+            identity,
             prepared,
             atlas,
             draws,
@@ -460,6 +503,8 @@ impl<D: Device> Renderer<D> {
         };
         // Dispatch validates the aggregate instance count before summing.
         let instances: u32 = runs.iter().map(|run| run.count).sum();
+        use openbve_rhi::profile::Pass;
+        encoder.mark(Pass::Visibility);
         let PreparedVisibility { job, layout } = match prepared {
             Some(done) => done,
             None => self
@@ -480,13 +525,13 @@ impl<D: Device> Renderer<D> {
         let mut data = job.input_words;
         let mut words = layout.words;
         let base = data.len();
-        const FRAME_WORDS: u32 = 47;
+        const FRAME_WORDS: u32 = 48;
         // Reserve the common case in one growth. Visibility produces a
         // tightly sized header, then draw records, two transforms per draw
         // and lighting data would otherwise repeatedly copy that header.
         let extra = FRAME_WORDS as usize + draws.len() * (5 + MATERIAL_WORDS + 32);
         let light = if lighting.is_some() {
-            // Lighting header, material hints, roughness, and up to eight lights.
+            // Lighting header, material hints, roughness and initial grid space.
             103 + 2 * draws.len()
         } else {
             0
@@ -513,6 +558,13 @@ impl<D: Device> Renderer<D> {
                 .copy_from_slice(&previous.jitter.to_array().map(f32::to_bits));
         }
         allocate(&mut words, FRAME_WORDS)?;
+        // Keep geometry and ray masks in stable subranges of each in-flight
+        // frame. Draw counts change as the train moves. Pad the dynamic prefix
+        // independently, then populate each immutable range once per page.
+        if identity.is_some() && !self.presentation.is_empty() {
+            words = words.next_multiple_of(1 << 20);
+        }
+        let resident = identity.map(|id| (id, words));
         let mut copies = Vec::new();
         let mut reserve = |buf, count: u32| {
             let dst = allocate(&mut words, count)?;
@@ -521,6 +573,12 @@ impl<D: Device> Renderer<D> {
         };
         let vertices = reserve(&atlas.vertices, atlas.vertices.size_bytes() / 4)?;
         let indices = reserve(&atlas.indices, atlas.indices.size_bytes() / 4)?;
+        let has_masks = lighting.is_some() && self.materials.masks.is_some();
+        if lighting.is_some()
+            && let Some(masks) = &self.materials.masks
+        {
+            data[base + 19] = reserve(masks, masks.size_bytes() / 4)?;
+        }
         let spline_base = if let Some(buf) = &spline {
             reserve(buf, instances * 16)?
         } else {
@@ -530,11 +588,6 @@ impl<D: Device> Renderer<D> {
         for buf in mips {
             offsets.push(reserve(*buf, buf.size_bytes() / 4)?);
         }
-        if lighting.is_some()
-            && let Some(masks) = &self.materials.masks
-        {
-            data[base + 19] = reserve(masks, masks.size_bytes() / 4)?;
-        }
         // Each draw references a current and previous model matrix. Spline
         // instances point directly at the GPU-generated table.
         let records = allocate(&mut words, draws.len() as u32 * 5)?;
@@ -543,6 +596,7 @@ impl<D: Device> Renderer<D> {
         data[base + 17] = allocate(&mut words, (draws.len() * MATERIAL_WORDS) as u32)?;
         let materials = data.len();
         data.resize(materials + draws.len() * MATERIAL_WORDS, 0);
+        encoder.mark(Pass::Raster);
         let mut last_matrices = None;
         for (i, (draw, &(now, old))) in draws.iter().zip(transforms.iter()).enumerate() {
             // Adjacent parts of an object share both rigid transforms.
@@ -608,8 +662,9 @@ impl<D: Device> Renderer<D> {
         data[base + 21] = words;
         // One 64-byte clip record per binned triangle, shared by every
         // covered tile and both passes. Fall back to transforming in the
-        // rasterizer once 8 MiB of records have been used.
-        data[base + 23] = allocate(&mut words, triangles.min(1 << 17) * 16)?;
+        // rasterizer once 16 MiB of records have been used.
+        data[base + 23] = allocate(&mut words, triangles.min((1 << 18) - 1) * 16)?;
+        data[base + 47] = data[base + 23];
         data[base + 24] = words;
         // Each visible triangle enqueues at most once per phase. The two
         // phases reuse scratch space, with independent counters at 26, 27.
@@ -645,6 +700,7 @@ impl<D: Device> Renderer<D> {
             spline_base,
             tile_count,
         ]);
+        encoder.mark(Pass::Lighting);
         let lit = lighting
             .as_ref()
             .map(|plan| {
@@ -677,7 +733,15 @@ impl<D: Device> Renderer<D> {
         // Ping-pong storage retains the previous image until all three
         // history copies finish. Upload only transforms and draw metadata.
         let buffer = match self.spare.take() {
-            Some(buf) if buf.size_bytes() / 4 >= words => buf,
+            Some(old) if old.buffer.size_bytes() / 4 >= words => {
+                if let (Some((prev, at)), Some((id, start))) = (&old.resident, &resident)
+                    && std::sync::Arc::ptr_eq(prev, id)
+                    && at == start
+                {
+                    copies.drain(..2 + usize::from(has_masks));
+                }
+                old.buffer
+            }
             _ => {
                 // Desktop HUD text and cab draws vary frame to frame. Leave
                 // room for them instead of replacing a multi-MiB buffer when
@@ -690,6 +754,7 @@ impl<D: Device> Renderer<D> {
                 device.create_zeroed_storage(words)?
             }
         };
+        encoder.mark(Pass::Upload);
         let input = device.create_buffer(BufferKind::Storage, &data)?;
         if tail != 0 {
             self.presentation.push(output);
@@ -746,25 +811,31 @@ impl<D: Device> Renderer<D> {
             &buffer,
             [bins[0].max(tile_count.div_ceil(64)), 1, 1],
         )?;
+        encoder.mark(Pass::Visibility);
         self.culler.early(&mut encoder, &buffer, &layout)?;
         let count = (draws.len() as u32).max(1);
         let meshlets = [count.min(65535), count.div_ceil(65535), 1];
+        encoder.mark(Pass::Raster);
         encoder.dispatch(&self.bin_early, &buffer, meshlets)?;
         if wide_groups != 0 {
             encoder.dispatch(&self.bin_wide, &buffer, [wide_groups, 1, 1])?;
         }
         let raster = self.materials.pipeline(device)?;
         encoder.dispatch(raster, &buffer, groups)?;
+        encoder.mark(Pass::Visibility);
         self.culler.late(&mut encoder, &buffer, &layout)?;
+        encoder.mark(Pass::Raster);
         encoder.dispatch(&self.bin_late, &buffer, meshlets)?;
         if wide_groups != 0 {
             encoder.dispatch(&self.bin_wide, &buffer, [wide_groups, 1, 1])?;
         }
         encoder.dispatch(raster, &buffer, groups)?;
+        encoder.mark(Pass::Lighting);
         let rr = lighting.as_ref().is_some_and(|plan| plan.rr);
         if let Some(plan) = lighting {
-            encoder = plan.execute(device, encoder, &buffer, groups, bins[0])?;
+            encoder = plan.execute(device, encoder, &buffer, groups, draws.len() as u32)?;
         }
+        encoder.mark(Pass::Resolve);
         if !rr {
             encoder.dispatch(&self.taa, &buffer, groups)?;
         }
@@ -773,8 +844,9 @@ impl<D: Device> Renderer<D> {
         self.phase = (phase + 1) % 16;
         let reset_history = history.is_none();
         self.history_valid = true;
-        self.spare = self.last.take().map(|frame| frame.buffer);
+        self.spare = self.last.take();
         Ok(self.last.insert(Frame {
+            resident,
             buffer,
             raw,
             color,
@@ -791,6 +863,7 @@ impl<D: Device> Renderer<D> {
 
 pub(crate) struct FrameScene<'a, D: Device> {
     pub prepared: Option<PreparedVisibility>,
+    pub identity: Option<std::sync::Arc<()>>,
     pub atlas: &'a GpuAtlas<D>,
     pub draws: &'a [Draw<'a>],
     pub runs: &'a [SplineRun],

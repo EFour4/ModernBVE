@@ -65,8 +65,8 @@ pub(crate) fn presentation(fragment: Shader<'_>) -> Result<Translation> {
 }
 
 pub(crate) fn sampled(input: Shader<'_>, count: usize) -> Result<Translation> {
-    if !(1..=8).contains(&count) {
-        return Err(RhiError::Invalid("expected one to eight material arrays"));
+    if !(1..=crate::MATERIAL_REGISTERS.len()).contains(&count) {
+        return Err(RhiError::Invalid("expected one to sixteen material arrays"));
     }
     let translated = shader::translate_sampled(input)?;
     let mut slots: Vec<_> = translated.bindings.iter().map(|(slot, _)| *slot).collect();

@@ -266,7 +266,7 @@ fn hardware_path_requires_a_physical_device() {
 }
 
 #[test]
-fn material_pipeline_reads_eight_distinct_image_sizes() -> Result<()> {
+fn material_pipeline_reads_sixteen_distinct_image_sizes() -> Result<()> {
     let device = match VulkanDevice::new_with_validation(AdapterPreference::Hardware) {
         Err(RhiError::Unavailable(_)) => return Ok(()),
         result => result?,
@@ -282,7 +282,7 @@ fn material_pipeline_reads_eight_distinct_image_sizes() -> Result<()> {
     let mut arrays = Vec::new();
     let mut samples = String::from("@compute @workgroup_size(1) fn probe(){\n");
     let mut expected = Vec::new();
-    for (index, binding) in [1, 6, 7, 8, 9, 10, 11, 12].into_iter().enumerate() {
+    for (index, binding) in crate::MATERIAL_REGISTERS.into_iter().enumerate() {
         let pixel = 0xff012340_u32 + index as u32;
         expected.push(pixel);
         arrays.push(crate::TextureArray {
@@ -304,7 +304,8 @@ fn material_pipeline_reads_eight_distinct_image_sizes() -> Result<()> {
     source.push('}');
     let pipeline =
         device.create_material_pipeline(crate::Shader::new(&source, "probe"), &arrays)?;
-    let output = device.create_buffer(BufferKind::Storage, &[0; 8])?;
+    let output =
+        device.create_buffer(BufferKind::Storage, &[0; crate::MATERIAL_REGISTERS.len()])?;
     let mut cmd = device.create_encoder();
     cmd.dispatch(&pipeline, &output, [1; 3])?;
     device.queue().submit(cmd)?;

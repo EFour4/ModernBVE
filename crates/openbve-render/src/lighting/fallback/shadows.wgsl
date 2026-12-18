@@ -59,19 +59,30 @@ fn clear_shadows(@builtin(global_invocation_id) id:vec3u){
     }
 }
 
-@compute @workgroup_size(64)
-fn shadows(@builtin(global_invocation_id) id:vec3u){
+// One wave cooperatively rasterizes a meshlet. A nearby wall can
+// cover a whole cascade and must not serialize a wave of tiny casters.
+@compute @workgroup_size(32)
+fn shadows(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lane:u32){
+    let id=vec3u(group.x+65535u*group.z,group.y,0u);
     if id.x>=load(3) { return; }
     let record=frame(2)+5*id.x;
     let surface=load(record+2);
     let material=frame(17)+10*id.x;
     if surface==2 || (load(material+2)&32u)!=0 { return; }
     // Use candidates, including offscreen and camera-occluded casters.
-    let draw=48+17*id.x+12;
+    let bounds=48+17*id.x;
+    let sun=matrix(light(6)+4+18*id.y);
+    let low=column(bounds).xyz;
+    let high=column(bounds+3).xyz;
+    let center=(sun*vec4f(0.5*(low+high),1.)).xyz;
+    let extent=0.5*(high-low);
+    let radius=abs(sun[0].xyz)*extent.x+abs(sun[1].xyz)*extent.y+abs(sun[2].xyz)*extent.z;
+    if any(center+radius<vec3f(-0.0001)) || any(center-radius>vec3f(1.0001)) {return;}
+    let draw=bounds+12;
     let indices=frame(1)+load(draw+2);
     let vertices=frame(0);
     let count=load(draw);
-    let mvp=matrix(light(6)+4+18*id.y)*matrix(load(record));
+    let mvp=sun*matrix(load(record));
     let res=light(8);
     let base=light(7)+id.y*res*res;
     let scale=vec3f(f32(res),f32(res),1.);
@@ -86,25 +97,25 @@ fn shadows(@builtin(global_invocation_id) id:vec3u){
         if abs(area)<1e-9 { continue; }
         let lo=vec2u(clamp(floor(min(a.xy,min(b.xy,c.xy))),vec2f(0.),scale.xy));
         let hi=vec2u(clamp(ceil(max(a.xy,max(b.xy,c.xy))),vec2f(0.),scale.xy));
-        // Interleave scanlines across the sixteen dispatch Z slices.
-        for(var y=lo.y+id.z;y<hi.y;y+=16){
-            for(var x=lo.x;x<hi.x;x++){
-                let p=vec2f(f32(x),f32(y))+0.5;
-                let u=det(p-a.xy,c.xy-a.xy)/area;
-                let v=det(b.xy-a.xy,p-a.xy)/area;
-                let w=vec3f(1.-u-v,u,v);
-                if any(w<vec3f(0.)) { continue; }
-                let z=dot(w,vec3f(a.z,b.z,c.z));
-                if z<=0. || z>1. { continue; }
-                if surface==1 {
-                    let uv=mat3x2f(column(va+5).yz,column(vb+5).yz,column(vc+5).yz)*w;
-                    let alpha=dot(vec3f(f32(load(va+8)>>24u),f32(load(vb+8)>>24u),
-                        f32(load(vc+8)>>24u)),w)/255.;
-                    let mask=mip_alpha(load(record+4),uv)*cutout_alpha(material,uv);
-                    if alpha*unpack4x8unorm(load(record+3)).a*mask<=0.5 {continue;}
-                }
-                atomicMax(&words[base+y*res+x],bitcast<u32>(z));
+        let span=hi-lo;
+        for(var pixel=lane;pixel<span.x*span.y;pixel+=32u){
+            let x=lo.x+pixel%span.x;
+            let y=lo.y+pixel/span.x;
+            let p=vec2f(f32(x),f32(y))+0.5;
+            let u=det(p-a.xy,c.xy-a.xy)/area;
+            let v=det(b.xy-a.xy,p-a.xy)/area;
+            let w=vec3f(1.-u-v,u,v);
+            if any(w<vec3f(0.)) { continue; }
+            let z=dot(w,vec3f(a.z,b.z,c.z));
+            if z<=0. || z>1. { continue; }
+            if surface==1 {
+                let uv=mat3x2f(column(va+5).yz,column(vb+5).yz,column(vc+5).yz)*w;
+                let alpha=dot(vec3f(f32(load(va+8)>>24u),f32(load(vb+8)>>24u),
+                    f32(load(vc+8)>>24u)),w)/255.;
+                let mask=mip_alpha(load(record+4),uv)*cutout_alpha(material,uv);
+                if alpha*unpack4x8unorm(load(record+3)).a*mask<=0.5 {continue;}
             }
+            atomicMax(&words[base+y*res+x],bitcast<u32>(z));
         }
     }
 }

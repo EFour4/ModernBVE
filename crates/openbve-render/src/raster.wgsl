@@ -95,14 +95,19 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                     node=data[node+1];
                 }
                 let glass=(key&0x80000000u)!=0u;
-                has_glass=has_glass || glass;
                 if layer>0u && !glass {continue;}
                 var order_key=key;
                 if (key&0x40000000u)==0u {
-                    cached=key&0x3fffffffu;
+                    // Reject pixels outside a triangle's conservative tile-local
+                    // bounds before chasing clip, material or texture pointers.
+                    let xy=vec2u(pixel)%8u;
+                    let bounds=(vec4u(key)>>vec4u(18u,21u,24u,27u))&vec4u(7u);
+                    if any(xy<bounds.xy) || any(xy>bounds.zw) {continue;}
+                    cached=frame(47)+((key&0x3ffffu)-1u)*16u;
                     order_key=data[cached];
                     side=order_key>>30u;
                 }
+                has_glass=has_glass || glass;
                 id=(order_key&0x3fffffffu)>>8u;
                 start=order_key&255u;
                 end=start+1;
@@ -111,18 +116,11 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
             let cab=id>=frame(28);
             if layer>1u && !cab {continue;}
             let material=frame(17)+10*id;
-            let surface=data[record+2];
-            let flags=data[material+2];
-            // OpenBVE/Graphics/NewRenderer.cs:233-244,354-363. Even a
-            // smooth alpha image can contain solid door frames and walls.
-            // Skip the extra sampling for wholly translucent draw types.
-            let can_occlude=(data[record+3]>>24u)==255u && (flags&8u)==0u && data[material+6]==0u;
-            if surface==2u && layer==0u && !can_occlude {continue;}
             let draw=data[6]+id*5;
             // A tile scans the full visible list only after exhausting
             // the global pool. No geometry is discarded.
             if overflow {
-                if layer>0u && surface!=2u {continue;}
+                if layer>0u && data[record+2]!=2u {continue;}
                 if data[draw+1]==0 && (depth_only || data[data[7]+id*5+1]==0) {continue;}
                 end=data[draw]/3;
             }
@@ -170,6 +168,13 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                     if depth==result.depth && order<winner {continue;}
                 }
                 if depth<result.depth || (layer==0 && depth==result.depth && order<winner) {continue;}
+                let surface=data[record+2];
+                let flags=data[material+2];
+                // OpenBVE/Graphics/NewRenderer.cs:233-244,354-363. Even a
+                // smooth alpha image can contain solid door frames and walls.
+                // Skip the extra sampling for wholly translucent draw types.
+                let can_occlude=(data[record+3]>>24u)==255u && (flags&8u)==0u && data[material+6]==0u;
+                if surface==2u && layer==0u && !can_occlude {continue;}
                 if depth_only && surface==0u {
                     result.depth=depth;
                     result.early_key=key;

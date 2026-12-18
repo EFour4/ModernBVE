@@ -7,18 +7,20 @@ use commands::transition;
 use windows::Win32::Foundation::RECT;
 
 pub struct Dx12Swapchain {
-    in_flight: Option<(Submission, ID3D12Resource, Dx12Buffer)>,
+    in_flight: std::collections::VecDeque<(Submission, ID3D12Resource, Dx12Buffer)>,
+    extent: [u32; 2],
+    next: usize,
     chain: dxgi::Chain,
     pipeline: Dx12Pipeline,
     targets: ID3D12DescriptorHeap,
-    frame: resources::Slot,
+    frames: [resources::Slot; 2],
     temporal: Option<Rc<temporal::Session>>,
     pending: Option<crate::TemporalFrame>,
 }
 
 impl Drop for Dx12Swapchain {
     fn drop(&mut self) {
-        self.in_flight.take();
+        self.in_flight.clear();
         if let Some(s) = &self.temporal {
             let _ = s.notify(6);
         }
@@ -39,8 +41,8 @@ impl Dx12Device {
         )?)?;
         let ps = pipeline::dxil(crate::validate::presentation(fragment)?)?;
         let pipeline = self.0.graphics_state(&vs, &ps, false)?;
-        // SAFETY: one CPU-only RTV descriptor. The direct queue completes
-        // before this descriptor or the shader-visible frame slot is reused.
+        // SAFETY: CPU-only RTV descriptors are consumed at recording time.
+        // Shader-visible SRVs have separate, fence-protected frame slots.
         let targets = unsafe {
             self.0
                 .device
@@ -51,8 +53,10 @@ impl Dx12Device {
                 })?
         };
         Ok(Dx12Swapchain {
-            in_flight: None,
-            frame: self.0.slot()?,
+            in_flight: Default::default(),
+            extent: [0; 2],
+            next: 0,
+            frames: [self.0.slot()?, self.0.slot()?],
             chain: if let Some(s) = &temporal {
                 dxgi::Chain::create(
                     window,
@@ -72,6 +76,9 @@ impl Dx12Device {
 }
 impl PresentDevice for Dx12Device {
     type Swapchain = Dx12Swapchain;
+    fn profile_frame(&self, frame: u64) -> Result<Option<(u64, crate::profile::Times)>> {
+        self.3.clock.borrow_mut().next(&self.0, frame)
+    }
     fn vendor_presents(&self) -> u32 {
         self.2.as_ref().map_or(0, |s| s.presents())
     }
@@ -79,7 +86,13 @@ impl PresentDevice for Dx12Device {
         self.2.as_ref().map_or(Ok(()), |s| s.notify(0))
     }
     fn begin_render(&self) -> Result<()> {
-        self.3.active.set(self.2.is_none());
+        self.3.active.set(true);
+        // SAFETY: all queued clears signal this direct-queue timeline.
+        let completed = unsafe { self.0.fence.GetCompletedValue() };
+        self.3
+            .clears
+            .borrow_mut()
+            .retain(|(s, _, _)| s.value > completed);
         self.2.as_ref().map_or(Ok(()), |s| s.notify(5))
     }
     fn create_swapchain(
@@ -125,9 +138,15 @@ impl PresentDevice for Dx12Device {
         self.0.check(&chain.pipeline.owner)?;
         self.0.check(&buffer.allocation.owner)?;
         let temporal = chain.temporal.as_deref();
-        // Drain before ResizeBuffers or editing the single presentation SRV.
-        // The CPU can prepare the next scene while the old frame is running.
-        chain.in_flight.take();
+        // Older sidecars have only one internal UAV descriptor. Retire
+        // that present before editing it, after submitting the new scene.
+        if chain.extent != extent || temporal.is_some_and(|s| !s.double_buffered) {
+            chain.in_flight.clear();
+            chain.extent = extent;
+        } else if chain.in_flight.len() == chain.frames.len() {
+            chain.in_flight.pop_front();
+        }
+        let slot = &chain.frames[chain.next];
         if self.3.active.get() {
             self.3.inputs.borrow_mut().poll(&self.0)?;
         }
@@ -161,7 +180,7 @@ impl PresentDevice for Dx12Device {
             self.0.device.CreateRenderTargetView(&back, None, rtv);
             self.0
                 .device
-                .CreateShaderResourceView(source, Some(&view), chain.frame.cpu());
+                .CreateShaderResourceView(source, Some(&view), slot.cpu());
             (back, rtv)
         };
         let pending = self.0.enqueue_then(
@@ -170,7 +189,17 @@ impl PresentDevice for Dx12Device {
                     let f = frame
                         .filter(|f| f.display == extent)
                         .ok_or(RhiError::Invalid("missing reconstruction inputs"))?;
-                    session.record(list, buffer, &f)?;
+                    let previous = crate::profile::switch(crate::profile::Pass::Resolve);
+                    let clock = self.0.timestamps.borrow().upgrade();
+                    if let Some(q) = &clock {
+                        q.mark(list, Some(crate::profile::Pass::Resolve));
+                    }
+                    let result = session.record(list, buffer, &f);
+                    crate::profile::switch(previous);
+                    if let Some(q) = clock {
+                        q.mark(list, Some(previous));
+                    }
+                    result?;
                 }
                 transition(
                     list,
@@ -190,7 +219,7 @@ impl PresentDevice for Dx12Device {
                     list.SetDescriptorHeaps(&[Some(self.0.views.clone())]);
                     list.SetGraphicsRootSignature(&self.0.root);
                     list.SetPipelineState(&chain.pipeline.state);
-                    list.SetGraphicsRootDescriptorTable(4, chain.frame.gpu());
+                    list.SetGraphicsRootDescriptorTable(4, slot.gpu());
                     list.OMSetRenderTargets(1, Some(&rtv), false, None);
                     list.RSSetViewports(&[D3D12_VIEWPORT {
                         Width: width as f32,
@@ -232,7 +261,8 @@ impl PresentDevice for Dx12Device {
             },
         )?;
         if self.3.active.get() {
-            chain.in_flight = Some((pending, back, buffer.clone()));
+            chain.in_flight.push_back((pending, back, buffer.clone()));
+            chain.next = (chain.next + 1) % chain.frames.len();
         } else {
             drop(pending);
             // SAFETY: the submitted draw has completed on this live device.

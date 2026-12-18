@@ -92,6 +92,7 @@ pub struct LitRenderer<D: AccelerationDevice> {
     classic: bool,
     environment: Option<Environment>,
     exposure: f32,
+    light_distance: f32,
     rr: bool,
     base: Renderer<D>,
     passes: Passes<D::Pipeline>,
@@ -109,6 +110,7 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             |source: &str, entry: &str| device.create_compute_pipeline(Shader::new(source, entry));
         let passes = match mode.select(device.capabilities().ray_tracing) {
             LightingPath::Inline => {
+                device.prepare_rays()?;
                 let shader = [COMMON, include_str!("inline.wgsl")].join("\n");
                 Passes::Inline {
                     temporal: compile(&shader, "temporal")?,
@@ -134,6 +136,7 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             classic: false,
             environment: None,
             exposure: 1.,
+            light_distance: 400.,
             passes,
             base: Renderer::new(device)?,
             composite: compile(COMMON, "composite")?,
@@ -152,6 +155,9 @@ impl<D: AccelerationDevice> LitRenderer<D> {
         self.classic = classic;
         Ok(())
     }
+    pub fn set_light_distance(&mut self, metres: f32) {
+        self.light_distance = metres.max(400.);
+    }
     pub fn set_environment(&mut self, next: Environment) {
         self.exposure = next.adapt(self.environment.as_ref(), self.exposure);
         self.environment = Some(next);
@@ -168,7 +174,7 @@ impl<D: AccelerationDevice> LitRenderer<D> {
     }
     pub fn ray_volume(&self, camera: Camera, sun: Vec3) -> Option<RayVolume> {
         (self.path() == LightingPath::Inline)
-            .then(|| RayVolume::new(camera, sun, self.path_tracing))
+            .then(|| RayVolume::with_distance(camera, sun, self.path_tracing, self.light_distance))
     }
     pub fn path(&self) -> LightingPath {
         match self.passes {
@@ -248,7 +254,10 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             .as_mut()
             .ok_or(Invalid("unfinished texture transfer"))?;
         std::mem::swap(&mut self.base.materials, active);
-        self.base.invalidate_history();
+        // A streamed page still depicts the same world. History contains
+        // depth, color, normals and moments, never page-local resource IDs.
+        // Route changes, jumps and camera cuts explicitly reset the renderer.
+        self.base.invalidate_residency();
         Ok(upload)
     }
     pub fn render(
@@ -266,6 +275,7 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             return Err(Invalid("draw material table"));
         }
         let inline = self.path() == LightingPath::Inline;
+        openbve_rhi::profile::switch(openbve_rhi::profile::Pass::Tlas);
         let (tlas, prepared) = if inline && scene.runs.is_empty() && scene.draws.len() >= 8192 {
             // Large corridor pages have tens of thousands of bounds. Only
             // send immutable draw data and reusable CPU scratch to the worker.
@@ -303,6 +313,7 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             classic: self.classic,
             environment: self.environment.as_ref(),
             exposure: self.exposure,
+            light_distance: self.light_distance,
             draws: scene.draws,
             rr: self.rr,
             path_tracing: self.path_tracing,
@@ -322,6 +333,7 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             FrameScene {
                 prepared,
                 atlas: &page.gpu,
+                identity: Some(page.identity.clone()),
                 draws: scene.draws,
                 runs: scene.runs,
                 mips: scene.mips,
@@ -338,6 +350,7 @@ pub(crate) struct LightingPlan<'a, D: Device> {
     classic: bool,
     pub(crate) environment: Option<&'a Environment>,
     exposure: f32,
+    light_distance: f32,
     draws: &'a [Draw<'a>],
     path_tracing: bool,
     passes: &'a Passes<D::Pipeline>,
@@ -372,7 +385,8 @@ impl<D: Device> LightingPlan<'_, D> {
     ) -> Result<Packed> {
         let n = data[1] * data[2];
         let input = data.len();
-        let mut header = [0u32; 39];
+        let mut header = [0u32; 40];
+        header[39] = self.light_distance.to_bits();
         // NewRenderer.cs:327-336 uses the light directly in view space
         // for the 3D cab. Bring that vector into the G-buffer's basis.
         let cab_light = camera.eye.orientation.transform_vector(self.sun.as_dvec3());
@@ -469,7 +483,7 @@ impl<D: Device> LightingPlan<'_, D> {
         mut encoder: D::Encoder,
         buffer: &D::Buffer,
         groups: [u32; 3],
-        bins: u32,
+        draws: u32,
     ) -> Result<D::Encoder> {
         match self.passes {
             Passes::Raster {
@@ -480,7 +494,13 @@ impl<D: Device> LightingPlan<'_, D> {
                 let size = self.resolution.div_ceil(8);
                 if !self.classic {
                     encoder.dispatch(clear, buffer, [size, size, 4])?;
-                    encoder.dispatch(shadows, buffer, [bins, 4, 16])?;
+                    if draws > 0 {
+                        encoder.dispatch(
+                            shadows,
+                            buffer,
+                            [draws.min(65535), 4, draws.div_ceil(65535)],
+                        )?;
+                    }
                 }
                 encoder.dispatch(light, buffer, groups)?;
                 encoder.dispatch(self.composite, buffer, groups)?;
@@ -496,6 +516,7 @@ impl<D: Device> LightingPlan<'_, D> {
                     (self.trace)(buffer, groups)?;
                     encoder = device.create_encoder();
                 }
+                encoder.mark(openbve_rhi::profile::Pass::Resolve);
                 if self.rr {
                     encoder.dispatch(noisy, buffer, groups)?;
                 } else {

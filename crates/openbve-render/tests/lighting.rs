@@ -139,6 +139,35 @@ fn validate<D: AccelerationDevice>(device: &D) -> Result<()> {
         } else {
             golden = Some(strips);
         }
+        // Crossing a streaming boundary replaces both atlas and material
+        // allocations. Reprojection must survive, even at a shadow edge.
+        let mut upload = PreparedTextures::new(Vec::new(), 1 << 20, &[])?.begin_upload();
+        assert!(upload.advance(device, u64::MAX)?);
+        let _old = renderer.swap_textures(upload)?;
+        let mut adjacent = RoutePage::upload(device, &atlas)?;
+        let moving = Camera {
+            eye: pose(0.002, 0.),
+            ..camera
+        };
+        let continued = renderer.render(
+            device,
+            moving,
+            &mut adjacent,
+            Scene {
+                draws: &[surface, door],
+                runs: &[],
+                mips: &[],
+                roughness: &[],
+                sun: Vec3::NEG_Z,
+                probes: &[],
+            },
+        )?;
+        assert!(!continued.temporal_reset());
+        let stable = continued.read(device)?;
+        assert_eq!(stable.rgba[center], shadow.rgba[center]);
+        assert_eq!(stable.rgba[center + 24], shadow.rgba[center + 24]);
+        renderer.reset();
+        render(&mut renderer, &mut page, &[surface, door], &[], &[])?;
         let opened = Draw {
             placement: Placement::Moving {
                 current: pose(1., -0.5),
@@ -623,4 +652,146 @@ fn vulkan_golden() -> Result<()> {
         }
         other => validate(&other?),
     }
+}
+
+#[cfg(windows)]
+#[test]
+fn twin_wall_lamps_illuminate_a_250m_walkway() -> Result<()> {
+    use openbve_formats::{Material, route::Lighting};
+    use openbve_rhi::Device;
+    let device = openbve_rhi::dx12::Dx12Device::new(AdapterPreference::Auto)?;
+    let mut atlas = MeshAtlas::default();
+    let mut floor = quad(4.);
+    for v in &mut floor.vertices {
+        v.position = DVec3::new(v.position.x, -2., (v.position.y + 2.) * 62.5);
+        v.normal = DVec3::Y;
+    }
+    let floor = atlas.insert(&floor)?;
+    let mut wall = quad(125.);
+    for v in &mut wall.vertices {
+        v.position = DVec3::new(0., v.position.y, v.position.x + 125.);
+    }
+    let walls = atlas.insert(&wall)?;
+    let mut strip = quad(0.15);
+    for v in &mut strip.vertices {
+        v.position.y *= 0.05;
+    }
+    let lamp = atlas.insert(&strip)?;
+    let mut page = RoutePage::upload(&device, &atlas)?;
+    let material = MaterialState::new(
+        &Material {
+            daytime: Some("fluorescent.bmp".into()),
+            ..Default::default()
+        },
+        None,
+        None,
+    );
+    let mut draws = vec![Draw {
+        meshlet: &floor[0].lods[0].meshlets[0],
+        placement: Placement::Fixed(pose(0., 0.)),
+        surface: Surface::Opaque,
+        color: [180, 180, 180, 255],
+        mip: None,
+        material: None,
+    }];
+    for x in [-3.2, 3.2] {
+        draws.push(Draw {
+            meshlet: &walls[0].lods[0].meshlets[0],
+            placement: Placement::Fixed(pose(x, 0.)),
+            ..draws[0]
+        });
+    }
+    for z in (-90..=250)
+        .step_by(15)
+        .filter(|&z| z != 195 && z != 210)
+        .chain([200])
+    {
+        for x in [-3., 3.] {
+            let mut location = pose(x, z as f64);
+            location.position.0.y = 1.;
+            draws.push(Draw {
+                meshlet: &lamp[0].lods[0].meshlets[0],
+                placement: Placement::Fixed(location),
+                material: Some(material),
+                color: [255; 4],
+                ..draws[0]
+            });
+        }
+    }
+    // Oblique orthographic inspection resolves the whole walkway at equal
+    // density. Locate receivers by world position to account for TAA jitter.
+    let mut eye = pose(0., 0.);
+    eye.orientation =
+        Orientation64::from_direction_up(DVec3::new(0., -0.5, 0.75f64.sqrt()), DVec3::Y)
+            .ok_or_else(|| anyhow::anyhow!("inspection pose"))?;
+    let camera = Camera {
+        eye,
+        projection: orthographic_lh(-4., 4., -5., 130., 0.1, 300., DepthMode::ReverseZ)?,
+        extent: [64, 1080],
+    };
+    for mode in [RtMode::Off, RtMode::On] {
+        if mode == RtMode::On && device.capabilities().ray_tracing != RayTracingTier::InlineRayQuery
+        {
+            continue;
+        }
+        let mut renderer = LitRenderer::new(&device, mode)?;
+        renderer.set_route_lighting(Lighting {
+            ambient: Some([0; 3]),
+            directional: Some([0; 3]),
+            ..Default::default()
+        });
+        renderer.set_environment(Environment {
+            background: 0..0,
+            cab_start: draws.len(),
+            headlamp: pose(100., 0.),
+            wetness: 0.,
+            darkness: 0.,
+            seconds: 0.,
+        });
+        let frame = renderer.render(
+            &device,
+            camera,
+            &mut page,
+            Scene {
+                draws: &draws,
+                runs: &[],
+                mips: &[],
+                roughness: &[],
+                sun: Vec3::Y,
+                probes: &[],
+            },
+        )?;
+        let raw = frame.read(&device)?;
+        let words = device.queue().read_buffer(&frame.buffer)?;
+        let header = words[words[0] as usize + 16] as usize;
+        let base = words[header + 1] as usize;
+        let values = [15., 45., 90., 150., 200.].map(|z| {
+            raw.current
+                .iter()
+                .enumerate()
+                .filter_map(|(i, c)| {
+                    let p = base + 8 * i;
+                    let x = f32::from_bits(words[p]);
+                    let depth = f32::from_bits(words[p + 2]);
+                    ((x.abs() - 2.).abs() < 0.14 && (depth - z).abs() < 0.16).then_some(c[0])
+                })
+                .max()
+                .unwrap_or_default()
+        });
+        // All lamps at -15 m and farther behind are entirely outside
+        // the near plane. Count distinct records referenced by the grid.
+        let table = words[header + 35] as usize;
+        let size = words[header + 34] as usize;
+        let records: std::collections::HashSet<_> = words
+            [words[table] as usize..words[table + size] as usize]
+            .iter()
+            .collect();
+        assert_eq!(records.len(), 32);
+        eprintln!("{mode:?} walkway {values:?}");
+        assert!(
+            values[4] > 0 && values.windows(2).all(|p| p[0] >= p[1] && p[0] - p[1] < 32),
+            "{values:?}"
+        );
+    }
+    Ok(())
 }

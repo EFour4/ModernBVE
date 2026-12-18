@@ -36,7 +36,7 @@ struct Context {
 
     void setup(ID3D12Device* d) {
         device=d;
-        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,10,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
+        D3D12_DESCRIPTOR_HEAP_DESC hd{D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,20,D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,0};
         checkHr(d->CreateDescriptorHeap(&hd,IID_PPV_ARGS(&descriptors)));
         D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,10,0,0,0};
         D3D12_ROOT_PARAMETER params[2]{};
@@ -69,12 +69,18 @@ struct Context {
             DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R16G16B16A16_FLOAT,
             DXGI_FORMAT_R16G16B16A16_FLOAT,DXGI_FORMAT_R32_FLOAT,DXGI_FORMAT_R8G8B8A8_UNORM};
         for(int i=0;i<9;i++){
-            cpu.ptr+=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            // Each in-flight frame has its own storage UAV. The remaining
+            // views never change until both frames retire on resize.
+            auto stride=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            cpu.ptr+=stride;
+            auto second=cpu;
+            second.ptr+=10*stride;
             if((i>=4 && !rr()) || (i==8 && !sdrHudless)){
                 D3D12_UNORDERED_ACCESS_VIEW_DESC nullView{};
                 nullView.Format=formats[i];
                 nullView.ViewDimension=D3D12_UAV_DIMENSION_TEXTURE2D;
                 device->CreateUnorderedAccessView(nullptr,nullptr,&nullView,cpu);
+                device->CreateUnorderedAccessView(nullptr,nullptr,&nullView,second);
                 continue;
             }
             auto dims=(i==3 || i==8)?f.display:f.input;
@@ -84,6 +90,7 @@ struct Context {
             checkHr(device->CreateCommittedResource(&heap,D3D12_HEAP_FLAG_NONE,&desc,
                     i==3?writeState:readState,nullptr,IID_PPV_ARGS(&images[i])));
             device->CreateUnorderedAccessView(images[i].Get(),nullptr,nullptr,cpu);
+            device->CreateUnorderedAccessView(images[i].Get(),nullptr,nullptr,second);
         }
         ready=true;
     }
@@ -103,7 +110,12 @@ struct Context {
         raw.ViewDimension=D3D12_UAV_DIMENSION_BUFFER;
         raw.Buffer.NumElements=UINT(buffer->GetDesc().Width/4);
         raw.Buffer.Flags=D3D12_BUFFER_UAV_FLAG_RAW;
-        device->CreateUnorderedAccessView(buffer,nullptr,&raw,descriptors->GetCPUDescriptorHandleForHeapStart());
+        auto offset=(serial%2)*10*device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+        auto cpu=descriptors->GetCPUDescriptorHandleForHeapStart();
+        auto gpu=descriptors->GetGPUDescriptorHandleForHeapStart();
+        cpu.ptr+=offset;
+        gpu.ptr+=offset;
+        device->CreateUnorderedAccessView(buffer,nullptr,&raw,cpu);
         auto convert=[&](ID3D12PipelineState* p,const uint32_t* size) {
             auto h=descriptors.Get();
             list->SetDescriptorHeaps(1,&h);
@@ -111,7 +123,7 @@ struct Context {
             list->SetComputeRoot32BitConstants(0,8,&f,0);
             list->SetComputeRoot32BitConstant(0,rr()?1u:0u,8);
             list->SetComputeRoot32BitConstant(0,sdrHudless?1u:0u,9);
-            list->SetComputeRootDescriptorTable(1,h->GetGPUDescriptorHandleForHeapStart());
+            list->SetComputeRootDescriptorTable(1,gpu);
             list->SetPipelineState(p);
             list->Dispatch((size[0]+7)/8,(size[1]+7)/8,1);
         };
@@ -180,6 +192,7 @@ API int temporalEvent(Context* c,uint32_t action) {
         }
     });
 }
+API uint32_t temporalSlots() noexcept { return 2; }
 API uint32_t temporalPresents(Context* c) noexcept {
     return c->vendor->lastPresents;
 }

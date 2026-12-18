@@ -16,17 +16,24 @@ fn shadow_visibility(p:vec3f,n:vec3f)->f32 {
         if any(uvz<vec3f(0.)) || any(uvz>vec3f(1.)) { return 1.; }
         let slope=1.-saturate(dot(n,sun()));
         let bias=bitcast<f32>(data[cascade+17])*(1.+1.5*slope);
-        let lower=vec2i(floor(uvz.xy*f32(res)-0.5));
+        // Weight each comparison by sub-texel position. Equal taps jump
+        // by 25% whenever the camera crosses a texel on a shadow edge.
+        let texel=uvz.xy*f32(res)-0.5;
+        let lower=vec2i(floor(texel));
+        let fraction=fract(texel);
         var visibility=0.;
         for(var j=0u;j<4;j++){
-            let xy=lower+vec2i(i32(j%2),i32(j/2));
+            let offset=vec2i(i32(j%2),i32(j/2));
+            let xy=lower+offset;
+            let w=select(1.-fraction,fraction,offset!=vec2i(0));
+            let weight=w.x*w.y;
             if any(xy<vec2i(0)) || any(xy>=vec2i(i32(res))) {
-                visibility+=0.25;
+                visibility+=weight;
                 continue;
             }
             let index=(i*res+u32(xy.y))*res+u32(xy.x);
             let z=bitcast<f32>(data[light(7)+index]);
-            if uvz.z+bias>=z { visibility+=0.25; }
+            if uvz.z+bias>=z { visibility+=weight; }
         }
         return visibility;
     }

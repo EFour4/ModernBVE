@@ -179,7 +179,11 @@ impl RailSounds {
 pub struct Soundscape {
     pub report: crate::assets::LoadReport,
     pub muted: bool,
+    #[cfg(windows)]
+    output: Option<openbve_audio::OutputStream<BLOCK>>,
+    #[cfg(not(windows))]
     output: Option<openbve_rhi::desktop::StereoOutput>,
+    output_error: Option<String>,
     pub peak: f32,
     pub samples: u64,
     mixer: Mixer,
@@ -205,6 +209,7 @@ impl Soundscape {
         let mut scene = Self {
             report: Default::default(),
             output: None,
+            output_error: None,
             muted: false,
             peak: 0.,
             samples: 0,
@@ -379,9 +384,34 @@ impl Soundscape {
     }
 
     pub fn connect(&mut self) {
-        match openbve_rhi::desktop::StereoOutput::open() {
+        self.output = None;
+        self.output_error = None;
+        #[cfg(windows)]
+        let result = openbve_audio::OutputStream::spawn(
+            openbve_rhi::desktop::StereoOutput::open,
+            |device, block| device.submit(block),
+        );
+        #[cfg(not(windows))]
+        let result = openbve_rhi::desktop::StereoOutput::open();
+        match result {
             Ok(output) => self.output = Some(output),
-            Err(error) => eprintln!("Audio output unavailable: {error}"),
+            Err(error) => self.output_error = Some(format!("Audio output unavailable: {error}")),
+        }
+    }
+    pub fn diagnostic(&self) -> Option<String> {
+        #[cfg(windows)]
+        if let Some(output) = &self.output {
+            return output.diagnostic();
+        }
+        self.output_error.clone()
+    }
+    pub fn toggle_mute(&mut self) {
+        self.muted = !self.muted;
+        #[cfg(windows)]
+        if self.muted
+            && let Some(output) = &self.output
+        {
+            output.clear();
         }
     }
 
@@ -561,11 +591,18 @@ impl Soundscape {
         let mut block = [[0.; 2]; BLOCK];
         self.mixer.render(ear, &mut block);
         self.mic.mix(ear, &mut block, self.muted);
+        #[cfg(windows)]
+        if !self.muted
+            && let Some(output) = &self.output
+        {
+            output.push(block);
+        }
+        #[cfg(not(windows))]
         if !self.muted
             && let Some(output) = &mut self.output
             && let Err(error) = output.submit(&block)
         {
-            eprintln!("Audio output disconnected: {error}");
+            self.output_error = Some(format!("Audio output disconnected: {error}"));
             self.output = None;
             self.mic.stop();
         }
@@ -771,6 +808,136 @@ mod tests {
         assert_eq!(sample(-10000), 0.);
         assert_eq!(sample(1), 2. * half);
         assert_eq!(sample(2), 0.);
+        Ok(())
+    }
+
+    // Use OPENBVE_WASAPI_STRESS=1 on a Windows workstation to exercise
+    // the default endpoint without requiring audio hardware in CI.
+    #[cfg(windows)]
+    #[test]
+    fn workstation_wasapi_reload() -> Result<()> {
+        if std::env::var_os("OPENBVE_WASAPI_STRESS").is_none() {
+            return Ok(());
+        }
+        use std::{sync::mpsc, time::Duration};
+        for cycle in 0..25 {
+            let route = crate::demo_route()?;
+            let train = Train::new(crate::demo_train()?, 100., 0.)?;
+            let mut scene = Soundscape::new(None)?;
+            let (tx, rx) = mpsc::sync_channel(1);
+            scene.output = Some(openbve_audio::OutputStream::spawn(
+                openbve_rhi::desktop::StereoOutput::open,
+                move |device, pcm| {
+                    let accepted = device.submit(pcm)?;
+                    if accepted && pcm.iter().flatten().any(|v| v.abs() > 1. / 32767.) {
+                        let _ = tx.try_send(());
+                    }
+                    Ok(accepted)
+                },
+            )?);
+            std::thread::sleep(Duration::from_millis(if cycle == 0 { 2050 } else { 10 }));
+            let wave = (0..BLOCK)
+                .map(|i| 0.001 * (std::f32::consts::TAU * i as f32 * 4. / BLOCK as f32).sin())
+                .collect();
+            scene.mixer.play(
+                Clip::mono(RATE, wave)?,
+                Emitter {
+                    position: DVec3::Z * 100.,
+                    ..Default::default()
+                },
+                Playback::default(),
+                true,
+            );
+            for _ in 0..4 {
+                scene.tick(&train, &route, DVec3::Z * 100.)?;
+            }
+            rx.recv_timeout(Duration::from_secs(3))
+                .with_context(|| format!("session {cycle}, {:?}", scene.diagnostic()))?;
+            drop(scene);
+        }
+        eprintln!("25/25 default WASAPI sessions accepted nonzero PCM");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reload_25_routes_through_shared_mode_with_device_loss() -> Result<()> {
+        use std::{
+            sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering::SeqCst},
+                mpsc,
+            },
+            time::Duration,
+        };
+        struct Endpoint(Arc<AtomicUsize>);
+        impl Drop for Endpoint {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, SeqCst);
+            }
+        }
+        let live = Arc::new(AtomicUsize::new(0));
+        let mut passed = 0;
+        for cycle in 0..25 {
+            let rate = [44_100, 48_000, 96_000, 192_000, 88_200, 384_000][cycle % 6];
+            let route = crate::demo_route()?;
+            let train = Train::new(crate::demo_train()?, 100., 0.)?;
+            let mut scene = Soundscape::new(None)?;
+            let (send, recv) = mpsc::channel();
+            let faults = AtomicUsize::new(0);
+            scene.output = Some(openbve_audio::OutputStream::spawn(
+                {
+                    let live = live.clone();
+                    move || {
+                        assert_eq!(live.fetch_add(1, SeqCst), 0);
+                        Ok(Endpoint(live.clone()))
+                    }
+                },
+                move |_, pcm| {
+                    std::thread::sleep(Duration::from_millis(1));
+                    if pcm.iter().flatten().all(|v| *v == 0.) {
+                        return Ok(true);
+                    }
+                    if cycle < 2 && faults.fetch_add(1, SeqCst) == 0 {
+                        return Err(if cycle == 0 {
+                            "DEVICE_INVALIDATED"
+                        } else {
+                            "BUFFER_ERROR"
+                        });
+                    }
+                    // Simulated shared-mode endpoint consumes the fixed 48 kHz
+                    // stream at the hardware clock. Observe the post-SRC signal.
+                    let frames = BLOCK * rate / RATE as usize;
+                    let peak = (0..frames)
+                        .map(|j| pcm[j * RATE as usize / rate][0].abs())
+                        .fold(0f32, f32::max);
+                    let _ = send.send(peak);
+                    Ok(true)
+                },
+            )?);
+            std::thread::sleep(Duration::from_millis(if cycle == 0 { 2050 } else { 5 }));
+            assert!(!scene.muted);
+            scene.mixer.play(
+                Clip::mono(RATE, vec![0.3; BLOCK])?,
+                Emitter {
+                    position: DVec3::Z * 100.,
+                    ..Default::default()
+                },
+                Playback::default(),
+                true,
+            );
+            for _ in 0..4 {
+                scene.tick(&train, &route, DVec3::Z * 100.)?;
+            }
+            assert!(
+                recv.recv_timeout(Duration::from_secs(3))? > 0.,
+                "cycle {cycle}, {rate} Hz"
+            );
+            drop(scene);
+            assert_eq!(live.load(SeqCst), 0);
+            passed += 1;
+        }
+        assert_eq!(passed, 25);
         Ok(())
     }
 

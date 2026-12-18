@@ -38,7 +38,10 @@ fn trace(a:vec4f,b:vec4f,flags:u32)->vec4u {
     if a.w>=0. && b.w>a.w && b.w<=1e30 && all(abs(a.xyz)<=vec3f(1e30)) && all(abs(b.xyz)<=vec3f(1e30)) {
         var query:ray_query;
         rayQueryInitialize(&query,scene,RayDesc(flags,255u,a.w,b.w,a.xyz,b.xyz));
+        var candidates=0u;
         while rayQueryProceed(&query) {
+            candidates+=1u;
+            if candidates>32u {rayQueryTerminate(&query);break;}
             let candidate=rayQueryGetCandidateIntersection(&query);
             if candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE &&
                 covered(candidate.instance_custom_data,candidate.primitive_index,candidate.barycentrics){
@@ -113,7 +116,7 @@ fn diffuse_path(origin:vec3f,direction:vec3f,sun:vec3f,seed:u32,light:u32)->vec3
     var throughput=vec3f(1.);
     var radiance=vec3f(0.);
     for(var j=0u;j<3u;j++) {
-        let h=trace(vec4f(p,0.0001),vec4f(d,40.),0u);
+        let h=trace(vec4f(p,0.0001),vec4f(d,bitcast<f32>(data[light+39])),0u);
         if h.x>=data[3] {
             radiance+=throughput*pow(sky,vec3f(2.2));
             break;
@@ -151,7 +154,7 @@ fn lighting(pixel:u32,dst:u32) {
     let pos=load3f(g);
     let n=load3f(g+4);
     let sun=load3f(light+2);
-    let p=pos+n*0.0005;
+    let p=pos+n*max(0.0005,0.000008*length(pos));
     var center=miss;
     var soft=miss;
     if dot(n,sun)>0. {
@@ -168,12 +171,13 @@ fn lighting(pixel:u32,dst:u32) {
         data[dst+3]=value.y;
         data[dst+4]=value.z;
     } else {
-        let hit=trace(vec4f(p,0.0001),vec4f(d,40.),0u);
+        let hit=trace(vec4f(p,0.0001),vec4f(d,bitcast<f32>(data[light+39])),0u);
         var lit=0.;
         if hit.x<data[3] {
             let normal=hit_normal(hit.x,hit.z,d);
             let cosine=saturate(dot(normal,sun));
-            if cosine>0. {
+            if data[light+23]==2u && data[data[light+24]+hit.x]==5u {lit=-1.;}
+            else if cosine>0. {
                 let bounce=p+d*bitcast<f32>(hit.y)+normal*0.0005;
                 if shadow(bounce,sun)==miss {lit=cosine;}
             }
@@ -188,7 +192,7 @@ fn lighting(pixel:u32,dst:u32) {
         let r=reflect(normalize(pos),n);
         let lobe=normalize(r+rough*rough*disk(r,seed+4));
         if dot(lobe,n)>0. {
-            let h=trace(vec4f(p,0.0001),vec4f(lobe,150.),0u);
+            let h=trace(vec4f(p,0.0001),vec4f(lobe,bitcast<f32>(data[light+39])),0u);
             glossy=reflected(h);
             if data[light+23]==2u && h.x<data[3] {
                 let mat=frame(17)+10*h.x;

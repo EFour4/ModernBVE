@@ -179,7 +179,7 @@ impl Chain {
             factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER)?;
             let desc = raw.GetDesc1()?;
             let latency = if waitable {
-                raw.SetMaximumFrameLatency(1)?;
+                raw.SetMaximumFrameLatency(2)?;
                 raw.GetFrameLatencyWaitableObject()
             } else {
                 HANDLE::default()
@@ -215,8 +215,8 @@ impl Chain {
         if buffer.kind() != BufferKind::Storage {
             return Err(RhiError::Invalid("expected presentation storage"));
         }
-        // SAFETY: callers release all backbuffer views before returning from present,
-        // with D3D12 fence-complete. Preserve flags across resize. Bound the wait
+        // SAFETY: callers retire all pending backbuffer references before
+        // resizing. Preserve flags across resize. Bound the wait
         // so an occluded window can service messages even when no frame is due.
         unsafe {
             if self.extent != extent {
@@ -228,7 +228,10 @@ impl Chain {
             if self.latency.is_invalid() {
                 return Ok(true);
             }
-            match WaitForSingleObject(self.latency, 100) {
+            let previous = crate::profile::switch(crate::profile::Pass::Wait);
+            let status = WaitForSingleObject(self.latency, 100);
+            crate::profile::switch(previous);
+            match status {
                 WAIT_OBJECT_0 => Ok(true),
                 WAIT_TIMEOUT => Ok(false),
                 _ => Err(RhiError::Driver("DXGI frame latency wait failed")),
@@ -348,8 +351,8 @@ mod tests {
         let mut body = String::from("@compute @workgroup_size(1) fn buckets() {");
         let mut arrays = Vec::new();
         let mut expected = Vec::new();
-        for (i, binding) in [1, 6, 7, 8, 9, 10, 11, 12].into_iter().enumerate() {
-            let color = [20 * i as u8, 128, 0, 255];
+        for (i, binding) in crate::MATERIAL_REGISTERS.into_iter().enumerate() {
+            let color = [15 * i as u8, 128, 0, 255];
             arrays.push(TextureArray {
                 width: i as u32 + 1,
                 height: 1,
@@ -368,7 +371,8 @@ mod tests {
         }
         let source = declarations + &body + "}";
         let pipeline = device.create_material_pipeline(Shader::new(&source, "buckets"), &arrays)?;
-        let storage = device.create_buffer(BufferKind::Storage, &[0; 8])?;
+        let storage =
+            device.create_buffer(BufferKind::Storage, &[0; crate::MATERIAL_REGISTERS.len()])?;
         let mut encoder = device.create_encoder();
         encoder.dispatch(&pipeline, &storage, [1; 3])?;
         drop(pipeline);
@@ -378,7 +382,7 @@ mod tests {
     }
 
     #[test]
-    fn eight_material_arrays_use_distinct_descriptors() -> Result<()> {
+    fn sixteen_material_arrays_use_distinct_descriptors() -> Result<()> {
         check_buckets(Dx11Device::new_with_validation(AdapterPreference::Auto)?)?;
         check_buckets(Dx12Device::new_with_validation(AdapterPreference::Auto)?)
     }

@@ -203,8 +203,8 @@ pub trait Device: Sized {
     ) -> Result<Self::Pipeline> {
         self.create_material_pipeline(compute, std::slice::from_ref(images))
     }
-    /// Bind up to eight arrays grouped by image dimensions. Register 1 is
-    /// the first array, 2..5 are the wrap samplers and 6..12 are extra arrays.
+    /// Bind up to sixteen arrays grouped by image dimensions. Register 1 is
+    /// the first array, 2..5 are the wrap samplers and 6..20 are extra arrays.
     fn create_material_pipeline(
         &self,
         compute: Shader<'_>,
@@ -289,6 +289,9 @@ pub trait Device: Sized {
 
 /// Recorded commands retain their resources until submission.
 pub trait CommandEncoder<D: Device> {
+    fn mark(&mut self, pass: crate::profile::Pass) {
+        crate::profile::switch(pass);
+    }
     /// Copy a nonempty range between distinct allocations. All offsets and
     /// the length are in 32-bit words, as for Device::create_buffer.
     fn copy_words(
@@ -355,6 +358,10 @@ pub struct BlasInput<'a> {
 /// Native acceleration structures for the inline ray query tier. A TLAS
 /// retains each referenced BLAS even when the caller drops its handles.
 pub trait AccelerationDevice: Device {
+    /// Prepare the inline query PSO before entering the driving loop.
+    fn prepare_rays(&self) -> Result<()> {
+        Ok(())
+    }
     type Blas;
     type Tlas;
 
@@ -730,6 +737,9 @@ impl WindowHandle {
 }
 
 pub trait PresentDevice: Device {
+    fn profile_frame(&self, _frame: u64) -> Result<Option<(u64, crate::profile::Times)>> {
+        Ok(None)
+    }
     type Swapchain;
     /// Frames reported by a generation provider for the last present.
     /// Zero when the provider does not expose an actual present count.

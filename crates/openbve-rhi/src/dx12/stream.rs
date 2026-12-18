@@ -112,20 +112,40 @@ impl Transfers {
     }
 }
 
-struct Array {
+// The loader owns the placed allocation, while each material pipeline
+// retains just the arrays it uses. Release slices independently, otherwise
+// a reused cab would retain every old scenery allocation along with it.
+pub(super) struct Array {
+    key: [u64; 3],
+    release: mpsc::Sender<usize>,
+    index: usize,
     resource: ID3D12Resource,
     levels: u32,
     layers: u32,
 }
 
-struct Complete {
-    arrays: Vec<Array>,
-    lease: mpsc::Sender<()>,
+impl Drop for Array {
+    fn drop(&mut self) {
+        let _ = self.release.send(self.index);
+    }
+}
+type Complete = Vec<Arc<Array>>;
+fn key(image: &TextureArray) -> [u64; 3] {
+    use std::hash::{DefaultHasher, Hash, Hasher};
+    let mut hash = DefaultHasher::new();
+    image.rgba.hash(&mut hash);
+    [
+        u64::from(image.width) << 32 | u64::from(image.height),
+        u64::from(image.layers) << 32 | u64::from(image.mip_levels),
+        hash.finish(),
+    ]
 }
 
 #[derive(Default)]
 struct Progress {
     bytes: AtomicU64,
+    cpu_ns: AtomicU64,
+    gpu_ns: AtomicU64,
     cancelled: AtomicBool,
 }
 
@@ -147,6 +167,7 @@ impl Loader {
     pub(super) fn start(owner: Rc<Native>, images: VecDeque<TextureArray>) -> Result<Self> {
         let (quota, budgets) = mpsc::sync_channel(1);
         let (tx, result) = mpsc::channel();
+        let previous = owner.resident.borrow().clone();
         let device = owner.device.clone();
         let info = owner.info.clone();
         let caps = owner.caps;
@@ -161,13 +182,43 @@ impl Loader {
             .name("dx12-page".into())
             .spawn(move || {
                 let mut resident = Vec::new();
-                let transfer = || -> Result<Vec<Array>> {
+                let (lease, release) = mpsc::channel();
+                let transfer = || -> Result<Complete> {
                     let device = Dx12Device::queue_context(device, caps, info, None, settings)?;
                     let mut arrays = Vec::new();
+                    let mut clock = timestamps::Clock::default();
+                    crate::profile::switch(crate::profile::Pass::Upload);
+                    let collect = |clock: &mut timestamps::Clock| -> Result<()> {
+                        if let Some((_, times)) = clock.next(&device.0, device.0.serial.get())? {
+                            let elapsed = times[crate::profile::Pass::Upload as usize];
+                            state
+                                .gpu_ns
+                                .fetch_add((elapsed * 1e6) as u64, Ordering::Relaxed);
+                        }
+                        Ok(())
+                    };
                     // A quota covers a redraw, not just one array. Small
                     // texture groups must not each cost an entire frame.
                     let mut budget = 0u64;
+                    let mut reused = 0u64;
                     for image in images {
+                        let key = key(&image);
+                        if let Some(shared) = previous
+                            .iter()
+                            .filter_map(std::sync::Weak::upgrade)
+                            .find(|a| a.key == key)
+                        {
+                            let bytes = image.rgba.len() as u64;
+                            state.bytes.fetch_sub(bytes, Ordering::Relaxed);
+                            reused += bytes;
+                            arrays.push(shared);
+                            continue;
+                        }
+                        // Never start a new texture on less credit than its first
+                        // complete row. Small synthetic quotas still make progress.
+                        if budget < 4 * u64::from(image.width) {
+                            budget = 0;
+                        }
                         let levels = image.mip_levels;
                         let layers = image.layers;
                         let mut upload = ArrayUpload::new(image)?;
@@ -189,8 +240,13 @@ impl Loader {
                                 }
                                 thread::sleep(Duration::from_micros(200));
                             }
+                            collect(&mut clock)?;
                             let before = upload.remaining_bytes();
+                            let start = std::time::Instant::now();
                             let next = upload.advance(&device, budget)?;
+                            state
+                                .cpu_ns
+                                .fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
                             let sent = before - upload.remaining_bytes();
                             state.bytes.fetch_sub(sent, Ordering::Relaxed);
                             // A partial transfer has less than one row of
@@ -206,12 +262,15 @@ impl Loader {
                                     .image
                                     .as_ref()
                                     .ok_or(RhiError::Driver("missing page image"))?;
-                                arrays.push(Array {
+                                arrays.push(Arc::new(Array {
+                                    key,
+                                    release: lease.clone(),
+                                    index: resident.len(),
                                     resource: (**image).clone(),
                                     levels,
                                     layers,
-                                });
-                                resident.push(array);
+                                }));
+                                resident.push(Some(array));
                                 break;
                             }
                         }
@@ -222,16 +281,22 @@ impl Loader {
                         }
                         thread::sleep(Duration::from_micros(200));
                     }
+                    for _ in 0..clock.outstanding() {
+                        collect(&mut clock)?;
+                    }
+                    if std::env::var_os("OPENBVE_PAGE_PROFILE").is_some() {
+                        eprintln!("reused {} MiB of resident texture arrays", reused >> 20);
+                    }
                     Ok(arrays)
                 };
-                let (lease, release) = mpsc::channel();
-                if tx
-                    .send(transfer().map(|arrays| Complete { arrays, lease }))
-                    .is_ok()
-                {
-                    // The last SRV's drop disconnects this channel. Keeping all
-                    // placed allocations here also moves heap destruction off-frame.
-                    let _ = release.recv();
+                let result = transfer();
+                drop(lease);
+                if tx.send(result).is_ok() {
+                    while let Ok(index) = release.recv() {
+                        if let Some(slot) = resident.get_mut(index) {
+                            slot.take();
+                        }
+                    }
                 }
                 drop(resident);
                 drop(state);
@@ -252,7 +317,12 @@ impl ArrayStream<Dx12Array> for Loader {
     }
     fn pump(&mut self, bytes: u64) -> Result<Option<Vec<Dx12Array>>> {
         let _ = self.quota.try_send(bytes);
-        let done = match self.result.try_recv() {
+        let result = self.result.try_recv();
+        crate::profile::stream(
+            self.progress.cpu_ns.swap(0, Ordering::Relaxed),
+            self.progress.gpu_ns.swap(0, Ordering::Relaxed),
+        );
+        let done = match result {
             Ok(result) => result?,
             Err(TryRecvError::Empty) => return Ok(None),
             Err(TryRecvError::Disconnected) => {
@@ -260,12 +330,13 @@ impl ArrayStream<Dx12Array> for Loader {
             }
         };
         let mut result = Vec::new();
-        for a in done.arrays {
+        *self.owner.resident.borrow_mut() = done.iter().map(Arc::downgrade).collect();
+        for a in done {
             let slot = self.owner.array_slot(&a.resource, a.levels, a.layers)?;
             result.push(Dx12Array(Images {
                 slot,
                 image: None,
-                _lease: Some(done.lease.clone()),
+                _lease: Some(a),
             }));
         }
         Ok(Some(result))
@@ -297,6 +368,44 @@ fn one_quota_covers_multiple_small_arrays() -> Result<()> {
         assert!(start.elapsed() < Duration::from_secs(5));
         thread::sleep(Duration::from_millis(1));
     }
+    Ok(())
+}
+
+#[test]
+fn adjacent_pages_reuse_unchanged_arrays_without_transfer_credit() -> Result<()> {
+    let device = Dx12Device::new(AdapterPreference::Warp)?;
+    let page = |value| TextureArray {
+        width: 16,
+        height: 16,
+        layers: 1,
+        mip_levels: 1,
+        rgba: vec![value; 1024],
+    };
+    let load = |next, quota| -> Result<Vec<Dx12Array>> {
+        let mut loader = Loader::start(device.0.clone(), VecDeque::from([page(1), page(next)]))?;
+        let start = std::time::Instant::now();
+        let mut credit = quota;
+        loop {
+            if let Some(result) = loader.pump(credit)? {
+                return Ok(result);
+            }
+            credit = 0;
+            assert!(start.elapsed() < Duration::from_secs(5));
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let old = load(2, 2048)?;
+    let new = load(3, 1024)?;
+    let same = |index: usize| {
+        old[index]
+            .0
+            ._lease
+            .as_ref()
+            .zip(new[index].0._lease.as_ref())
+            .is_some_and(|(a, b)| Arc::ptr_eq(a, b))
+    };
+    assert!(same(0));
+    assert!(!same(1));
     Ok(())
 }
 

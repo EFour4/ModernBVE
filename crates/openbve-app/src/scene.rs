@@ -248,6 +248,9 @@ pub trait Display {
         anchor: f64,
         output: &Output,
     ) -> Result<Camera>;
+    fn profile_frame(&self, _frame: u64) -> Result<Option<(u64, openbve_rhi::profile::Times)>> {
+        Ok(None)
+    }
     fn vendor_presents(&self) -> u32 {
         0
     }
@@ -305,6 +308,9 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         self.resident
             .as_ref()
             .is_some_and(|r| r.assets.has_animated_cab())
+    }
+    fn profile_frame(&self, frame: u64) -> Result<Option<(u64, openbve_rhi::profile::Times)>> {
+        Ok(self.device.profile_frame(frame)?)
     }
     fn vendor_presents(&self) -> u32 {
         self.device.vendor_presents()
@@ -432,6 +438,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         if matches!(output, Output::Window { .. }) {
             self.device.begin_render()?;
         }
+        openbve_rhi::profile::switch(openbve_rhi::profile::Pass::Upload);
         self.stream_frame(
             t,
             requested != Camera::Cab,
@@ -463,6 +470,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             self.extent = *extent;
             eprintln!("Native scene {}x{}", extent[0], extent[1]);
         }
+        openbve_rhi::profile::switch(openbve_rhi::profile::Pass::Visibility);
         self.cab_draws.clear();
         // Standalone snapshots can be separated by minutes of simulation.
         // Never reproject the previous snapshot onto changed cab glyphs.
@@ -498,12 +506,15 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             .direction
             .map(|v| v.as_vec3())
             .unwrap_or(Vec3::new(0.2236068, 0.8660254, -0.4472136));
+        self.renderer
+            .set_light_distance(self.sources.viewing.metres() as f32);
         let volume = self.renderer.ray_volume(camera, sun);
         let mut draws = resident.assets.scenery_in(&inputs, volume.as_ref(), z)?;
         let scenery_end = draws.len();
         draws.extend(resident.assets.background(view.eye));
         let sky_end = draws.len();
         self.renderer.set_route_lighting(inputs.light);
+        openbve_rhi::profile::switch(openbve_rhi::profile::Pass::Ui);
         let mut cars = Vec::new();
         let mut panel_inputs = inputs;
         let mut add = |meshlet, placement, color| {
@@ -725,6 +736,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         let frame = self
             .renderer
             .render(self.device, camera, &mut resident.page, scene)?;
+        openbve_rhi::profile::switch(openbve_rhi::profile::Pass::Ui);
         if let Output::Window { handle, extent, .. } = output {
             if self.presenter.is_none() {
                 self.presenter = Some(if temporal.enabled() {
@@ -771,6 +783,9 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             return Ok(Vec::new());
         }
         if matches!(output, Output::Capture | Output::Composited) {
+            if std::env::var_os("OPENBVE_PAGE_PROFILE").is_some() {
+                eprintln!("Capture {:?}", frame.tile_stats(self.device)?);
+            }
             return Ok(
                 crate::ui::capture(self.device, &frame.buffer, self.extent, frame.color)?
                     .into_iter()

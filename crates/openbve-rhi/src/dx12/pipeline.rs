@@ -17,7 +17,7 @@ impl Pipeline for Dx12Pipeline {
 // SM6.6 shaders can directly index the global view heap on tier 3 devices.
 // Root slots 0..2 retain the UAV, indirect and DXR bindings. Slot 3 is
 // the first material array (t1), slot 4 is the presenter (t0).
-// Slots 5..11 provide independently allocated material arrays (t6..t12).
+// Slots 5..19 provide independently allocated material arrays (t6..t20).
 pub(super) fn root(
     device: &ID3D12Device,
     bindless: bool,
@@ -75,10 +75,13 @@ pub(super) fn root(
         table(&materials),
         table(&frame),
     ];
-    let extras = [6, 7, 8, 9, 10, 11, 12].map(|register| D3D12_DESCRIPTOR_RANGE {
-        BaseShaderRegister: register,
-        ..materials
-    });
+    let extras = crate::MATERIAL_REGISTERS[1..]
+        .iter()
+        .map(|&register| D3D12_DESCRIPTOR_RANGE {
+            BaseShaderRegister: register,
+            ..materials
+        })
+        .collect::<Vec<_>>();
     parameters.extend(extras.iter().map(|extra| table(extra)));
     let address = |wrap| {
         if wrap {

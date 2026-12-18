@@ -250,7 +250,7 @@ impl Command {
                     ctx.Dispatch(x, y, z);
                     // Detach every SRV and sampler before the next material set.
                     if images.is_some() {
-                        ctx.CSSetShaderResources(1, Some(&[const { None }; 12]));
+                        ctx.CSSetShaderResources(1, Some(&[const { None }; 20]));
                         ctx.CSSetSamplers(2, Some(&[const { None }; 4]));
                     }
                 }

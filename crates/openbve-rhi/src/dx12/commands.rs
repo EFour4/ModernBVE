@@ -9,6 +9,7 @@ pub struct Dx12Encoder {
 }
 
 enum Command {
+    Mark(crate::profile::Pass),
     Copy(Dx12Buffer, u32, Dx12Buffer, u32, u32),
     Dispatch(Dx12Pipeline, Dx12Buffer, [u32; 3]),
     Draw(Draw),
@@ -91,6 +92,10 @@ impl CountedEncoder<Dx12Device> for Dx12Encoder {
 }
 
 impl CommandEncoder<Dx12Device> for Dx12Encoder {
+    fn mark(&mut self, pass: crate::profile::Pass) {
+        crate::profile::switch(pass);
+        self.commands.push(Command::Mark(pass));
+    }
     fn copy_words(
         &mut self,
         src: &Dx12Buffer,
@@ -278,6 +283,11 @@ impl Queue<Dx12Device> for Dx12Queue {
             }
             for cmd in &encoder.commands {
                 match cmd {
+                    Command::Mark(pass) => {
+                        if let Some(q) = self.0.timestamps.borrow().upgrade() {
+                            q.mark(list, Some(*pass));
+                        }
+                    }
                     Command::Copy(src, from, dst, to, len) => {
                         let buffers = [
                             (&src.allocation, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -319,7 +329,9 @@ impl Queue<Dx12Device> for Dx12Queue {
                             list.SetPipelineState(&pipeline.state);
                             list.SetComputeRootDescriptorTable(0, slot.gpu());
                             if let Some(images) = &pipeline.images {
-                                for (image, root) in images.iter().zip([3, 5, 6, 7, 8, 9, 10, 11]) {
+                                for (image, root) in
+                                    images.iter().zip(std::iter::once(3).chain(5..))
+                                {
                                     list.SetComputeRootDescriptorTable(root, image.slot.gpu());
                                 }
                             }
@@ -344,9 +356,11 @@ impl Queue<Dx12Device> for Dx12Queue {
             return self.0.execute(record);
         }
         let mut pending = self.1.pending.borrow_mut();
-        // At most one raster, trace and resolve batch can be outstanding.
-        // Retire in queue order, also bounding memory on skipped presents.
-        if pending.len() >= 3 {
+        // Retain the complete raster, trace and resolve batches of both
+        // frames. Bound the queue even if DXGI skips an occluded present.
+        // SAFETY: all entries reference this queue's timeline fence.
+        let done = unsafe { self.0.fence.GetCompletedValue() };
+        while pending.len() >= 6 || pending.front().is_some_and(|(s, _)| s.value <= done) {
             pending.pop_front();
         }
         pending.push_back((self.0.enqueue(record)?, encoder));

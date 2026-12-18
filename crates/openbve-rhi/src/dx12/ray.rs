@@ -491,6 +491,9 @@ impl AccelerationDevice for Dx12Device {
         Ok(())
     }
 
+    fn prepare_rays(&self) -> Result<()> {
+        self.0.ray_pipeline().map(drop)
+    }
     fn trace_rays(
         &self,
         tlas: &Self::Tlas,

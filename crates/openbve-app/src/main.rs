@@ -137,7 +137,7 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
     events_slot: &mut Events,
     customize: bool,
 ) -> Result<Next> {
-    if let Some(path) = opts.dump_frame.as_deref() {
+    for path in opts.dump_frame.iter().chain(opts.profile_log.iter()) {
         safety::check_capture(path, opts.train.as_deref(), opts.route.as_deref())?;
     }
     let info = device.adapter_info();
@@ -398,8 +398,19 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         extent,
         label,
     );
+    engine.profile_log = opts.profile_log;
+    engine.benchmark = opts.profile_run.map(|(end, kmh)| {
+        (
+            end,
+            (end - opts.start_position).signum() * kmh / 3.6,
+            opts.capture_size.unwrap_or([2560, 1440]),
+        )
+    });
     if let Some(station) = initial {
         engine.jump(station, true)?;
+    }
+    if let Some(z) = opts.cab_offset {
+        engine.offset_cab(z);
     }
     if let Some(view) = opts.cab_view {
         engine.set_cab_view(view);
@@ -421,7 +432,7 @@ fn main() -> Result<()> {
     let args: Vec<_> = env::args_os().skip(1).collect();
     if args == ["--help"] {
         println!(
-            "{MODERNBVE_VERSION_DISPLAY}\nModernBVE [/route=<route file>] [/train=<BVE train folder>] [--backend vulkan|dx12|dx11] [--rt auto|on|off]\n  --msts-engine <steam.eng>  Add cylinder-cock controls from a text SIMISA steam engine to the specified /train. Uses BVE train.dat physics. Does not load .con consists, MSTS models or sounds."
+            "{MODERNBVE_VERSION_DISPLAY}\nModernBVE [/route=<route file>] [/train=<BVE train folder>] [--backend vulkan|dx12|dx11] [--rt auto|on|off]\n  --profile-log <csv>  Record desktop CPU and DX12 GPU frame timings.\n  --cab-offset <metres>  Move the cab camera longitudinally.\n  --profile-run <end-metres> <kmh>  Controlled desktop sweep from --start-position.\n  --msts-engine <steam.eng>  Add cylinder-cock controls from a text SIMISA steam engine to the specified /train. Uses BVE train.dat physics. Does not load .con consists, MSTS models or sounds."
         );
         return Ok(());
     }

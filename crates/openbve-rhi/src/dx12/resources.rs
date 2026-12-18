@@ -277,14 +277,18 @@ impl Native {
         })
     }
 
-    pub(super) fn zeroed_storage(self: &Rc<Self>, bytes: u32) -> Result<Dx12Buffer> {
+    pub(super) fn zeroed_storage(
+        self: &Rc<Self>,
+        bytes: u32,
+        frames: &Frames,
+    ) -> Result<Dx12Buffer> {
         let target = self.reserve(BufferKind::Storage, bytes)?;
         let slot = target
             .slot
             .as_ref()
             .ok_or(RhiError::Driver("missing storage UAV"))?;
         // ClearUnorderedAccessViewUint requires a matching CPU-only view.
-        // SAFETY: one descriptor is enough, owned through synchronous execution.
+        // SAFETY: one descriptor is enough, retained until the clear retires.
         let heap: ID3D12DescriptorHeap = unsafe {
             self.device
                 .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
@@ -293,7 +297,7 @@ impl Native {
                     ..Default::default()
                 })?
         };
-        self.execute(|list| {
+        let clear = self.enqueue(|list| {
             let resource = &**target.allocation;
             let common = D3D12_RESOURCE_STATE_COMMON;
             let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
@@ -317,6 +321,12 @@ impl Native {
             commands::transition(list, resource, uav, common);
             Ok(())
         })?;
+        if frames.active.get() {
+            frames
+                .clears
+                .borrow_mut()
+                .push((clear, target.clone(), heap));
+        }
         Ok(target)
     }
 
@@ -455,7 +465,7 @@ pub(super) struct Images {
     // Local allocations are retained on their owning queue. A remote
     // descriptor keeps its worker's allocation lease until the last use.
     pub(super) image: Option<Rc<Allocation>>,
-    pub(super) _lease: Option<std::sync::mpsc::Sender<()>>,
+    pub(super) _lease: Option<std::sync::Arc<stream::Array>>,
 }
 
 impl Native {

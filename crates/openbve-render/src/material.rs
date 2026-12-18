@@ -31,7 +31,7 @@ pub struct MaterialState {
     /// Legacy AddFace hides the reverse side. AddFace2 keeps both.
     pub cull_back_face: bool,
     glow: f32,
-    emission: [u8; 3],
+    pub(crate) emission: [u8; 3],
     unlit: bool,
     additive: bool,
     cross_fade: bool,
@@ -88,15 +88,16 @@ impl Finish {
         {
             return Self::Protected;
         }
-        if has(&[
-            "light",
-            "lamp",
-            "lights",
-            "fluorescent",
-            "luminaire",
-            "照明",
-            "燈",
-        ]) && !has(&["wall", "base", "pole", "post", "box"])
+        if (m.emissive_enabled && m.emissive[..3] != [0; 3] && m.blend != BlendMode::Additive)
+            || has(&[
+                "light",
+                "lamp",
+                "lights",
+                "fluorescent",
+                "luminaire",
+                "照明",
+                "燈",
+            ]) && !has(&["wall", "base", "pole", "post", "box"])
         {
             return Self::Fixture;
         }

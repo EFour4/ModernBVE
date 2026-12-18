@@ -95,14 +95,19 @@ fn modern_surface(i:u32,base:vec3f,irr:vec3f,reflection:vec3f,visible:f32)->vec3
     }
     // Static fixtures follow visible animated geometry. Use finite-range
     // attenuation and Lambert incidence, with smooth falloff at the radius.
-    if dot(p,p)<2500. {
-        for(var j=0u;j<light(34);j++){
-            let lamp=light(35)+j*8;
-            let delta=column(lamp).xyz-p;
+    if light(34)!=0u {
+        let cell=bitcast<vec3u>(vec3i(floor(p/16.)));
+        let hash=cell.x*73856093u ^ cell.y*19349663u ^ cell.z*83492791u;
+        let bucket=light(35)+(hash&(light(34)-1u));
+        let end=data[bucket+1];
+        for(var j=data[bucket];j<end;j++){
+            let lamp=data[j];
+            let source=column(lamp);
+            let delta=source.xyz-p;
             let d2=dot(delta,delta);
-            if d2>=81. {continue;}
+            if d2>=source.w {continue;}
             let l=delta*inverseSqrt(max(0.0001,d2));
-            let flux=column(lamp+4).rgb*(1.-smoothstep(16.,81.,d2))*7./(1.+d2);
+            let flux=column(lamp+4).rgb*(1.-smoothstep(16.,source.w,d2))*7./(1.+d2);
             energy+=flux*saturate(dot(n,l));
             if glossy {spec+=flux*highlight(i,v,l);}
         }

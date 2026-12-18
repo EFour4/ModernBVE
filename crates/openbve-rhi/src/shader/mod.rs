@@ -186,7 +186,7 @@ fn translate_stage(
                         matches!(var.space, AddressSpace::Storage { access } if access.contains(naga::StorageAccess::STORE))
                     }
                     (
-                        1 | 6..=12,
+                        1 | 6..=20,
                         TypeInner::Image {
                             dim: ImageDimension::D2,
                             arrayed: true,

@@ -97,13 +97,13 @@ Select **Options → Quality → Graphics mode** or supply one of these switches
 
 Auto keeps existing `--rt` preferences and hardware fallback. Explicit Ray Traced mode requires ray-query support. Classic aims for the original lighting response and still uses ModernBVE's geometry, filtering and antialiasing.
 
-The two modern modes infer surface finishes from texture names and authored material properties in memory. They use the route's rain and brightness events, a train-relative low beam and up to eight nearby light fixtures. Exposure and highlight compression feed SDR output. Material detection is approximate, especially for baked textures or unusual filenames. Use Classic if an add-on looks wrong. The simulation, ATS interface and content files are shared across modes.
+The two modern modes infer surface finishes from texture names and authored material properties in memory. They use the route's rain and brightness events, a train-relative low beam and a clustered grid of visible fixtures. Local lights fade near the end of the viewing distance, with at least 400 m of grid coverage. Exposure and highlight compression feed SDR output. Material detection is approximate, especially for baked textures or unusual filenames. Use Classic if an add-on looks wrong. The simulation, ATS interface and content files are shared across modes.
 
 ## What the beta renders
 
 - Native swapchains, 32-bit mesh indices, double-precision world positions and camera-relative rendering tested at 150 km. Meshlets and two-phase reverse-Z Hi-Z culling reduce work along the corridor. Background RoutePage preparation, BC texture streaming and paced acceleration-structure builds keep nearby scenery resident.
 - On supported Vulkan and DX12 devices, inline RayQuery provides alpha-tested cutout shadows, ray-traced ambient occlusion, one-bounce diffuse global illumination (RTGI) and glossy reflections. SVGF denoises these signals. The deterministic raster path uses four shadow cascades, GTAO, screen-space reflections and tunnel probes.
-- Experimental `--rt path` uses hardware ray queries on Vulkan or DX12. It keeps rasterized primary visibility, traces up to three 40 m diffuse segments with sunlight and emissive surfaces, and uses a single glossy reflection ray. Bounce textures are coarse proxies. Expect higher GPU cost, especially indoors.
+- Experimental `--rt path` uses hardware ray queries on Vulkan or DX12. It keeps rasterized primary visibility, traces up to three diffuse segments with sunlight and emissive surfaces over the configured viewing distance (at least 400 m per segment), and uses a single glossy reflection ray. Bounce textures are coarse proxies. Expect higher GPU cost, especially indoors.
 - Sixteen-phase jittered temporal anti-aliasing and weighted blended order-independent transparency for glass. Windows DX12 also supports optional reconstruction and frame generation.
 - Classic formMain layout, XLIFF language packs including en-US, zh-HK, zh-TW and ja-JP, interface.cfg HUD skins, Ctrl+T timetable views, embedded timetables and [Windscreen] weather and wipers. Localization and add-on compatibility are still evolving.
 
@@ -138,6 +138,14 @@ The fetch script verifies pinned SHA-256 hashes. The build script puts the optio
 Open **Options → Quality and shadows** to select DX12 reconstruction and frame generation when the optional DLLs are installed. Quality modes render the scene at about two-thirds of the output width and height. DLAA and FSR native AA keep the original resolution. The HUD is composited at display resolution. Frame generation requests one intermediate frame per rendered frame and requires a compatible GPU and driver. Use the same vendor for both options, or pair generation with native rendering. Settings are stored as `upscaler` and `frameGeneration` under `[quality]` in `Settings/options.cfg`. An explicit reconstruction or generation switch overrides the saved pair.
 
 For performance measurements, enable `frameLog = true` under `[quality]` and `maximized = true` under `[display]`. F10 and `Settings/frames.csv` measure application frames. Additional generated frames do not advance train physics. The CSV records client pixels, frame intervals, track position, speed and scenery waits. The `vendor_presents` column reports DLSS-G's present count per frame, or zero when unavailable. Save a copy before starting another drive.
+
+### Diagnosing a Windows driving session
+
+Use <kbd>F10</kbd> to inspect CPU timings and, on DX12, GPU timings. Pass `--profile-log drive.csv` to record the desktop session in a file outside the content tree. The logger overwrites that file at session start. `interval_ms` measures the interval between redraw starts. CPU columns refer to `frame` and delayed GPU results refer to `gpu_frame`. Empty GPU fields mean no completed sample. Texture worker times are totals since the previous poll and overlap the direct queue. The TLAS column covers visible instance construction separately from background BLAS batches. GPU validation is opt-in with `--gpu-validation`.
+
+For a repeatable scenery run, append `--start-position 990 --profile-run 7850 130 --capture-size 2560 1440 --profile-log drive.csv` to a route and train command. This holds a target velocity in km/h between two track positions in metres and exits at the second position. A lower end position runs in reverse. Use `--cab-offset 0.615` for the SP1900 ver2022 windscreen comparison. It moves the viewpoint forward in metres for this session.
+
+On Windows, WASAPI reconnects automatically after an endpoint error. <kbd>F9</kbd> shows the current failure while retries continue. <kbd>Ctrl</kbd>+<kbd>M</kbd> toggles mute. For a hardware reload check, set `OPENBVE_WASAPI_STRESS=1` and run `cargo test -p openbve-app --bin ModernBVE workstation_wasapi_reload -- --nocapture` on a machine with a default audio endpoint.
 
 ## Experimental macOS and Linux ports
 

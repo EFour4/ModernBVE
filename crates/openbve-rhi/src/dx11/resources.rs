@@ -281,7 +281,7 @@ impl Native {
 
 pub(super) struct Images {
     // t1 and t6..t12. The empty slots share binding numbers with s2..s5.
-    pub views: [Option<ID3D11ShaderResourceView>; 12],
+    pub views: [Option<ID3D11ShaderResourceView>; 20],
     pub samplers: [Option<ID3D11SamplerState>; 4],
 }
 
@@ -328,8 +328,11 @@ impl Native {
     }
 
     pub(super) fn upload_images(&self, images: Vec<super::Dx11Array>) -> Result<Images> {
-        let mut views: [Option<ID3D11ShaderResourceView>; 12] = Default::default();
-        for (image, index) in images.into_iter().zip([0, 5, 6, 7, 8, 9, 10, 11]) {
+        let mut views: [Option<ID3D11ShaderResourceView>; 20] = Default::default();
+        for (image, index) in images
+            .into_iter()
+            .zip(crate::MATERIAL_REGISTERS.map(|i| i as usize - 1))
+        {
             views[index] = Some(image.1);
         }
         let mut samplers = [None, None, None, None];

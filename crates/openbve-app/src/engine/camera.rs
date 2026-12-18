@@ -193,6 +193,10 @@ impl Engine<'_> {
         self.rig.magnify(0.65);
         Ok(())
     }
+    pub fn offset_cab(&mut self, metres: f64) {
+        self.rig.alignment(Camera::Cab).translation.z = metres;
+    }
+
     pub fn set_cab_view(&mut self, [yaw, pitch, zoom]: [f64; 3]) {
         let cab = self.rig.alignment(Camera::Cab);
         cab.yaw = yaw.to_radians();

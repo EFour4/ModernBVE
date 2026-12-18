@@ -35,6 +35,7 @@ pub enum Menu {
 }
 #[derive(Default)]
 pub struct State {
+    pub audio_error: Option<String>,
     pub load_log: std::sync::OnceLock<Vec<String>>,
     pub notice: Option<(f64, String)>,
     pub boarding_complete: Option<(usize, f64)>,
@@ -764,12 +765,18 @@ fn menu(ui: &mut Ui, skin: &Skin, s: &State, r: &Route, t: &Train, [w, h]: [i32;
         Menu::Jump => std::iter::once(tr("back", "Back"))
             .chain(stops(r, t).into_iter().map(|i| r.stations[i].name.clone()))
             .collect(),
-        Menu::Errors => s
-            .load_log
-            .get()
-            .filter(|log| !log.is_empty())
-            .cloned()
-            .unwrap_or_else(|| vec!["0 errors, 0 warnings".to_owned()]),
+        Menu::Errors => {
+            let mut log: Vec<_> = s
+                .audio_error
+                .iter()
+                .chain(s.load_log.get().into_iter().flatten())
+                .cloned()
+                .collect();
+            if log.is_empty() {
+                log.push("0 errors, 0 warnings".to_owned());
+            }
+            log
+        }
         _ => return,
     };
     let step = if s.menu == Menu::Errors { 23 } else { 32 };

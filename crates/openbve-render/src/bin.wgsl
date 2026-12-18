@@ -133,7 +133,7 @@ fn bins(id:u32,phase:u32,lane:u32) {
         if any(hi<lo) || any(hi<vec2f(0.)) || any(lo>=vec2f(size)) {continue;}
         let first=vec2u(max(lo,vec2f(0.)))/8u;
         let last=min(vec2u(hi),size-vec2u(1))/8u;
-        // A key stores the glass bit and either a word address (< 2^30)
+        // A key stores the glass bit and either 18-bit clip index + 12-bit local box
         // or bit 30 followed by the original ordered draw/triangle pair.
         let order=(id<<8u)|tri;
         var key=order|0x40000000u;
@@ -147,7 +147,7 @@ fn bins(id:u32,phase:u32,lane:u32) {
                 store_clip(dst+4,clip[0]);
                 store_clip(dst+8,clip[1]);
                 store_clip(dst+12,clip[2]);
-                key=dst;
+                key=1u+(dst-read_word(base+47))/16u;
             }
         }
         // A wall spanning the viewport can cover tens of thousands of
@@ -164,7 +164,9 @@ fn bins(id:u32,phase:u32,lane:u32) {
                 atomicStore(&words[dst+12],first.x|(first.y<<16u));
                 atomicStore(&words[dst+13],span.x);
                 atomicStore(&words[dst+14],span.x*span.y);
-                atomicStore(&words[dst+15],key|glass);
+                // Wide keys conservatively cover every pixel in each tile.
+                let full=select(0u,0x3f000000u,(key&0x40000000u)==0u);
+                atomicStore(&words[dst+15],key|glass|full);
                 continue;
             }
         }
@@ -174,7 +176,14 @@ fn bins(id:u32,phase:u32,lane:u32) {
                 let edge=ex*p.x+ey*p.y+ez;
                 if any(edge < -radius) && any(edge > radius) {continue;}
                 let bin=tiles+130*(y*columns+x);
-                insert_key(base,bin,key|glass);
+                var packed=key|glass;
+                if (key&0x40000000u)==0u {
+                    let corner=vec2u(x,y)*8u;
+                    let lower=max(corner,vec2u(max(lo,vec2f(0.))))-corner;
+                    let upper=min(vec2u(hi)-corner,vec2u(7u));
+                    packed|=(lower.x<<18u)|(lower.y<<21u)|(upper.x<<24u)|(upper.y<<27u);
+                }
+                insert_key(base,bin,packed);
             }
         }
     }

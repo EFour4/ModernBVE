@@ -3,7 +3,7 @@
 use super::{Invalid, Result, TextureArray};
 use crate::RenderError;
 
-const ARRAYS: usize = 8;
+const ARRAYS: usize = openbve_rhi::MATERIAL_REGISTERS.len();
 const LAYERS: usize = 2048;
 type Extent = [u32; 2];
 
@@ -26,11 +26,11 @@ fn bounds(group: &[usize], sizes: &[Extent]) -> Extent {
 // unless the layer limit is reached. Reserve sufficient slots for all
 // oversized groups at every step.
 fn partition(sizes: &[Extent]) -> Vec<Vec<usize>> {
-    split(sizes, vec![(0..sizes.len()).collect()])
+    split(sizes, vec![(0..sizes.len()).collect()], ARRAYS)
 }
 
-fn split(sizes: &[Extent], mut groups: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
-    while groups.len() < ARRAYS {
+fn split(sizes: &[Extent], mut groups: Vec<Vec<usize>>, limit: usize) -> Vec<Vec<usize>> {
+    while groups.len() < limit {
         let required: usize = groups.iter().map(|g| g.len().div_ceil(LAYERS)).sum();
         let mut best = None;
         for (index, group) in groups.iter_mut().enumerate() {
@@ -51,7 +51,7 @@ fn split(sizes: &[Extent], mut groups: Vec<Vec<usize>>) -> Vec<Vec<usize>> {
                     let slots = required - n.div_ceil(LAYERS)
                         + j.div_ceil(LAYERS)
                         + (n - j).div_ceil(LAYERS);
-                    if slots > ARRAYS {
+                    if slots > limit {
                         continue;
                     }
                     let saved =
@@ -180,12 +180,26 @@ pub(super) fn allocate_arrays(
     if sizes.len() > ARRAYS * LAYERS || sizes.iter().flatten().any(|v| !(1..=16384).contains(v)) {
         return Err(Invalid("texture array dimensions"));
     }
-    let mut groups = partition(sizes);
-    if groups.len() == ARRAYS && sizes.len() < ARRAYS * LAYERS {
+    // Packing the cab together with scenery can force a whole block
+    // of buildings to the size of a single instrument. Partition them
+    // independently so camera changes do not repack the pinned arrays.
+    let (cab, scenery): (Vec<_>, Vec<_>) = (0..sizes.len()).partition(|&i| pinned[i]);
+    let isolated = !cab.is_empty()
+        && !scenery.is_empty()
+        && cab.len().div_ceil(LAYERS) <= 6
+        && scenery.len().div_ceil(LAYERS) <= ARRAYS - 6;
+    let mut groups = if isolated {
+        let mut fixed = split(sizes, vec![cab], 6);
+        fixed.extend(split(sizes, vec![scenery], ARRAYS - fixed.len()));
+        fixed
+    } else {
+        partition(sizes)
+    };
+    if !isolated && groups.len() == ARRAYS && sizes.len() < ARRAYS * LAYERS {
         compact(&mut groups, sizes);
     }
     // Isolate cab images from equally sized scenery when sharing an array
-    // would otherwise pin the entire group. Keep the eight-SRV limit.
+    // would otherwise pin the entire group. Respect the SRV limit.
     for i in 0..groups.len() {
         if groups.len() == ARRAYS {
             break;
@@ -199,7 +213,7 @@ pub(super) fn allocate_arrays(
     let extents = match fit(sizes, &groups, budget, pinned) {
         Ok(extents) => extents,
         Err(err) => {
-            // With all eight slots occupied, a few cab layers can force
+            // With all slots occupied, a few cab layers can force
             // entire scenery arrays to stay at full resolution. Reserve
             // disjoint slots for the pinned and pageable sets and retry.
             let (cab, scenery): (Vec<_>, Vec<_>) = (0..sizes.len()).partition(|&i| pinned[i]);
@@ -209,7 +223,7 @@ pub(super) fn allocate_arrays(
             {
                 return Err(err);
             }
-            groups = split(sizes, vec![cab, scenery]);
+            groups = split(sizes, vec![cab, scenery], ARRAYS);
             fit(sizes, &groups, budget, pinned)?
         }
     };

@@ -41,7 +41,8 @@ impl PageCoverage {
 
     pub fn time_factor(&self, position: f64, speed: f64, requested: f64) -> f64 {
         let distance = position - self.center;
-        if distance * speed <= 0. || distance.abs() < stride_margin(self.viewing) {
+        if requested <= 1. || distance * speed <= 0. || distance.abs() < stride_margin(self.viewing)
+        {
             return requested;
         }
         if distance.abs() >= self.hold_distance() {
@@ -118,6 +119,7 @@ struct Queued<D: AccelerationDevice> {
 struct PagePace {
     last: Option<f64>,
     metres: f64,
+    build_ms: f64,
 }
 
 impl PagePace {
@@ -125,6 +127,7 @@ impl PagePace {
     // commuter pages can need 19k builds. At 20 frames/s, 32 per frame
     // would take 30 seconds, even before allowing for texture transfers.
     const MAX_BATCH: usize = 256;
+    const UPLOAD_BYTES: u64 = 8 << 20;
 
     fn dx12_batch(keys: usize, frames_left: usize) -> usize {
         // Keep one in four frames available for delayed fence completion.
@@ -132,7 +135,22 @@ impl PagePace {
         keys.div_ceil(available.max(1)).clamp(64, Self::MAX_BATCH)
     }
 
+    // Use the latest retired streaming batch. Keep headroom for driver
+    // variance below 1.5 ms, independent of visible TLAS construction.
+    fn build_limit(&self) -> usize {
+        if self.build_ms > 1.25 {
+            32
+        } else if self.build_ms > 0.8 {
+            64
+        } else {
+            128
+        }
+    }
+
     fn observe(&mut self, position: f64) {
+        if let Some(ms) = openbve_rhi::profile::last_gpu_ms(openbve_rhi::profile::Pass::Build) {
+            self.build_ms = ms.max(self.build_ms * 0.85);
+        }
         if let Some(previous) = self.last.replace(position) {
             self.metres += ((position - previous).abs() - self.metres) * 0.125;
         }
@@ -429,7 +447,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         } else if self.resident.is_none() {
             64 << 20
         } else {
-            16 << 20
+            PagePace::UPLOAD_BYTES
         };
         if let Some(rx) = &stream.loader {
             let mut work = if blocking {
@@ -479,19 +497,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             stream.pace.frames_left(resident.center, request.center, z)
         });
         // Bound peak staging even for a multi-GiB headless first page.
-        let texture_budget = if queued.textures.transferring_on_worker() {
-            // Reserve time after texture copies for AS builds. DX12 uses
-            // an independent copy worker with 64 MiB staging slices.
-            let copies = queued.textures.remaining_bytes().div_ceil(32 << 20);
-            let builds = queued.keys.len().div_ceil(32);
-            if copies as usize + builds >= frames_left {
-                64 << 20
-            } else {
-                32 << 20
-            }
-        } else {
-            budget.min(32 << 20)
-        };
+        let texture_budget = budget.min(64 << 20);
         while !queued.textures.advance(self.device, texture_budget)? {
             if blocking {
                 std::thread::sleep(std::time::Duration::from_micros(200));
@@ -504,6 +510,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             );
             return Ok(());
         }
+        openbve_rhi::profile::switch(openbve_rhi::profile::Pass::Build);
         // Do not record BLAS builds while the loader is submitting texture
         // copies. DX12 GPU validation serializes those queues under load.
         let limit = if self.resident.is_none() {
@@ -512,7 +519,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             // Vulkan submits individual builds. Keep those submissions bounded.
             32
         } else {
-            PagePace::dx12_batch(queued.keys.len(), frames_left)
+            PagePace::dx12_batch(queued.keys.len(), frames_left).min(stream.pace.build_limit())
         };
         if !blocking && !self.device.uploads_ready()? {
             return Ok(());
@@ -605,7 +612,10 @@ fn prefetch(center: f64, z: f64, speed: f64, margin: f64) -> Option<f64> {
     // during steady travel, reducing repeated page builds by one third.
     if speed.abs() >= 1. {
         let direction = speed.signum();
-        let ahead = (delta * direction).clamp(margin * 0.5, margin);
+        // Add up to seven seconds of high-speed travel without opening
+        // a coverage gap between the two complete pages.
+        let lead = (0.5 * margin + (speed.abs() - 20.).max(0.) * 7.).min(margin);
+        let ahead = (delta * direction).clamp(lead, margin);
         return Some(center + direction * (margin + ahead));
     }
     if delta.abs() > margin {
@@ -688,6 +698,7 @@ mod tests {
             }
             assert_eq!(position, 1000. + sign * 550.);
             assert_eq!(page.time_factor(position, -speed, 5.), 5.);
+            assert_eq!(page.time_factor(position, speed, 1.), 1.);
             page.center += sign * 500.;
             assert_eq!(page.time_factor(position, speed, 5.), 5.);
         }
@@ -727,6 +738,8 @@ mod tests {
         assert_eq!(prefetch(1000., 1000., 0., PAGE_MARGIN), None);
         assert_eq!(prefetch(1000., 1000., -0.001, PAGE_MARGIN), None);
         assert_eq!(prefetch(1000., 1000., 0.5, PAGE_MARGIN), Some(1250.));
+        assert_eq!(prefetch(1000., 1000., 35., PAGE_MARGIN), Some(1480.));
+        assert_eq!(prefetch(1000., 1000., -50., PAGE_MARGIN), Some(500.));
         assert_eq!(prefetch(1000., 1100., 15., PAGE_MARGIN), Some(1375.));
         assert_eq!(prefetch(1000., 1100., -15., PAGE_MARGIN), Some(625.));
         assert_eq!(prefetch(1000., 900., -15., PAGE_MARGIN), Some(625.));

@@ -73,6 +73,7 @@ pub struct Assets {
     timetable_paths: HashMap<usize, PathBuf>,
     objects: Option<AssetVfs>,
     scenery: Vec<(f64, Pose, PathBuf)>,
+    spans: Vec<[f64; 2]>,
     signals: Vec<signals::SignalHead<Arc<Model>>>,
     cars: Vec<Option<(PathBuf, bool)>>,
 }
@@ -527,6 +528,38 @@ impl Assets {
             background::load(&mut self.textures, atlas, r, &vfs, center, self.viewing)?;
         self.objects = Some(vfs);
         self.scenery.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // LibRender2/BaseRenderer.cs:693-731. An object's track origin can
+        // lie far beyond its nearest face. Project all authored states'
+        // bounds once on the loader, including rotated free objects.
+        self.spans.clear();
+        for (z, pose, path) in &self.scenery {
+            let axis = r
+                .track
+                .follow(openbve_math::TrackDistance(*z), false)?
+                .banked_pose()
+                .1
+                .direction;
+            let basis = pose.orientation;
+            let direction = DVec3::new(
+                axis.dot(basis.side),
+                axis.dot(basis.up),
+                axis.dot(basis.direction),
+            );
+            let mut span = [*z, *z];
+            for part in self
+                .models
+                .get(path)
+                .into_iter()
+                .flatten()
+                .flat_map(|m| m.states.iter().flatten())
+            {
+                let low = part.meshlet.min.as_dvec3() * direction;
+                let high = part.meshlet.max.as_dvec3() * direction;
+                span[0] = span[0].min(z + low.min(high).element_sum());
+                span[1] = span[1].max(z + low.max(high).element_sum());
+            }
+            self.spans.push(span);
+        }
         Ok(())
     }
     pub fn load_timetables(&mut self, r: &Route, train: Option<&Path>) -> Result<()> {
@@ -620,7 +653,8 @@ impl Assets {
             scenery: self
                 .scenery
                 .iter()
-                .map(|(z, p, path)| (*z, *p, instances(path, *z)))
+                .zip(&self.spans)
+                .map(|((z, p, path), &span)| (*z, *p, instances(path, *z), span))
                 .collect(),
             cars: self
                 .cars
@@ -788,7 +822,7 @@ pub struct Playback {
     timetable_paths: HashMap<usize, PathBuf>,
     background: Vec<Part>,
     cab: Vec<Instance>,
-    scenery: Vec<(f64, Pose, Vec<Instance>)>,
+    scenery: Vec<(f64, Pose, Vec<Instance>, [f64; 2])>,
     signals: Vec<signals::SignalHead<Instance>>,
     cars: Vec<Option<(bool, Vec<Instance>)>>,
     timetables: HashMap<i32, [Option<ImageId>; 2]>,
@@ -862,15 +896,12 @@ impl Playback {
     ) -> Result<Vec<Draw<'_>>> {
         let mut draws = Vec::with_capacity(self.draw_capacity.get());
         let distance = self.viewing.metres();
-        let start = self
-            .scenery
-            .partition_point(|s| s.0 < camera_position - distance);
-        for (z, pose, instances) in self
-            .scenery
-            .iter()
-            .skip(start)
-            .take_while(|s| s.0 <= camera_position + distance)
-        {
+        for (z, pose, instances, [near, far]) in &self.scenery {
+            if (z - camera_position).abs() > distance
+                && (*near >= camera_position + distance || *far <= camera_position - distance)
+            {
+                continue;
+            }
             let mut host = ctx.at(*z, *pose);
             // Ordinary scenery has no assigned section. Only train and
             // signal instances use their corresponding live aspect.
@@ -1597,6 +1628,39 @@ mod tests {
                 })?
                 .len(),
             1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn bridge_enters_view_by_geometry_before_the_placement_origin() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        std::fs::write(
+            dir.path().join("bridge.csv"),
+            "CreateMeshBuilder
+Cube,120,2,1",
+        )?;
+        let path = dir.path().join("route.csv");
+        let route = openbve_formats::route::parse_route(
+            &path,
+            "Structure.FreeObj(1) bridge.csv
+With Track
+0,.Pitch 0
+700,.FreeObj 0;1;0;0;90
+900,.Pitch 0",
+            1,
+        )?;
+        let mut assets = Assets::default();
+        assets.load_route(&mut MeshAtlas::default(), &route, &path, 0.)?;
+        let playback = assets.playback();
+        assert!(!playback.scenery(&Inputs::default())?.is_empty());
+        assert!(
+            playback
+                .scenery(&Inputs {
+                    position: -22.,
+                    ..Default::default()
+                })?
+                .is_empty()
         );
         Ok(())
     }

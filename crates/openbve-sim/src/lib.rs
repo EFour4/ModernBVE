@@ -151,6 +151,19 @@ impl Train {
         })
     }
 
+    /// Prescribe velocity for a controlled scenery benchmark before a fixed tick.
+    /// Never used by train control or service runs.
+    pub fn set_benchmark_velocity(&mut self, speed: f64) -> Result<(), SimError> {
+        if !speed.is_finite() {
+            return Err(SimError::InvalidTrain);
+        }
+        self.speed = speed;
+        for car in &mut self.cars {
+            car.speed = speed;
+        }
+        Ok(())
+    }
+
     pub fn position(&self) -> f64 {
         self.front.0
     }

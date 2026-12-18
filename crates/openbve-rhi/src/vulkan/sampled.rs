@@ -6,7 +6,7 @@ use gpu_allocator::MemoryLocation;
 use std::rc::Rc;
 
 // Bindings 2 through 5 are immutable wrap/clamp sampler permutations.
-pub(super) const BUCKETS: [u32; 8] = [1, 6, 7, 8, 9, 10, 11, 12];
+pub(super) use crate::MATERIAL_REGISTERS as BUCKETS;
 
 pub(super) struct Sampled {
     images: Vec<Image>,

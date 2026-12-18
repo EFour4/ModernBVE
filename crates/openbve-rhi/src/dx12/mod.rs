@@ -9,6 +9,7 @@ mod ray;
 mod resources;
 mod stream;
 mod temporal;
+mod timestamps;
 mod validation;
 
 use crate::{
@@ -49,12 +50,16 @@ pub struct Dx12Queue(Rc<Native>, Rc<Frames>);
 // always retires before the encoder holding its descriptor and resource refs.
 #[derive(Default)]
 struct Frames {
+    clears: RefCell<Vec<(Submission, Dx12Buffer, ID3D12DescriptorHeap)>>,
+    clock: RefCell<timestamps::Clock>,
     active: Cell<bool>,
     pending: RefCell<std::collections::VecDeque<(Submission, Dx12Encoder)>>,
     inputs: RefCell<stream::Transfers>,
 }
 
 struct Native {
+    resident: RefCell<Vec<std::sync::Weak<stream::Array>>>,
+    timestamps: RefCell<std::rc::Weak<timestamps::Queries>>,
     settings: crate::GraphicsSettings,
     device: ID3D12Device,
     validation: Option<validation::Messages>,
@@ -215,6 +220,8 @@ impl Dx12Device {
         };
         Ok(Self(
             Rc::new(Native {
+                resident: Default::default(),
+                timestamps: Default::default(),
                 settings,
                 info,
                 validation,
@@ -328,6 +335,7 @@ struct Submission {
     value: u64,
     _allocator: ID3D12CommandAllocator,
     _list: ID3D12GraphicsCommandList,
+    _timestamps: Option<Rc<timestamps::Queries>>,
 }
 
 impl Drop for Submission {
@@ -335,16 +343,20 @@ impl Drop for Submission {
         // SAFETY: this fence was signalled on the same queue after this list.
         // A null event waits synchronously. On removal GetCompletedValue returns MAX.
         unsafe {
-            if self.fence.GetCompletedValue() < self.value
-                && self
-                    .fence
-                    .SetEventOnCompletion(self.value, Default::default())
-                    .is_err()
+            if self.fence.GetCompletedValue() >= self.value {
+                return;
+            }
+            let prev = crate::profile::switch(crate::profile::Pass::Wait);
+            if self
+                .fence
+                .SetEventOnCompletion(self.value, Default::default())
+                .is_err()
             {
                 while self.fence.GetCompletedValue() < self.value {
                     std::thread::yield_now();
                 }
             }
+            crate::profile::switch(prev);
         }
     }
 }
@@ -410,7 +422,14 @@ impl Native {
             )?;
             (allocator, list)
         };
+        let queries = self.timestamps.borrow().upgrade();
+        let start = queries
+            .as_ref()
+            .map(|q| q.mark(&list, Some(crate::profile::current())));
         record(&list)?;
+        if let (Some(q), Some(start)) = (queries.as_ref(), start) {
+            q.resolve(&list, start);
+        }
         // SAFETY: only closed lists are submitted. Submission retains the
         // list and allocator while the caller retains recorded resources.
         unsafe {
@@ -430,6 +449,7 @@ impl Native {
             value,
             _allocator: allocator,
             _list: list,
+            _timestamps: queries,
         };
         // Even a failed Present must retire the preceding draw.
         result?;
@@ -525,7 +545,7 @@ impl Device for Dx12Device {
         if words == 0 || words > u32::MAX / 4 {
             return Err(RhiError::Invalid("invalid storage size"));
         }
-        self.0.zeroed_storage(words * 4)
+        self.0.zeroed_storage(words * 4, &self.3)
     }
     fn upload_words(&self, p: crate::BufferPart<'_, Self::Buffer>) -> Result<()> {
         let b = if let Some(b) = p.target.as_ref() {

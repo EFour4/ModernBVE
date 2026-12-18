@@ -363,6 +363,17 @@ impl AccelerationDevice for VulkanDevice {
         Ok(())
     }
 
+    fn prepare_rays(&self) -> Result<()> {
+        if self.1.get().is_none() {
+            let code = crate::shader::ray_spirv()?;
+            let pipeline = self
+                .0
+                .spirv_pipeline(&code, c"trace_main", self.0.ray_layout)?;
+            let _ = self.1.set(pipeline);
+        }
+        Ok(())
+    }
+
     fn trace_rays(
         &self,
         tlas: &Self::Tlas,
@@ -374,13 +385,7 @@ impl AccelerationDevice for VulkanDevice {
             return Err(RhiError::Invalid("invalid ray dispatch"));
         }
         self.0.check(&tlas.structure.storage.native)?;
-        if self.1.get().is_none() {
-            let code = crate::shader::ray_spirv()?;
-            let pipeline = self
-                .0
-                .spirv_pipeline(&code, c"trace_main", self.0.ray_layout)?;
-            let _ = self.1.set(pipeline);
-        }
+        self.prepare_rays()?;
         let pipeline = self
             .1
             .get()

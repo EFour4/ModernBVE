@@ -47,7 +47,9 @@ fn irradiance(i:u32)->vec3f {
         // is zero so a white texel remains distinct from MISS.
         var fill=vec3f(0.08);
         if route_light() {fill=0.08*unpack4x8unorm(light(20)).rgb;}
-        indirect=unpack4x8unorm(data[r+2]).rgb*(fill+0.15*direct_color()*lit);
+        // Negative direct visibility denotes an emissive bounce.
+        let bounced=unpack4x8unorm(data[r+2]).rgb;
+        indirect=select(bounced*(fill+0.15*direct_color()*lit),pow(bounced,vec3f(2.2)),lit<0.);
     }
     if modern() {
         let ambient=sky_light()*(0.40+0.58*ao);

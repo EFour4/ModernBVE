@@ -42,7 +42,11 @@ uint4 trace(RaytracingAccelerationStructure scene, float4 a, float4 b, uint flag
         ray.TMax = b.w;
         RayQuery<RAY_FLAG_NONE> query;
         query.TraceRayInline(scene, flags, 255, ray);
+        uint candidates=0;
         while (query.Proceed()) {
+            // Bound alpha traversal on overlapping leaf cards. Keep the
+            // closest confirmed hit if all 32 candidate tests are spent.
+            if (++candidates>32) {query.Abort();break;}
             if (query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE &&
                 covered(query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics())) {
                 query.CommitNonOpaqueTriangleHit();
@@ -108,7 +112,7 @@ float3 diffusePath(RaytracingAccelerationStructure scene,float3 p,float3 d,float
     float3 sunlight=ambient?rgb(word(light+21)):float3(0.75,0.75,0.75);
     float3 throughput=1., radiance=0.;
     [loop] for(uint j=0;j<3;j++) {
-        uint4 h=trace(scene,float4(p,0.0001),float4(d,40.),RAY_FLAG_NONE);
+        uint4 h=trace(scene,float4(p,0.0001),float4(d,asfloat(word(light+39))),RAY_FLAG_NONE);
         if(h.x>=word(3)) {
             radiance+=throughput*pow(sky,2.2);
             break;
@@ -144,7 +148,9 @@ void lighting(RaytracingAccelerationStructure scene,uint pixel,uint dst) {
     bool path=word(light+22)!=0;
     uint seed=(pixel*16+word(light+11))*(path?18:6);
     float3 pos=load3f(g), n=load3f(g+4), sun=load3f(light+2);
-    float3 p=pos+n*0.0005;
+    // Allow for FP32 transform and interpolation error on distant,
+    // grazing concrete faces without detaching nearby contact shadows.
+    float3 p=pos+n*max(0.0005,0.000008*length(pos));
     uint center=miss, soft=miss;
     if (dot(n,sun)>0.) {
         center=shadow(scene,p,sun);
@@ -156,12 +162,13 @@ void lighting(RaytracingAccelerationStructure scene,uint pixel,uint dst) {
     if(path) {
         data.Store3(dst+8,asuint(diffusePath(scene,p,d,sun,seed,light)));
     } else {
-        uint4 hit=trace(scene,float4(p,0.0001),float4(d,40.),RAY_FLAG_NONE);
+        uint4 hit=trace(scene,float4(p,0.0001),float4(d,asfloat(word(light+39))),RAY_FLAG_NONE);
         float lit=0.;
         if (hit.x < word(3)) {
             float3 normal=hitNormal(hit.x,hit.z,d);
             float cosine=saturate(dot(normal,sun));
-            if (cosine>0.) {
+            if(word(light+23)==2 && word(word(light+24)+hit.x)==5) lit=-1.;
+            else if (cosine>0.) {
                 float3 bounce=p+d*asfloat(hit.y)+normal*0.0005;
                 if (shadow(scene,bounce,sun)==miss) lit=cosine;
             }
@@ -173,7 +180,7 @@ void lighting(RaytracingAccelerationStructure scene,uint pixel,uint dst) {
         float3 r=reflect(normalize(pos),n);
         float3 lobe=normalize(r+rough*rough*disk(r,seed+4));
         if (dot(lobe,n)>0.) {
-            uint4 h=trace(scene,float4(p,0.0001),float4(lobe,150.),RAY_FLAG_NONE);
+            uint4 h=trace(scene,float4(p,0.0001),float4(lobe,asfloat(word(light+39))),RAY_FLAG_NONE);
             glossy=reflected(h);
             // Shade the reflected surface with its own normal and visibility.
             if (word(light+23)==2 && h.x<word(3)) {

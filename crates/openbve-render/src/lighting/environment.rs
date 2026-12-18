@@ -57,7 +57,13 @@ impl Environment {
                 .map(f32::to_bits),
         );
         h[33] = self.darkness.clamp(0., 1.).to_bits();
+        let projection =
+            camera.projection * origin.view_matrix(camera.eye.position, camera.eye.orientation);
+        let frustum = openbve_math::Frustum::from_view_projection(projection)
+            .map_err(|_| crate::RenderError::Invalid("light frustum"))?;
+        let reach = f32::from_bits(h[39]);
         let mut lamps = Vec::new();
+        let mut seen = std::collections::HashSet::new();
         for (i, d) in draws.iter().enumerate() {
             let mut kind = d.material.map_or(Finish::Matte, |m| m.finish);
             if i >= self.cab_start
@@ -85,33 +91,87 @@ impl Environment {
                     .orientation
                     .transform_vector(center.as_dvec3())
                     .as_vec3();
-            let dist = pos.length_squared();
-            if dist < 45. * 45. && pos.is_finite() {
-                let tint =
-                    Vec3::new(d.color[0] as f32, d.color[1] as f32, d.color[2] as f32) / 255.;
-                lamps.push((dist, pos, tint));
+            let sphere = openbve_math::BoundingSphere {
+                center: pos.into(),
+                radius: RADIUS,
+            };
+            if frustum.classify_sphere(sphere) == openbve_math::Classification::Outside {
+                continue;
             }
+            let relative = pos.length() / reach;
+            if relative >= 1. {
+                continue;
+            }
+            // Coalesce coincident faces, including reversed Face2 triangles.
+            if !seen.insert((pos * 2.).round().as_ivec3()) {
+                continue;
+            }
+            let color = d
+                .material
+                .map(|m| m.emission)
+                .filter(|c| *c != [0; 3])
+                .unwrap_or([d.color[0], d.color[1], d.color[2]]);
+            let tint = Vec3::from_array(color.map(f32::from)) / 255.;
+            let t = ((relative - 0.8) * 5.).clamp(0., 1.);
+            let fade = (1. - 0.35 * relative) * (1. - t * t * (3. - 2. * t));
+            lamps.push((pos, tint * fade));
         }
         if draws.is_empty() {
             data.push(0);
         }
-        lamps.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-        let mut selected: Vec<Vec3> = Vec::new();
-        for (_, pos, tint) in lamps {
-            if selected.iter().any(|p| p.distance_squared(pos) < 1.) {
-                continue;
-            }
-            selected.push(pos);
-            data.extend(pos.extend(1.).to_array().map(f32::to_bits));
-            data.extend(tint.extend(1.).to_array().map(f32::to_bits));
-            if selected.len() == 8 {
-                break;
-            }
+        if !lamps.is_empty() {
+            pack_grid(&lamps, h, words, data)?;
         }
-        h[34] = selected.len() as u32;
-        h[35] = allocate(words, 8 * h[34])?;
         Ok(())
     }
+}
+
+// Camera-relative 16 m cells. The GPU reads a compact offset table,
+// followed by lists of absolute addresses of two-float4 light records.
+// Hash collisions only add distance tests. Deduplicate bucket membership
+// per sphere so collisions can never double the emitted energy.
+const RADIUS: f32 = 9.;
+fn bucket(x: i32, y: i32, z: i32, mask: u32) -> usize {
+    (((x as u32).wrapping_mul(73856093)
+        ^ (y as u32).wrapping_mul(19349663)
+        ^ (z as u32).wrapping_mul(83492791))
+        & mask) as usize
+}
+fn pack_grid(
+    lamps: &[(Vec3, Vec3)],
+    h: &mut [u32],
+    words: &mut u32,
+    data: &mut Vec<u32>,
+) -> Result<()> {
+    let count = lamps.len() as u32;
+    let size = (count * 8).next_power_of_two();
+    let mut lists = vec![Vec::new(); size as usize];
+    let base = allocate(words, count * 8)?;
+    for (i, &(pos, tint)) in lamps.iter().enumerate() {
+        let address = base + i as u32 * 8;
+        data.extend(pos.extend(RADIUS * RADIUS).to_array().map(f32::to_bits));
+        data.extend(tint.extend(1.).to_array().map(f32::to_bits));
+        let lo = ((pos - RADIUS) / 16.).floor().as_ivec3();
+        let hi = ((pos + RADIUS) / 16.).floor().as_ivec3();
+        for x in lo.x..=hi.x {
+            for y in lo.y..=hi.y {
+                for z in lo.z..=hi.z {
+                    let list = &mut lists[bucket(x, y, z, size - 1)];
+                    if list.last() != Some(&address) {
+                        list.push(address);
+                    }
+                }
+            }
+        }
+    }
+    h[34] = size;
+    h[35] = allocate(words, size + 1)?;
+    for list in &lists {
+        data.push(allocate(words, list.len() as u32)?);
+    }
+    data.push(*words);
+    data.extend(lists.into_iter().flatten());
+    Ok(())
 }
 
 #[test]

@@ -145,6 +145,9 @@ pub struct Engine<'a> {
     max_speed: f64,
     beacons: u64,
     trial: Option<trial::Run>,
+    pub profile_log: Option<std::path::PathBuf>,
+    pub benchmark: Option<(f64, f64, [u32; 2])>,
+    pub timings: openbve_rhi::profile::Sample,
 }
 
 impl Drop for Engine<'_> {
@@ -236,10 +239,18 @@ impl<'a> Engine<'a> {
             max_speed: 0.,
             beacons: 0,
             trial: None,
+            benchmark: None,
+            profile_log: None,
+            timings: Default::default(),
         }
     }
     fn train(&self) -> Result<&Train> {
         self.world.train(self.id).context("missing player train")
+    }
+    pub fn begin_profile(&self) -> Result<()> {
+        let frame = self.timings.frame + 1;
+        openbve_rhi::profile::begin(frame, self.display.profile_frame(frame)?);
+        Ok(())
     }
     pub fn frame_stats(&self) -> Result<(f64, f64, bool, u32)> {
         let train = self.train()?;
@@ -378,7 +389,7 @@ impl<'a> Engine<'a> {
                 }
                 self.ui.scroll = 0;
             }
-            ToggleMute => self.audio.muted = !self.audio.muted,
+            ToggleMute => self.audio.toggle_mute(),
             PlayMicSounds => self.audio.toggle_mic(),
             HandleReleased { power } => self
                 .world
@@ -547,6 +558,12 @@ impl<'a> Engine<'a> {
         Ok(())
     }
     fn tick(&mut self) -> Result<()> {
+        if let Some((_, speed, _)) = self.benchmark {
+            self.world
+                .train_mut(self.id)
+                .context("benchmark train")?
+                .set_benchmark_velocity(speed)?;
+        }
         if let Some(mut run) = self.trial.take() {
             run.drive(self)?;
             self.trial = Some(run);
@@ -692,6 +709,7 @@ impl<'a> Engine<'a> {
         Ok(())
     }
     pub fn view(&mut self, output: Output) -> Result<View> {
+        self.ui.audio_error = self.audio.diagnostic();
         let train = self.world.train(self.id).context("missing player train")?;
         let mode = self
             .display
@@ -756,6 +774,20 @@ impl<'a> Engine<'a> {
             }
         } else {
             diagnostics.push("ATS inactive".to_owned());
+        }
+        if self.ui.interface == crate::overlay::Interface::Debug {
+            let t = self.timings;
+            diagnostics.push(format!(
+                "Async texture copies   CPU {:.2}   GPU {:.2} ms",
+                t.stream_cpu_ms, t.stream_gpu_ms
+            ));
+            for (i, label) in openbve_rhi::profile::LABELS.iter().enumerate() {
+                let gpu = t
+                    .gpu
+                    .filter(|_| openbve_rhi::profile::GPU_PASSES.contains(&i))
+                    .map_or_else(|| "--".to_owned(), |(_, g)| format!("{:.2}", g[i]));
+                diagnostics.push(format!("{label}   CPU {:.2}   GPU {gpu} ms", t.cpu[i]));
+            }
         }
         let [width, height] = self.extent;
         let mut view = View {
@@ -1052,7 +1084,9 @@ impl Engine<'_> {
             Menu::Jump => stations.len(),
             Menu::Controls => ui.commands.len() + 1,
             Menu::Reset | Menu::Quit => 1,
-            Menu::Errors => ui.load_log.get().map_or(0, Vec::len).saturating_sub(1),
+            Menu::Errors => (ui.load_log.get().map_or(0, Vec::len)
+                + usize::from(ui.audio_error.is_some()))
+            .saturating_sub(1),
             _ => 4,
         };
         match key {

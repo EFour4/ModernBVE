@@ -122,6 +122,7 @@ fn warp_all_cascades_honor_cutout_and_clear() -> Result<(), RenderError> {
     let mut words = vec![0; 320 + 4 * 16 * 16];
     words[0] = 65;
     words[3] = 1;
+    words[48..54].copy_from_slice(&[-1., -1., 0.7, 1., 1., 0.7].map(f32::to_bits));
     words[60..65].copy_from_slice(&[3, 1, 0, 0, 0]);
     words[65..68].copy_from_slice(&[112, 144, 152]);
     words[65 + 16] = 96;
@@ -142,7 +143,7 @@ fn warp_all_cascades_honor_cutout_and_clear() -> Result<(), RenderError> {
         let buffer = device.create_buffer(BufferKind::Storage, &words)?;
         let mut encoder = device.create_encoder();
         encoder.dispatch(&clear, &buffer, [2, 2, 4])?;
-        encoder.dispatch(&shadows, &buffer, [1, 4, 16])?;
+        encoder.dispatch(&shadows, &buffer, [1, 4, 1])?;
         device.queue().submit(encoder)?;
         let image = device.queue().read_buffer(&buffer)?;
         for cascade in image[320..].as_chunks::<256>().0 {

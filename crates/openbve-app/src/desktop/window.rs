@@ -203,12 +203,39 @@ impl Simulator<'_> {
         let Some(window) = &self.window else {
             return Ok(());
         };
-        let size = window.inner_size();
-        if size.width == 0 || size.height == 0 {
+        let size = self.engine.benchmark.map_or_else(
+            || window.inner_size(),
+            |(_, _, [w, h])| winit::dpi::PhysicalSize::new(w, h),
+        );
+        if size.width == 0
+            || size.height == 0
+            || (self.engine.benchmark.is_none() && window.is_minimized() == Some(true))
+        {
             return Ok(());
         }
         if !self.loaded {
             self.loaded = self.engine.preload(window.clone())?;
+            if self.loaded {
+                // Build the first swapchain, pipelines and vendor temporal
+                // context while the simulation clock is still stopped.
+                let start = Instant::now();
+                self.engine.advance(0.)?;
+                window.pre_present_notify();
+                self.engine
+                    .view(super::Output::Window {
+                        handle: WindowHandle::new(window.clone())?,
+                        dpi: window.scale_factor(),
+                        extent: [size.width, size.height],
+                        fps: None,
+                    })
+                    .context("warming the driving view")?;
+                if self.engine.profile_log.is_some() {
+                    eprintln!(
+                        "Driving view warmup {:.3} ms",
+                        start.elapsed().as_secs_f64() * 1000.
+                    );
+                }
+            }
             self.last_frame = Instant::now();
             return Ok(());
         }
@@ -219,6 +246,7 @@ impl Simulator<'_> {
             std::mem::take(&mut self.mouse_delta),
             dt,
         )?;
+        self.engine.begin_profile()?;
         self.engine.advance(dt)?;
         if !elapsed.is_zero() {
             let rate = 1.0 / elapsed.as_secs_f64();
@@ -238,11 +266,12 @@ impl Simulator<'_> {
                 fps: Some(self.fps),
             })
             .context("presenting simulator frame")?;
+        self.engine.timings = openbve_rhi::profile::finish();
         self.camera = frame.camera;
         if let Some(log) = &mut self.frame_log {
             use std::io::Write;
             let (position, speed, waiting, presents) = self.engine.frame_stats()?;
-            writeln!(
+            write!(
                 log,
                 "{},{},{:.3},{:.3},{:.3},{},{presents},{}",
                 size.width,
@@ -253,6 +282,28 @@ impl Simulator<'_> {
                 u8::from(waiting),
                 self.engine.trial_rate().unwrap_or(1.)
             )?;
+            let t = self.engine.timings;
+            write!(log, ",{}", t.frame)?;
+            for value in t.cpu {
+                write!(log, ",{value:.4}")?;
+            }
+            if let Some((id, gpu)) = t.gpu {
+                write!(log, ",{id}")?;
+                for value in &gpu[openbve_rhi::profile::GPU_PASSES] {
+                    write!(log, ",{value:.4}")?;
+                }
+            } else {
+                write!(log, ",")?;
+                for _ in openbve_rhi::profile::GPU_PASSES {
+                    write!(log, ",")?;
+                }
+            }
+            writeln!(log, ",{:.4},{:.4}", t.stream_cpu_ms, t.stream_gpu_ms)?;
+            if let Some((end, speed, _)) = self.engine.benchmark
+                && (position - end) * speed >= 0.
+            {
+                event_loop.exit();
+            }
         }
         if self.engine.trial_finished() {
             event_loop.exit();
@@ -432,6 +483,15 @@ impl ApplicationHandler for Simulator<'_> {
                 dimension("windowHeight", 600),
             ))
             .with_min_inner_size(LogicalSize::new(540, 304));
+        let attributes = if let Some((_, _, [w, h])) = self.engine.benchmark {
+            attributes
+                .with_maximized(false)
+                .with_decorations(false)
+                .with_active(false)
+                .with_inner_size(winit::dpi::PhysicalSize::new(w, h))
+        } else {
+            attributes
+        };
         match event_loop.create_window(attributes) {
             Ok(window) => {
                 if config
@@ -524,15 +584,29 @@ pub(super) fn run(
     engine.start_trial()?;
     let mut simulator = Simulator {
         ui_scale: crate::ui::ScaleChoice::read(&preferences),
-        frame_log: if preferences.get("quality", "frameLog") == Some("true") {
+        frame_log: if engine.profile_log.is_some()
+            || preferences.get("quality", "frameLog") == Some("true")
+        {
             use std::io::Write;
             let mut out = std::io::BufWriter::new(std::fs::File::create(
-                crate::ui::settings().join("frames.csv"),
+                engine
+                    .profile_log
+                    .clone()
+                    .unwrap_or_else(|| crate::ui::settings().join("frames.csv")),
             )?);
-            writeln!(
+            write!(
                 out,
-                "width,height,interval_ms,metres,kmh,waiting,vendor_presents,trial_rate"
+                "width,height,interval_ms,metres,kmh,waiting,vendor_presents,trial_rate,frame"
             )?;
+            let labels = openbve_rhi::profile::LABELS;
+            for name in labels {
+                write!(out, ",cpu_{name}_ms")?;
+            }
+            write!(out, ",gpu_frame")?;
+            for name in &labels[openbve_rhi::profile::GPU_PASSES] {
+                write!(out, ",gpu_{name}_ms")?;
+            }
+            writeln!(out, ",worker_staging_ms,worker_gpu_upload_ms")?;
             Some(out)
         } else {
             None
@@ -558,7 +632,7 @@ pub(super) fn run(
     match simulator.error {
         Some(error) => Err(error),
         None => {
-            if simulator.loaded {
+            if simulator.loaded && simulator.engine.benchmark.is_none() {
                 simulator.engine.review(&names)?;
             }
             Ok(simulator.next)
