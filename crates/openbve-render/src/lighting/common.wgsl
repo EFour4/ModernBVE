@@ -64,7 +64,8 @@ fn surface_f0(i:u32)->f32 {
 fn reflected_weight(i:u32,v:vec3f)->f32 {
     let f0=surface_f0(i);
     let fresnel=f0+(1.-f0)*pow(1.-saturate(dot(normal(i),v)),5.);
-    return fresnel*(1.-smoothstep(0.10,0.45,roughness(i)));
+    let limit=bitcast<f32>(frame(65));
+    return fresnel*(1.-smoothstep(min(0.10,0.25*limit),max(limit,0.001),roughness(i)));
 }
 // Trowbridge-Reitz distribution, Schlick Fresnel and Smith masking.
 fn highlight(i:u32,v:vec3f,l:vec3f)->f32 {
@@ -88,7 +89,7 @@ fn modern_surface(i:u32,base:vec3f,irr:vec3f,reflection:vec3f,visible:f32)->vec3
     let n=normal(i);
     let p=position(i);
     let v=-p*inverseSqrt(max(0.00001,dot(p,p)));
-    let glossy=roughness(i)<0.45;
+    let glossy=roughness(i)<bitcast<f32>(frame(65));
     var albedo_linear=pow(base,vec3f(2.2));
     var energy=irr*irr;
     var spec=vec3f(0.);
@@ -108,14 +109,19 @@ fn modern_surface(i:u32,base:vec3f,irr:vec3f,reflection:vec3f,visible:f32)->vec3
             let lamp=data[j];
             let source=column(lamp);
             var delta=source.xyz-p;
-            if (frame(52)&1u)!=0u {
-                let axis=column(lamp+8).xyz;
+            let axis=column(lamp+8).xyz;
+            let strip=(frame(52)&1u)!=0u && dot(axis,axis)>0.;
+            if strip {
                 delta-=axis*clamp(dot(delta,axis)/max(dot(axis,axis),1.e-6),-1.,1.);
             }
             let d2=dot(delta,delta);
             if d2>=source.w {continue;}
             let l=delta*inverseSqrt(max(0.0001,d2));
-            let flux=column(lamp+4).rgb*(1.-smoothstep(16.,source.w,d2))*7./(1.+d2);
+            // A horizontal diffuser has an opaque back. A finite emitter
+            // broadens the near field and suppresses singular wall highlights.
+            let housing=select(1.,smoothstep(-0.10,0.36,l.y),strip && abs(axis.y)<0.25*length(axis));
+            let spread=select(1.,4.,strip);
+            let flux=column(lamp+4).rgb*(1.-smoothstep(16.,source.w,d2))*housing*7./(spread+d2);
             energy+=flux*saturate(dot(n,l));
             if glossy {spec+=flux*highlight(i,v,l);}
         }

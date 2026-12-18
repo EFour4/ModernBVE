@@ -56,10 +56,10 @@ The UTF-8 JSON Lines files are `logs/modernbve-YYYYMMDD-HHMMSS.log` and `logs/la
 | `filter all` | Choose all, render, rhi, texture, light, sim, ats or audio |
 | `jump Harbour`, `jump 999.5` | Use a station name or a track coordinate in metres. A coordinate seek preserves simulation time |
 | `pause`, `step 120` | Toggle pause or execute 1 to 1200 fixed ticks and stay paused |
-| `view cab`, `view saloon`, `view 12 -6 1` | Switch camera or set cab yaw, downward pitch in degrees and zoom |
+| `view cab`, `view saloon`, `view stickers`, `view 12 -6 1` | Switch camera or set cab yaw, downward pitch in degrees and zoom |
 | `dump_frame [aov] [path]` | Save a new PNG, by default a uniquely named final view under logs. Paths with spaces take the remainder of the line |
 | `r.anisotropy 1..16` | Override static hardware filtering with bounded explicit major-axis taps for comparison |
-| `r.mip_bias -2..2`, `r.force_mip0 on|off` | Offset the world sampling footprint or use resident level zero. Pinned cab glyphs stay at base level |
+| `r.mip_bias -2..2`, `r.force_mip0 on|off` | Adjust the world mip bias or use resident level zero. With temporal AA the bias includes `log2(render width / output width) − 0.5`. Cab glyphs stay at base level |
 | `r.scenery_bc7 on|off` | Reload with a BC7 mode-6 encode/decode experiment for unpinned images. GPU arrays remain RGBA8 |
 | `r.taa on|off` | Toggle internal TAA and projection jitter. Vendor reconstruction remains separate |
 | `light.mode classic|enhanced|rt|pt` | Rebuild the lighting graph and page. Hardware ray queries are required for rt and pt. Ray Reconstruction requires an inline mode |

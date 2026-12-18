@@ -41,9 +41,22 @@ if ($Api) {
         "$ref\System\Path.cs" "$PSScriptRoot\TrackFollower.cs"
 }
 
-Invoke-CSharpCompiler /target:exe /platform:x86 /baseaddress:0x00400000 "/out:$Output\openbve-plugin-worker.exe" "/reference:$apiDll" `
+# Only a full simulator API exposes IInputDevice. Keep the minimal ATS fixture build independent.
+$inputSupport = @()
+if ($Api) {
+    $inputSupport = @('/define:INPUT_CONFIG', '/reference:System.Windows.Forms.dll', "$PSScriptRoot\InputConfig.cs")
+}
+Invoke-CSharpCompiler @inputSupport /target:exe /platform:x86 /baseaddress:0x00400000 "/out:$Output\openbve-plugin-worker.exe" "/reference:$apiDll" `
     "$PSScriptRoot\Worker.cs" "$PSScriptRoot\Native.cs" "$PSScriptRoot\PreferredImage.cs"
 
+if ($Fixtures -and $Api) {
+    Invoke-CSharpCompiler /target:library /reference:System.Windows.Forms.dll "/out:$Output\Input.dll" "/reference:$apiDll" "$PSScriptRoot\fixtures\Input.cs"
+    $probe = [IO.Directory]::CreateDirectory((Join-Path $Output 'input-settings'))
+    & "$Output\openbve-plugin-worker.exe" --input-config "$Output\Input.dll" $probe.FullName
+    if ($LASTEXITCODE -ne 0 -or (Get-Content -Raw -LiteralPath (Join-Path $probe.FullName 'input-test.txt')) -ne 'Load Config Unload') {
+        throw 'Input configuration lifecycle failed'
+    }
+}
 if ($Fixtures) {
     $ats = (Get-ChildItem "$ref\..\Plugins\OpenBveAts" -Filter '*.cs').FullName
     Invoke-CSharpCompiler /target:library "/out:$Output\OpenBveAts.dll" "/reference:$apiDll" @ats

@@ -28,13 +28,6 @@ impl ScaleChoice {
         };
         Self::Percent((100. * n).round() as u16)
     }
-    pub fn label(self) -> String {
-        match self {
-            Self::Windows if cfg!(windows) => "Windows DPI (Auto)".to_owned(),
-            Self::Windows => "System DPI (Auto)".to_owned(),
-            Self::Percent(p) => format!("{p}%"),
-        }
-    }
     pub fn resolve(self, dpi: f64) -> Scale {
         match self {
             Self::Windows if dpi.is_finite() && dpi > 0. => Scale(dpi.clamp(0.75, 5.)),

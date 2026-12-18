@@ -10,7 +10,7 @@ fn store4(i:u32,v:vec4f){
 // Match the ray pass exactly. Skipped pixels have no current ray record.
 fn valid(i:u32)->bool {
     return data[frame(6)+i]!=0 && light(15)==0 && finish(i)!=7u &&
-        ((data[frame(4)+i]&0xffffffu)!=0u || roughness(i)<0.45);
+        ((data[frame(4)+i]&0xffffffu)!=0u || roughness(i)<bitcast<f32>(frame(65)));
 }
 
 const MISS=0xffffffffu;
@@ -31,7 +31,7 @@ fn irradiance(i:u32)->vec3f {
     if light(22)!=0u {
         // Some routes bake tunnel lamps into diffuse textures. Respect
         // their ambient level as a floor, without double lighting sky hits.
-        let bounce=bitcast<vec3f>(vec3u(data[r+2],data[r+3],data[r+4]));
+        let bounce=bitcast<vec3f>(vec3u(data[r+2],data[r+3],data[r+4]))*bitcast<f32>(data[frame(66)+i]);
         if frame(48)==6u {data[frame(56)+i]=pack4x8unorm(vec4f(sqrt(max(bounce,vec3f(0.))),1.));}
         let lit=pow(pow(direct_color(),vec3f(2.2))*direct+bounce,vec3f(1./2.2));
         if modern() {
@@ -41,11 +41,9 @@ fn irradiance(i:u32)->vec3f {
         if route_light() {return max(lit,diffuse_light(0.,0.,vec3f(0.)));}
         return lit;
     }
-    var ao=1.;
+    let ao=bitcast<f32>(data[frame(66)+i]);
     var indirect=vec3f(0.);
-    if data[r+2]!=MISS {
-        let t=bitcast<f32>(data[r+3]);
-        ao=smoothstep(0.,2.,t);
+    if frame(61)!=0u && data[r+2]!=MISS {
         let lit=bitcast<f32>(data[r+4]);
         // Both bounce and glossy hits carry textured RGB. Their high byte
         // is zero so a white texel remains distinct from MISS.
@@ -66,15 +64,15 @@ fn specular(i:u32)->vec3f {
     if !valid(i) {return vec3f(0.);}
     let r=light(17)+6*i;
     let rough=roughness(i);
-    if modern() && rough<0.45 {
+    if modern() && rough<bitcast<f32>(frame(65)) {
         if data[r+5]==MISS {return environment_light(i);}
         return unpack4x8unorm(data[r+5]).rgb;
     }
-    if rough<0.45 && data[r+5]!=MISS {
+    if rough<bitcast<f32>(frame(65)) && data[r+5]!=MISS {
         let fresnel=0.04+0.96*pow(1.-saturate(dot(normal(i),-normalize(position(i)))),5.);
         var reflected=unpack4x8unorm(data[r+5]).rgb;
         if route_light() {reflected*=saturate(unpack4x8unorm(light(20)).rgb+0.25*direct_color());}
-        return reflected*fresnel*(1.-rough/0.45);
+        return reflected*fresnel*(1.-rough/max(0.001,bitcast<f32>(frame(65))));
     }
     return vec3f(0.);
 }
@@ -99,6 +97,7 @@ fn noisy(@builtin(global_invocation_id) id:vec3u) {
     let lit=shade_surface(i,base.rgb,irradiance(i))+unpack4x8unorm(data[light(19)+i]).rgb;
     var c=select(vec3f(148.,197.,237.)/255.,lit,base.a>0.);
     if frame(57)!=0u {c=unpack4x8unorm(data[frame(56)+i]).rgb;}
+    if frame(67)!=0u {data[frame(4)+i]=pack4x8unorm(vec4f(c,base.a));}
     let linear=select(pow((c+0.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(0.04045));
     data[dst]=bitcast<u32>(linear.x);
     data[dst+1]=bitcast<u32>(linear.y);

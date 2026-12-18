@@ -1,5 +1,7 @@
-//! formMain.cs options and review. Store native Options.cs keys rather than UI captions.
+// Native option keys and invariant enum values stay separate from translated text.
 use super::*;
+mod devices;
+pub(super) use devices::Devices;
 
 pub(super) fn language(code: &str) -> Result<Language> {
     anyhow::ensure!(
@@ -12,602 +14,766 @@ pub(super) fn language(code: &str) -> Result<Language> {
     )?)
 }
 
+#[derive(Clone, Copy)]
+struct Text([&'static str; 3]);
+impl Text {
+    fn get(self, lang: &Language) -> &'static str {
+        self.0[match lang.code.as_str() {
+            "zh-TW" | "zh-HK" => 1,
+            "ja-JP" => 2,
+            _ => 0,
+        }]
+    }
+}
+pub(super) fn term<'a>(lang: &Language, key: &'a str) -> &'a str {
+    sidebar(lang, key).unwrap_or(key)
+}
+pub(super) fn sidebar(lang: &Language, key: &str) -> Option<&'static str> {
+    include_str!("terms.txt").lines().find_map(|line| {
+        let (id, text) = line.split_once(';')?;
+        if !key.eq_ignore_ascii_case(id) {
+            return None;
+        }
+        text.split(';').nth(match lang.code.as_str() {
+            "zh-HK" | "zh-TW" => 1,
+            "ja-JP" => 2,
+            _ => 0,
+        })
+    })
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Kind {
+    Check,
+    Radio,
+    Spin,
+    Slide,
+    Combo,
+    Folder,
+    Action,
+}
+#[derive(Clone, Copy)]
+struct Range {
+    min: f64,
+    max: f64,
+    step: f64,
+    default: &'static str,
+}
+impl Range {
+    fn adjust(self, v: f64) -> String {
+        let value = ((v / self.step).round() * self.step).clamp(self.min, self.max);
+        format!("{value:.6}")
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
+    }
+}
 pub(super) struct Setting {
-    tab: usize,
-    section: &'static str,
+    pub(super) tab: usize,
+    col: usize,
+    group: Text,
+    pub(super) section: &'static str,
     pub(super) key: &'static str,
-    translation: &'static str,
-    caption: &'static str,
-    choices: Vec<String>,
+    caption: Text,
+    kind: Kind,
+    range: Range,
+    pub(super) choices: Vec<String>,
 }
-fn hud_folders() -> Vec<String> {
-    let mut skins = fs::read_dir(asset().join("In-game"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|d| d.path())
-        .filter(|p| p.join("interface.cfg").is_file())
-        .filter_map(|p| p.file_name()?.to_str().map(str::to_owned))
-        .collect::<Vec<_>>();
-    skins.sort_by_key(|s| (!s.eq_ignore_ascii_case("Default"), s.to_ascii_lowercase()));
-    skins
-}
-pub(super) fn fields() -> Vec<Setting> {
-    let mut languages = fs::read_dir(asset().join("Languages"))
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|d| d.path())
-        .filter(|p| p.extension().is_some_and(|e| e.eq_ignore_ascii_case("xlf")))
-        .filter_map(|p| p.file_stem()?.to_str().map(str::to_owned))
-        .collect::<Vec<_>>();
-    languages.sort_by_key(|s| (s != "en-US", s.to_owned()));
-    let mut fields = vec![
-        Setting {
-            tab: 0,
-            section: "language",
-            key: "code",
-            translation: "language",
-            caption: "Language",
-            choices: languages,
-        },
-        Setting {
-            tab: 0,
-            section: "interface",
-            key: "folder",
-            translation: "misc_interface",
-            caption: "HUD",
-            choices: hud_folders(),
-        },
-    ];
-    for (section, key, translation, caption, choices) in [
-        (
-            "interface",
-            "accessibility",
-            "misc_accessibility",
-            "Accessibility",
-            "false|true",
-        ),
-        (
-            "display",
-            "mode",
-            "display_mode",
-            "Mode",
-            "window|fullscreen",
-        ),
-        (
-            "display",
-            "vsync",
-            "display_vsync",
-            "Vertical sync",
-            "true|false",
-        ),
-        (
-            "display",
-            "windowWidth",
-            "display_window_width",
-            "Window width",
-            "960|800|1024|1280|1366|1600|1920|2560|3840",
-        ),
-        (
-            "display",
-            "windowHeight",
-            "display_window_height",
-            "Window height",
-            "600|720|768|900|1080|1440|2160",
-        ),
-        (
-            "display",
-            "Graphics Backend",
-            "",
-            "Graphics Backend",
-            if cfg!(windows) {
-                "Vulkan 1.3|DirectX 12|DirectX 11|Auto"
-            } else {
-                "Vulkan 1.3"
-            },
-        ),
-        (
-            "display",
-            "GPU Adapter",
-            "",
-            "GPU Adapter",
-            "Auto|0|1|2|3|4|5|6|7",
-        ),
-        (
-            "quality",
-            "Graphics Mode",
-            "",
-            "Graphics mode",
-            "Auto|Classic|Enhanced|Ray Traced",
-        ),
-        (
-            "quality",
-            "Ray Tracing",
-            "",
-            "Ray Tracing",
-            "Auto|On|Off|Path",
-        ),
-        (
-            "quality",
-            "VRAM Budget",
-            "",
-            "VRAM Budget (MiB)",
-            "0|512|1024|2048|3072|4096|6144|8192|12288|16384|24576|32768",
-        ),
-        (
-            "quality",
-            "viewingDistance",
-            "quality_distance_viewingdistance",
-            "Viewing distance (m)",
-            "600|200|400|800|1000|1200|1600|2000|3200",
-        ),
-        (
-            "quality",
-            "anisotropicFilteringLevel",
-            "quality_interpolation_anisotropic_level",
-            "Anisotropic filtering",
-            "0|16|8|4|2|1",
-        ),
-        (
-            "quality",
-            "antiAliasingLevel",
-            "quality_interpolation_antialiasing_level",
-            "Anti-aliasing",
-            "0|2|4|8",
-        ),
-        (
-            "objectOptimization",
-            "basicThreshold",
-            "",
-            "Basic threshold",
-            "10000|0|250|500|1000|2000|4000",
-        ),
-        (
-            "objectOptimization",
-            "vertexCulling",
-            "",
-            "Vertex culling",
-            "false|true",
-        ),
-        (
-            "simulation",
-            "toppling",
-            "misc_simulation_toppling",
-            "Toppling",
-            "true|false",
-        ),
-        (
-            "simulation",
-            "collisions",
-            "misc_simulation_collisions",
-            "Collisions",
-            "true|false",
-        ),
-        (
-            "simulation",
-            "derailments",
-            "misc_simulation_derailments",
-            "Derailments",
-            "true|false",
-        ),
-        (
-            "simulation",
-            "loadingsway",
-            "misc_simulation_loadingsway",
-            "Loading sway",
-            "false|true",
-        ),
-        (
-            "simulation",
-            "blackbox",
-            "misc_simulation_blackbox",
-            "Black box",
-            "false|true",
-        ),
-        (
-            "sound",
-            "range",
-            "misc_sound_range",
-            "Range",
-            "Low|Medium|High",
-        ),
-        (
-            "sound",
-            "number",
-            "misc_sound_number",
-            "Number of sounds",
-            "16|32|64|128|256",
-        ),
-        (
-            "verbosity",
-            "showWarningMessages",
-            "misc_verbosity_warning",
-            "Show warnings",
-            "true|false",
-        ),
-        (
-            "verbosity",
-            "showErrorMessages",
-            "misc_verbosity_error",
-            "Show errors",
-            "true|false",
-        ),
-    ] {
-        fields.push(Setting {
-            tab: 0,
-            section,
-            key,
-            translation,
-            caption,
-            choices: choices.split('|').map(str::to_owned).collect(),
-        });
-    }
-    // Options.cs SaveOptions and OpenBveApi/System/BaseOptions.cs. Keep
-    // compatibility settings even where a native backend ignores a GL option.
-    for (tab, section, key, caption, choices) in [
-        (
-            1,
-            "interface",
-            "timetablemode",
-            "Timetable",
-            "Default|AutoGenerated|PreferCustom|None",
-        ),
-        (1, "interface", "kioskMode", "Kiosk mode", "false|true"),
-        (
-            1,
-            "interface",
-            "kioskModeTimer",
-            "Kiosk timeout (s)",
-            "300|30|60|120|600|900",
-        ),
-        (
-            1,
-            "interface",
-            "accessibilitytempostopcue",
-            "Tempo stop cue",
-            "false|true",
-        ),
-        (
-            1,
-            "interface",
-            "font",
-            "Font",
-            "Segoe UI|Arial|Microsoft JhengHei|Meiryo",
-        ),
-        (
-            1,
-            "interface",
-            "dailybuildupdates",
-            "Daily builds",
-            "false|true",
-        ),
-        (
-            1,
-            "display",
-            "preferNativeBackend",
-            "Prefer native backend",
-            "false|true",
-        ),
-        (
-            1,
-            "display",
-            "fullscreenWidth",
-            "Fullscreen width",
-            "0|1024|1280|1366|1600|1920|2560|3840",
-        ),
-        (
-            1,
-            "display",
-            "fullscreenHeight",
-            "Fullscreen height",
-            "0|768|720|900|1080|1440|2160",
-        ),
-        (1, "display", "fullscreenBits", "Color depth", "32|24|16"),
-        (
-            1,
-            "display",
-            "mainmenuWidth",
-            "Menu width",
-            "0|960|1024|1280|1600|1920",
-        ),
-        (
-            1,
-            "display",
-            "mainmenuHeight",
-            "Menu height",
-            "0|720|768|900|1080",
-        ),
-        (
-            1,
-            "display",
-            "loadInAdvance",
-            "Load in advance",
-            "false|true",
-        ),
-        (
-            1,
-            "display",
-            "unloadtextures",
-            "Unload textures",
-            "false|true",
-        ),
-        (
-            1,
-            "display",
-            "forwardsCompatibleContext",
-            "Forward compatible GL",
-            "false|true",
-        ),
-        (
-            1,
-            "display",
-            "uiscalefactor",
-            "UI scale",
-            "auto|75|90|100|110|125|150|175|200|225|250|300",
-        ),
-        (
-            1,
-            "display",
-            "cameraInteriorTransition",
-            "Interior transition",
-            "true|false",
-        ),
-        (
-            1,
-            "display",
-            "cameraExteriorTransition",
-            "Exterior transition",
-            "true|false",
-        ),
-        (
-            1,
-            "display",
-            "cameraTransitionSpeed",
-            "Transition speed",
-            "0.4|0.1|0.2|0.8|1",
-        ),
-        (
-            1,
-            "controls",
-            "useJoysticks",
-            "Enable joysticks",
-            "true|false",
-        ),
-        (
-            1,
-            "controls",
-            "joystickAxisEB",
-            "Axis emergency brake",
-            "true|false",
-        ),
-        (
-            1,
-            "controls",
-            "joystickAxisthreshold",
-            "Axis threshold",
-            "0|0.05|0.1|0.15|0.2|0.25|0.5",
-        ),
-        (
-            1,
-            "controls",
-            "keyRepeatDelay",
-            "Repeat delay (ms)",
-            "500|100|250|750|1000",
-        ),
-        (
-            1,
-            "controls",
-            "keyRepeatInterval",
-            "Repeat interval (ms)",
-            "100|25|50|150|200",
-        ),
-        (
-            1,
-            "controls",
-            "raildrivermph",
-            "RailDriver mph",
-            "true|false",
-        ),
-        (
-            2,
-            "quality",
-            "interpolation",
-            "Interpolation",
-            "BilinearMipmapped|NearestNeighbor|Bilinear|NearestNeighborMipmapped|TrilinearMipmapped|AnisotropicFiltering",
-        ),
-        (
-            2,
-            "quality",
-            "anisotropicFilteringMaximum",
-            "Anisotropy limit",
-            "0|2|4|8|16",
-        ),
-        (2, "quality", "transparencyMode", "Transparency", "1|0|2"),
-        (
-            2,
-            "quality",
-            "oldtransparencymode",
-            "Legacy transparency",
-            "true|false",
-        ),
-        (2, "quality", "instancedalpha", "Instanced alpha", "1|0|2"),
-        (
-            2,
-            "quality",
-            "nearclipscenery",
-            "Scenery near clip",
-            "0.5|0.1|0.2|1",
-        ),
-        (
-            2,
-            "quality",
-            "nearclipcab",
-            "Cab near clip",
-            "0.025|0.01|0.05|0.1",
-        ),
-        (
-            2,
-            "quality",
-            "nearclipbase",
-            "Base near clip",
-            "0.2|0.1|0.5",
-        ),
-        (
-            2,
-            "quality",
-            "quadLeafSize",
-            "Quadtree leaf size",
-            "60|20|40|80|100",
-        ),
-        (
-            2,
-            "quality",
-            "motionBlur",
-            "Motion blur",
-            "None|Low|Medium|High",
-        ),
-        (
-            2,
-            "quality",
-            "fpslimit",
-            "Frame limit",
-            "0|30|60|90|120|144|165|240",
-        ),
-        (
-            2,
-            "quality",
-            "shadowresolution",
-            "Resolution",
-            "Off|Low|Medium|High|Ultra",
-        ),
-        (
-            2,
-            "quality",
-            "shadowdrawdistance",
-            "Draw distance",
-            "Medium|Near|Far|VeryFar|ViewingDistance",
-        ),
-        (2, "quality", "shadowcascades", "Cascades", "3|1|2|4"),
-        (
-            2,
-            "quality",
-            "shadowstrength",
-            "Strength",
-            "0.7|0.25|0.5|0.8|1",
-        ),
-        (2, "quality", "shadowbias", "Bias", "0.0001|0|0.0005|0.001"),
-        (
-            2,
-            "quality",
-            "shadownormalbias",
-            "Normal bias",
-            "0.8|0|0.3|0.5|1",
-        ),
-        (
-            2,
-            "quality",
-            "shadowfiltercascades",
-            "Filter cascades",
-            "true|false",
-        ),
-        (2, "quality", "shadowsmooth", "Smooth shadows", "false|true"),
-        (
-            2,
-            "quality",
-            "shadowautocascaderesolution",
-            "Auto resolution",
-            "true|false",
-        ),
-        (
-            2,
-            "quality",
-            "shadowfilterradius",
-            "Filter radius",
-            "1.5|1|2|2.5",
-        ),
-        (
-            3,
-            "simulation",
-            "mode",
-            "Driving mode",
-            "Normal|Arcade|Expert|Developer",
-        ),
-        (
-            3,
-            "simulation",
-            "acceleratedtimefactor",
-            "Time acceleration",
-            "5|2|3|4|10",
-        ),
-        (
-            3,
-            "simulation",
-            "enablebvetshacks",
-            "BVE compatibility",
-            "true|false",
-        ),
-        (
-            3,
-            "simulation",
-            "enablebve5scriptedtrain",
-            "BVE5 scripted trains",
-            "true|false",
-        ),
-        (3, "verbosity", "debugLog", "Debug logging", "false|true"),
-        (3, "packages", "compression", "Compression", "Zip|TarGZ|BZ2"),
-        (3, "Parsers", "xObject", "X parser", "1|0|2|3"),
-        (3, "Parsers", "objObject", "OBJ parser", "0|1|2"),
-        (3, "Parsers", "gdiplus", "GDI+ decoding", "false|true"),
-        (3, "Touch", "cursor", "Cursor", "nk.png"),
-        (3, "Touch", "panel2extended", "Extended panel", "false|true"),
-        (
-            3,
-            "Touch",
-            "panel2extendedminsize",
-            "Minimum size",
-            "128|64|256|512",
-        ),
-    ] {
-        fields.push(Setting {
-            tab,
-            section,
-            key,
-            translation: "",
-            caption,
-            choices: choices.split('|').map(str::to_owned).collect(),
-        });
-    }
-    if cfg!(windows)
-        && (cfg!(test)
-            || std::env::current_exe().is_ok_and(|exe| {
-                exe.with_file_name("temporal")
-                    .join("ModernBVETemporal.dll")
-                    .is_file()
-            }))
-    {
-        for (key, caption, choices) in [
-            (
-                "upscaler",
-                "DX12 reconstruction",
-                "native|dlss4|dlaa|fsr3|fsr3-native|dlss-rr|dlaa-rr",
-            ),
-            ("frameGeneration", "DX12 frame generation", "off|dlss|fsr3"),
-        ] {
-            fields.push(Setting {
-                tab: 2,
-                section: "quality",
-                key,
-                translation: "",
-                caption,
-                choices: choices.split('|').map(str::to_owned).collect(),
-            });
+impl Setting {
+    #[cfg(test)]
+    pub(super) fn test_values(&self) -> Vec<String> {
+        match self.kind {
+            Kind::Spin | Kind::Slide => vec![
+                self.range.adjust(self.range.min),
+                self.range.adjust(self.range.max),
+            ],
+            Kind::Folder => vec!["content with spaces/屯門".into()],
+            _ if self.key == "code" => vec!["zh-HK".into(), "ja-JP".into()],
+            _ => self.choices.clone(),
         }
     }
-    fields
+    fn value<'a>(&'a self, o: &'a Options) -> &'a str {
+        if self.key == "uiscalefactor" {
+            return o.get("display", "uiScalePercent").unwrap_or("auto");
+        }
+        if self.key == "hudSize" {
+            return match o.get("interface", "folder") {
+                Some("Slim") => "0",
+                Some("Large") => "2",
+                _ => "1",
+            };
+        }
+        if self.key == "Graphics Mode" && o.get("quality", "Ray Tracing") == Some("Path") {
+            return "Path Traced";
+        }
+        o.get(self.section, self.key)
+            .or_else(|| self.choices.first().map(String::as_str))
+            .unwrap_or(self.range.default)
+    }
+    fn name(&self, lang: &Language, val: &str) -> String {
+        let t = |v| term(lang, v);
+        match self.key {
+            "code" => {
+                if val == lang.code {
+                    lang.name.clone()
+                } else {
+                    language(val).map_or_else(|_| val.to_string(), |l| l.name)
+                }
+            }
+            "raildrivermph" => t(if val == "true" { "MPH" } else { "KPH" }).into(),
+            "xObject" | "objObject" => {
+                if val == "0" {
+                    t("Original").into()
+                } else if val == "1" && self.key == "xObject" {
+                    "NewXParser".into()
+                } else {
+                    "Assimp".into()
+                }
+            }
+            "uiscalefactor" if val != "auto" => format!("{val}%"),
+            "dlssPreset" if val == "auto" => t("recommended").into(),
+            "multiplier" => format!("{val}×"),
+            "fpslimit" if val == "0" => t("Unlimited").into(),
+            "windowWidth" | "windowHeight" | "fullscreenWidth" | "fullscreenHeight"
+            | "VRAM Budget"
+                if val == "0" =>
+            {
+                t("Auto").into()
+            }
+            "hudSize" => t(match val {
+                "0" => "Small",
+                "2" => "Large",
+                _ => "Normal",
+            })
+            .into(),
+            "transparencyMode" => t(match val {
+                "0" => "Sharp",
+                "2" => "Smooth",
+                _ => "Normal",
+            })
+            .into(),
+            "shadowstrength" | "joystickAxisthreshold" | "sharpness" | "roughness" => {
+                format!("{:.0}%", val.parse::<f64>().unwrap_or_default() * 100.)
+            }
+            "D" | "E" | "F" => val.into(),
+            _ => t(val).into(),
+        }
+    }
+}
+fn files(dir: &str, suffix: &str) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(asset().join(dir))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter_map(|e| {
+            let p = e.path();
+            if suffix.is_empty() {
+                return p
+                    .join("interface.cfg")
+                    .is_file()
+                    .then(|| e.file_name().to_string_lossy().into_owned());
+            }
+            if !p.extension()?.eq_ignore_ascii_case(suffix) {
+                return None;
+            }
+            Some(if suffix == "xlf" {
+                p.file_stem()?.to_str()?.to_string()
+            } else {
+                e.file_name().to_string_lossy().into_owned()
+            })
+        })
+        .collect();
+    names.sort_by_key(|s| {
+        (
+            !matches!(s.as_str(), "Default" | "en-US" | "nk.png"),
+            s.to_lowercase(),
+        )
+    });
+    names
+}
+pub(super) fn fields() -> Result<Vec<Setting>> {
+    let mut out = Vec::new();
+    let (mut tab, mut col, mut group) = (0, 0, Text([""; 3]));
+    for line in include_str!("options.txt")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+    {
+        let mut parts = line.split(';');
+        let id = parts.next().context("field")?;
+        let header = id.starts_with('@');
+        let spec = if header {
+            ""
+        } else {
+            parts.next().context("control")?
+        };
+        let text = Text([
+            parts.next().context("en")?,
+            parts.next().context("zh")?,
+            parts.next().context("ja")?,
+        ]);
+        if header {
+            let code = id[1..].parse::<usize>()?;
+            (tab, col, group) = (code / 10, code % 10, text);
+            continue;
+        }
+        let (section, key) = id.split_once('.').context("section.key")?;
+        let mut range = Range {
+            min: 0.,
+            max: 1.,
+            step: 1.,
+            default: "",
+        };
+        let (kind, choices) = match spec {
+            "+" | "-" => (
+                Kind::Check,
+                if spec == "+" {
+                    vec!["true".into(), "false".into()]
+                } else {
+                    vec!["false".into(), "true".into()]
+                },
+            ),
+            "lang" => (Kind::Combo, files("Languages", "xlf")),
+            "skins" => (Kind::Combo, files("In-game", "")),
+            "cursors" => (Kind::Combo, files("Cursors", "png")),
+            "action" => (Kind::Action, Vec::new()),
+            "folder" => (Kind::Folder, Vec::new()),
+            _ if spec.contains(':') => {
+                let mut n = spec[1..].split(':');
+                range = Range {
+                    min: n.next().context("min")?.parse()?,
+                    max: n.next().context("max")?.parse()?,
+                    step: n.next().context("step")?.parse()?,
+                    default: n.next().context("default")?,
+                };
+                (
+                    if spec.starts_with('s') {
+                        Kind::Slide
+                    } else {
+                        Kind::Spin
+                    },
+                    Vec::new(),
+                )
+            }
+            _ => (
+                if key == "mode" {
+                    Kind::Radio
+                } else {
+                    Kind::Combo
+                },
+                spec.split('|').map(String::from).collect(),
+            ),
+        };
+        out.push(Setting {
+            tab,
+            col,
+            group,
+            section,
+            key,
+            caption: text,
+            kind,
+            range,
+            choices,
+        });
+    }
+    Ok(out)
 }
 
 impl Form {
+    pub fn options_preview(&mut self, tab: usize) {
+        self.page = 3;
+        self.options_tab = tab;
+    }
+    pub(super) fn select_setting(&mut self, index: usize, val: &str) -> Result<()> {
+        let f = &self.fields[index];
+        let o = &mut self.options;
+        let k = f.key;
+        if k == "code" {
+            self.lang = language(val)?;
+        }
+        if k == "uiscalefactor" {
+            let legacy = (val.parse::<u16>().unwrap_or(100) + 50) / 100;
+            o.set("display", "uiScalePercent", val)?;
+            o.set("display", k, &legacy.to_string())?;
+            return Ok(());
+        }
+        if k == "hudSize" {
+            return Ok(o.set(
+                "interface",
+                "folder",
+                match val {
+                    "0" => "Slim",
+                    "2" => "Large",
+                    _ => "Default",
+                },
+            )?);
+        }
+        if k == "Graphics Mode" {
+            let rt = match val {
+                "Classic" | "Enhanced" => "Off",
+                "Ray Traced" => "On",
+                "Path Traced" => "Path",
+                _ => "Auto",
+            };
+            o.set("quality", "Ray Tracing", rt)?;
+            if rt == "Off" {
+                clear_rr(o)?;
+            }
+            if matches!(rt, "On" | "Path")
+                && o.get("display", "Graphics Backend") == Some("DirectX 11")
+            {
+                o.set("display", "Graphics Backend", "DirectX 12")?;
+            }
+            if val == "Path Traced" {
+                o.set("quality", "rtgi", "multi")?;
+            }
+        }
+        o.set(
+            f.section,
+            k,
+            if k == "Graphics Mode" && val == "Path Traced" {
+                "Ray Traced"
+            } else {
+                val
+            },
+        )?;
+        match k {
+            "Graphics Backend" if val != "DirectX 12" => {
+                clear_rr(o)?;
+                o.set("quality", "upscaler", "native")?;
+                o.set("quality", "frameGeneration", "off")?;
+                if val == "DirectX 11" {
+                    o.set("quality", "Ray Tracing", "Off")?;
+                    o.set("quality", "Graphics Mode", "Enhanced")?;
+                }
+            }
+            "upscaler" | "frameGeneration" => {
+                if matches!(val, "dlss4" | "dlss" | "fsr3") {
+                    o.set("display", "Graphics Backend", "DirectX 12")?;
+                }
+                let up = o.get("quality", "upscaler").unwrap_or("native");
+                let fg = o.get("quality", "frameGeneration").unwrap_or("off");
+                if openbve_rhi::TemporalOptions::parse(up, fg).is_err() {
+                    if k == "upscaler" {
+                        o.set("quality", "frameGeneration", "off")?
+                    } else {
+                        o.set("quality", "upscaler", "native")?
+                    }
+                }
+                if o.get("quality", "upscaler") != Some("dlss4") {
+                    clear_rr(o)?;
+                }
+            }
+            "rayReconstruction" | "denoiser" => {
+                let rr = matches!(val, "true" | "rr");
+                o.set(
+                    "quality",
+                    "rayReconstruction",
+                    if rr { "true" } else { "false" },
+                )?;
+                if rr {
+                    o.set("display", "Graphics Backend", "DirectX 12")?;
+                    o.set("quality", "upscaler", "dlss4")?;
+                    o.set("quality", "denoiser", "rr")?;
+                    if o.get("quality", "frameGeneration") == Some("fsr3") {
+                        o.set("quality", "frameGeneration", "off")?;
+                    }
+                    if o.get("quality", "Ray Tracing") != Some("Path") {
+                        o.set("quality", "Graphics Mode", "Ray Traced")?;
+                        o.set("quality", "Ray Tracing", "On")?;
+                    }
+                } else if k == "rayReconstruction" {
+                    clear_rr(o)?;
+                }
+            }
+            "anisotropicFilteringLevel" => {
+                o.set("quality", "interpolation", "AnisotropicFiltering")?
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    pub(super) fn setting_input(&mut self, index: usize, delta: i32) -> Result<()> {
+        let field = &self.fields[index];
+        let v = field.value(&self.options);
+        let val = match field.kind {
+            Kind::Check => (v != "true").to_string(),
+            Kind::Spin | Kind::Slide => field
+                .range
+                .adjust(v.parse::<f64>().unwrap_or_default() + f64::from(delta) * field.range.step),
+            Kind::Combo => {
+                self.popup = Some(Hit::Setting(index));
+                return Ok(());
+            }
+            Kind::Radio => field.choices[delta.clamp(0, 1) as usize].clone(),
+            Kind::Folder => {
+                if let Some(path) = devices::pick()? {
+                    self.options.set(field.section, field.key, &path)?;
+                }
+                return Ok(());
+            }
+            Kind::Action => return devices::launch(field.key),
+        };
+        self.select_setting(index, &val)
+    }
+    pub(super) fn slide(&mut self, index: usize, x: i32, w: i32) {
+        let q = self.fields[index].range;
+        let t = (f64::from(self.widgets.pointer[0] - x) / f64::from(w)).clamp(0., 1.);
+        if let Err(e) = self.select_setting(index, &q.adjust(q.min + t * (q.max - q.min))) {
+            self.status = e.to_string();
+        }
+    }
+
+    pub(super) fn options_page(&mut self, ui: &mut Ui, w: i32, h: i32) {
+        let lang = &self.lang;
+        self.widgets.tabs(
+            ui,
+            [162, 36, w - 164, h - 39],
+            &["tab0", "tab1", "tab2", "tab3"].map(|k| term(lang, k)),
+            self.options_tab,
+            Hit::OptionsTab,
+        );
+        let mut popup = None;
+        let mut tip = None;
+        let bg = SECTIONS[3].3;
+        ui.rect([163, 59, w - 167, h - 63], bg);
+        let columns = if self.options_tab == 2 { 1 } else { 2 };
+        let width = (w - 174) / columns - 4;
+        let mut end = 0;
+        for col in 0..columns {
+            let x = 168 + col * (width + 6);
+            let mut y = 64;
+            let items: Vec<_> = self
+                .fields
+                .iter()
+                .enumerate()
+                .filter(|(_, f)| f.tab == self.options_tab && f.col == col as usize)
+                .collect();
+            let groups = items.chunk_by(|a, b| a.1.group.0 == b.1.group.0).count() as i32;
+            let row = ((h - y - 6 - 26 * groups) / (items.len() as i32).max(1))
+                .clamp(18, if columns == 1 { 36 } else { 28 });
+            for rows in items.chunk_by(|a, b| a.1.group.0 == b.1.group.0) {
+                group(
+                    ui,
+                    [x, y, width, 22 + rows.len() as i32 * row],
+                    rows[0].1.group.get(lang),
+                    bg,
+                );
+                y += 17;
+                for &(i, f) in rows {
+                    let key = f.key;
+                    let v = f.value(&self.options);
+                    let name = f.name(lang, v);
+                    let caption = f.caption.get(lang);
+                    let line = [x + 7, y, width - 14, row];
+                    let id = Hit::Setting(i);
+                    let side = if columns == 1 {
+                        192
+                    } else {
+                        (width * 46 / 100).min(220)
+                    };
+                    let bx = x + width - side - 8;
+                    let bw = side;
+                    let box_rect = [bx, y + 1, bw, row - 3];
+                    let blocked = !self
+                        .devices
+                        .supports(key, "", &self.graphics, &self.options);
+                    let color = if blocked { 0x717771 } else { INK };
+                    if blocked && contains(line, self.widgets.pointer) {
+                        tip = Some("missing");
+                    }
+                    if !matches!(f.kind, Kind::Check | Kind::Radio) {
+                        if key == "code" {
+                            let flag = lang
+                                .code
+                                .split('-')
+                                .next_back()
+                                .unwrap_or_default()
+                                .to_ascii_uppercase();
+                            ui.image(
+                                &asset().join("Flags").join(format!("{flag}.png")),
+                                [x + 9, y + (row - 16) / 2, 26, 16],
+                            );
+                        }
+                        let pad = if key == "code" { 34 } else { 0 };
+                        label(
+                            ui,
+                            [x + 8 + pad, y, bx - x - 12 - pad, row],
+                            caption,
+                            false,
+                            color,
+                        );
+                    }
+                    match f.kind {
+                        Kind::Check => {
+                            check(ui, line, caption, v.eq_ignore_ascii_case("true"), !blocked);
+                            if !blocked {
+                                self.widgets.hit(line, id);
+                            }
+                        }
+                        Kind::Radio => {
+                            for j in 0..2 {
+                                let left = x + 8 + j * (width - 16) / 2;
+                                let center = y + row / 2;
+                                for (radius, c) in [
+                                    (6, 0x818181),
+                                    (5, WHITE),
+                                    (
+                                        3,
+                                        if v == f.choices[j as usize] {
+                                            SELECT
+                                        } else {
+                                            WHITE
+                                        },
+                                    ),
+                                ] {
+                                    for dy in -radius..=radius {
+                                        let span = (((radius * radius - dy * dy) as f32).sqrt())
+                                            .round()
+                                            as i32;
+                                        ui.rect([left + 7 - span, center + dy, span * 2 + 1, 1], c);
+                                    }
+                                }
+                                label(
+                                    ui,
+                                    [left + 19, y, width / 2 - 22, row],
+                                    term(lang, &f.choices[j as usize]),
+                                    false,
+                                    INK,
+                                );
+                                self.widgets
+                                    .hit([left, y, width / 2 - 6, row], Hit::Adjust(i, j));
+                            }
+                        }
+                        Kind::Slide => {
+                            if blocked {
+                                label(ui, box_rect, &name, false, EDGE);
+                                y += row;
+                                continue;
+                            }
+                            let endpoints = matches!(key, "transparencyMode" | "hudSize");
+                            let mid = y + if endpoints { 7 } else { row / 2 };
+                            let range = f.range;
+                            let val = v.parse::<f64>().unwrap_or_default();
+                            let t = ((val - range.min) / (range.max - range.min)).clamp(0., 1.);
+                            let len = if endpoints { bw - 6 } else { bw - 59 };
+                            ui.rect([bx, mid - 2, len, 4], 0xc9c9c9);
+                            for tick in 0..=4 {
+                                ui.rect([bx + tick * len / 4, mid + 4, 1, 2], 0x8d958f);
+                            }
+                            ui.rect(
+                                [bx + (t * f64::from(len)) as i32 - 4, mid - 6, 9, 12],
+                                SELECT,
+                            );
+                            if endpoints {
+                                let labels = if key == "hudSize" {
+                                    ["Small", "Normal", "Large"]
+                                } else {
+                                    ["Sharp", "", "Smooth"]
+                                };
+                                for (n, k) in labels.into_iter().enumerate() {
+                                    let text = term(lang, k);
+                                    let width = ui.width(text, 11, false);
+                                    ui.text(
+                                        bx + n as i32 * (len - width) / 2,
+                                        y + row - 12,
+                                        text,
+                                        11,
+                                        false,
+                                        INK,
+                                    );
+                                }
+                            } else {
+                                label(ui, [bx + len + 8, y, 55, row], &name, false, INK);
+                            }
+                            self.widgets
+                                .hit([bx - 4, y, len + 9, row], Hit::Slide(i, bx, len));
+                        }
+                        Kind::Folder => {
+                            let left = x + width / 3;
+                            let r = [left, y + 5, x + width - 105 - left, row - 10];
+                            ui.rect(r, FACE);
+                            ui.border(r, 0xc7c7c7);
+                            let path = if v.is_empty() {
+                                match key {
+                                    "routeDirectory" => legacy().join("Railway"),
+                                    "trainDirectory" => legacy().join("Train"),
+                                    "otherDirectory" => legacy().join("Other"),
+                                    _ => PathBuf::new(),
+                                }
+                            } else {
+                                v.into()
+                            };
+                            label(
+                                ui,
+                                [left + 4, r[1], r[2] - 8, r[3]],
+                                &path.to_string_lossy(),
+                                false,
+                                INK,
+                            );
+                            self.widgets.button(
+                                ui,
+                                [x + width - 96, y + 4, 86, row - 8],
+                                id,
+                                term(lang, "folder"),
+                                true,
+                            );
+                        }
+                        Kind::Action => {
+                            self.widgets.button(ui, box_rect, id, term(lang, key), true)
+                        }
+                        Kind::Spin | Kind::Combo => {
+                            let [_, top, _, height] = box_rect;
+                            ui.rect(box_rect, if blocked { FACE } else { WHITE });
+                            ui.border(
+                                box_rect,
+                                if contains(box_rect, self.widgets.pointer) {
+                                    SELECT
+                                } else {
+                                    0xadadad
+                                },
+                            );
+                            let current = self
+                                .number
+                                .as_ref()
+                                .filter(|(index, _)| *index == i)
+                                .map_or(name.as_str(), |(_, s)| s.as_str());
+                            label(ui, [bx + 4, y, bw - 23, row], current, false, color);
+                            if !blocked {
+                                self.widgets.hit(box_rect, id);
+                            }
+                            if f.kind == Kind::Spin {
+                                for (j, delta) in [1, -1].into_iter().enumerate() {
+                                    let r = [
+                                        bx + bw - 17,
+                                        top + 1 + j as i32 * (height - 2) / 2,
+                                        16,
+                                        (height - 1) / 2,
+                                    ];
+                                    ui.rect(r, FACE);
+                                    ui.border(r, 0xd4d4d4);
+                                    arrow(ui, r, delta == 1, INK);
+                                    self.widgets.hit(r, Hit::Adjust(i, delta));
+                                }
+                            } else {
+                                arrow(ui, [bx + bw - 19, top, 18, height], false, color);
+                                if self.popup == Some(id) {
+                                    popup = Some((i, box_rect));
+                                }
+                            }
+                        }
+                    }
+                    y += row;
+                }
+                y += 9;
+            }
+            end = end.max(y);
+        }
+        if self.options_tab == 2 {
+            self.devices.draw(
+                &mut self.widgets,
+                lang,
+                &self.options,
+                ui,
+                [168, end, w - 181, h - end - 10],
+            );
+        }
+        if let Some((i, [left, top, bw, bh])) = popup {
+            let f = &self.fields[i];
+            let rows = f.choices.len().clamp(1, 19);
+            let cols = f.choices.len().div_ceil(rows).max(1) as i32;
+            let width = bw.max(195).min((w - 16) / cols);
+            let x = left.min(w - 8 - width * cols);
+            let y = (top + bh).min(h - 8 - rows as i32 * 23);
+            for (n, value) in f.choices.iter().enumerate() {
+                let r = [
+                    x + (n / rows) as i32 * width,
+                    y + (n % rows) as i32 * 23,
+                    width,
+                    23,
+                ];
+                let enabled = self
+                    .devices
+                    .supports(f.key, value, &self.graphics, &self.options);
+                let hot = contains(r, self.widgets.pointer);
+                let selected = enabled && (hot || value == f.value(&self.options));
+                ui.rect(r, if selected { SELECT } else { WHITE });
+                let title = f.name(lang, value);
+                label(
+                    ui,
+                    [r[0] + 6, r[1], width - 8, 23],
+                    &title,
+                    false,
+                    if selected {
+                        WHITE
+                    } else if enabled {
+                        INK
+                    } else {
+                        EDGE
+                    },
+                );
+                if enabled {
+                    self.widgets.hit(r, Hit::Choice(n));
+                } else if hot {
+                    tip = Some(if value == "cnn" { "removed" } else { "missing" });
+                }
+            }
+            ui.border([x, y, width * cols, rows as i32 * 23], EDGE);
+        }
+        if let Some(id) = tip {
+            let [x, y] = self.widgets.pointer;
+            let text = term(lang, id);
+            let width = ui.width(text, 12, false) + 16;
+            let r = [x.min(w - width - 4), (y + 18).min(h - 29), width, 24];
+            ui.rect(r, 0xfffce0);
+            ui.border(r, EDGE);
+            label(ui, [r[0] + 6, r[1], width - 10, 24], text, false, INK);
+        }
+    }
+    pub(crate) fn finish_number(&mut self) {
+        if let Some((i, s)) = self.number.take()
+            && let Ok(v) = s.parse::<f64>()
+            && v.is_finite()
+        {
+            let result = self.fields[i].range.adjust(v);
+            if let Err(e) = self.select_setting(i, &result) {
+                self.status = e.to_string();
+            }
+        }
+    }
+    pub(super) fn edit_number(&mut self, code: KeyCode, text: &str) -> bool {
+        let Some((_, s)) = &mut self.number else {
+            return false;
+        };
+        match code {
+            KeyCode::Backspace => {
+                s.pop();
+            }
+            KeyCode::Escape => self.number = None,
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Tab => self.finish_number(),
+            _ => {
+                if s.len() < 12 {
+                    s.extend(text.chars().filter(|c| c.is_ascii_digit() || *c == '.'));
+                }
+            }
+        }
+        true
+    }
+    pub(super) fn option_hit(&mut self, index: usize) -> Result<()> {
+        if self.fields[index].kind == Kind::Spin {
+            self.number = Some((index, String::new()));
+            return Ok(());
+        }
+        self.setting_input(index, 0)
+    }
+    pub(super) fn option_wheel(&mut self, delta: i32) -> Result<()> {
+        match self.widgets.hovered() {
+            Some(Hit::Adjust(i, _) | Hit::Slide(i, _, _) | Hit::Setting(i))
+                if matches!(self.fields[i].kind, Kind::Spin | Kind::Slide) =>
+            {
+                self.setting_input(i, delta)
+            }
+            _ => Ok(()),
+        }
+    }
     pub(super) fn choose(&mut self, n: usize) -> Result<()> {
         match self.popup.take() {
             Some(Hit::Mode) => self.options.set("simulation", "mode", MODES[n])?,
@@ -624,251 +790,23 @@ impl Form {
                 }
             }
             Some(Hit::Setting(index)) => {
-                let field = &self.fields[index];
-                if let Some(val) = field.choices.get(n) {
-                    if field.section == "language" {
-                        self.lang = language(val)?;
-                    }
-                    if field.key == "uiscalefactor" {
-                        // C# BaseOptions expects an integer. Keep the precise Rust value separately.
-                        let legacy = (val.parse::<u16>().unwrap_or(100) + 50) / 100;
-                        self.options.set("display", "uiScalePercent", val)?;
-                        self.options
-                            .set("display", "uiscalefactor", &legacy.to_string())?;
-                    } else {
-                        self.options.set(field.section, field.key, val)?;
-                        if field.key == "Graphics Mode" {
-                            let rt = match val.as_str() {
-                                "Classic" | "Enhanced" => "Off",
-                                "Ray Traced" => "On",
-                                _ => "Auto",
-                            };
-                            self.options.set("quality", "Ray Tracing", rt)?;
-                        } else if field.key == "Ray Tracing" {
-                            let mode = match val.as_str() {
-                                "On" | "Path" => "Ray Traced",
-                                "Off" => "Enhanced",
-                                _ => "Auto",
-                            };
-                            self.options.set("quality", "Graphics Mode", mode)?;
-                        }
-                        match field.key {
-                            "Ray Tracing" | "Graphics Mode"
-                                if matches!(val.as_str(), "Off" | "Enhanced" | "Classic") =>
-                            {
-                                match self.options.get("quality", "upscaler") {
-                                    Some("dlss-rr") => {
-                                        self.options.set("quality", "upscaler", "dlss4")?
-                                    }
-                                    Some("dlaa-rr") => {
-                                        self.options.set("quality", "upscaler", "dlaa")?
-                                    }
-                                    _ => {}
-                                }
-                            }
-                            "Ray Tracing" | "Graphics Mode"
-                                if matches!(val.as_str(), "On" | "Path" | "Ray Traced")
-                                    && self.options.get("display", "Graphics Backend")
-                                        == Some("DirectX 11") =>
-                            {
-                                self.options
-                                    .set("display", "Graphics Backend", "DirectX 12")?;
-                            }
-                            "Graphics Backend" if val != "DirectX 12" => {
-                                if val == "DirectX 11"
-                                    && matches!(
-                                        self.options.get("quality", "Ray Tracing"),
-                                        Some("On" | "Path")
-                                    )
-                                {
-                                    self.options.set("quality", "Ray Tracing", "Auto")?;
-                                    self.options.set("quality", "Graphics Mode", "Auto")?;
-                                }
-                                self.options.set("quality", "upscaler", "native")?;
-                                self.options.set("quality", "frameGeneration", "off")?;
-                            }
-                            "upscaler" | "frameGeneration"
-                                if !matches!(val.as_str(), "native" | "off") =>
-                            {
-                                self.options
-                                    .set("display", "Graphics Backend", "DirectX 12")?;
-                                if val.ends_with("-rr")
-                                    && self.options.get("quality", "Ray Tracing") == Some("Off")
-                                {
-                                    self.options.set("quality", "Ray Tracing", "On")?;
-                                    self.options.set("quality", "Graphics Mode", "Ray Traced")?;
-                                }
-                                let up =
-                                    self.options.get("quality", "upscaler").unwrap_or("native");
-                                let fg = self
-                                    .options
-                                    .get("quality", "frameGeneration")
-                                    .unwrap_or("off");
-                                if openbve_rhi::TemporalOptions::parse(up, fg).is_err() {
-                                    if field.key == "upscaler" {
-                                        self.options.set("quality", "frameGeneration", "off")?;
-                                    } else {
-                                        self.options.set("quality", "upscaler", "native")?;
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                        // A level picked directly on General must also select
-                        // its corresponding interpolation mode on Quality.
-                        if field.key == "anisotropicFilteringLevel" {
-                            let mode = if matches!(val.as_str(), "0" | "1") {
-                                "TrilinearMipmapped"
-                            } else {
-                                "AnisotropicFiltering"
-                            };
-                            self.options.set("quality", "interpolation", mode)?;
-                        }
-                    }
-                }
+                let val = self.fields[index]
+                    .choices
+                    .get(n)
+                    .cloned()
+                    .context("choice")?;
+                self.select_setting(index, &val)?;
             }
             _ => {}
         }
         Ok(())
-    }
-
-    pub(super) fn options_page(&mut self, ui: &mut Ui, w: i32, h: i32) {
-        let width = (w - 184) / 2;
-        let mut rect = None;
-        self.widgets.tabs(
-            ui,
-            [162, 38, w - 164, h - 82],
-            &[
-                "General",
-                "Display and controls",
-                "Quality and shadows",
-                "Advanced",
-            ],
-            self.options_tab,
-            Hit::OptionsTab,
-        );
-        let mut y = [66; 2];
-        for (col, section, key, title) in [
-            (0, "language", "language", "Language"),
-            (0, "display", "display", "Display"),
-            (0, "quality", "quality", "Quality"),
-            (1, "interface", "misc_interface", "Interface"),
-            (
-                1,
-                "objectOptimization",
-                "objectOptimization",
-                "Object optimization",
-            ),
-            (1, "simulation", "misc_simulation", "Simulation"),
-            (1, "sound", "misc_sound", "Sound"),
-            (1, "verbosity", "misc_verbosity", "Verbosity"),
-            (1, "controls", "controls", "Controls"),
-            (1, "shadows", "shadows", "Shadows"),
-            (0, "packages", "packages", "Packages"),
-            (0, "Parsers", "parsers", "Parsers"),
-            (0, "Touch", "touch", "Touch"),
-        ] {
-            let belongs = |f: &Setting| {
-                f.tab == self.options_tab
-                    && (if f.key.starts_with("shadow") {
-                        "shadows"
-                    } else {
-                        f.section
-                    }) == section
-            };
-            if !self.fields.iter().any(belongs) {
-                continue;
-            }
-            let x = 168 + col as i32 * (width + 8);
-            let top = &mut y[col];
-            bar(
-                ui,
-                [x, *top, width, 24],
-                tr(&self.lang, &format!("options.{key}"), title),
-            );
-            *top += 29;
-            for (index, f) in self.fields.iter().enumerate().filter(|(_, f)| belongs(f)) {
-                let caption = tr(&self.lang, &format!("options.{}", f.translation), f.caption);
-                let value = self
-                    .options
-                    .get(f.section, f.key)
-                    .or((cfg!(windows) && f.key == "Graphics Backend").then_some("Auto"))
-                    .or_else(|| f.choices.first().map(String::as_str))
-                    .unwrap_or_default();
-                let scale;
-                let value = if f.key == "uiscalefactor" {
-                    scale = crate::ui::ScaleChoice::read(&self.options).label();
-                    &scale
-                } else if matches!(
-                    f.key,
-                    "VRAM Budget" | "fullscreenWidth" | "fullscreenHeight"
-                ) && value == "0"
-                {
-                    "Auto"
-                } else if section == "language" {
-                    &self.lang.name
-                } else {
-                    value
-                };
-                label(ui, [x + 5, *top, width - 152, 24], caption, false, INK);
-                let box_rect = [x + width - 144, *top, 140, 24];
-                self.widgets.button(
-                    ui,
-                    box_rect,
-                    Hit::Setting(index),
-                    &format!("{value}   ▾"),
-                    true,
-                );
-                if self.popup == Some(Hit::Setting(index)) {
-                    rect = Some(box_rect);
-                }
-                *top += 29;
-            }
-            *top += 7;
-        }
-        if let (Some(Hit::Setting(index)), Some([left, top, width, _])) = (self.popup, rect) {
-            let choices = &self.fields[index].choices;
-            let rows = choices.len().clamp(1, 15);
-            let total = choices.len().div_ceil(rows) as i32 * width;
-            let start = left.min(w - 8 - total);
-            let y = (top + 24).min(h - 8 - rows as i32 * 24);
-            for (n, value) in choices.iter().enumerate() {
-                let x = start + (n / rows) as i32 * width;
-                let scale;
-                let val = if self.fields[index].key == "uiscalefactor" {
-                    scale = value
-                        .parse::<u16>()
-                        .map_or(
-                            crate::ui::ScaleChoice::Windows,
-                            crate::ui::ScaleChoice::Percent,
-                        )
-                        .label();
-                    &scale
-                } else if matches!(
-                    self.fields[index].key,
-                    "VRAM Budget" | "fullscreenWidth" | "fullscreenHeight"
-                ) && value == "0"
-                {
-                    "Auto"
-                } else {
-                    value
-                };
-                self.widgets.button(
-                    ui,
-                    [x, y + (n % rows) as i32 * 24, width, 24],
-                    Hit::Choice(n),
-                    val,
-                    true,
-                );
-            }
-        }
     }
     pub(super) fn packages_page(&mut self, ui: &mut Ui, w: i32, _h: i32) {
         ui.image(&menu("package"), [185, 53, 48, 48]);
         label(
             ui,
             [246, 53, w - 260, 48],
-            "Content folders (read-only)",
+            term(&self.lang, "panel.packages"),
             true,
             INK,
         );
@@ -882,7 +820,7 @@ impl Form {
         .enumerate()
         {
             let y = 115 + n as i32 * 90;
-            bar(ui, [168, y, w - 176, 24], title);
+            bar(ui, [168, y, w - 176, 24], term(&self.lang, title));
             ui.image(&menu("icon_folder"), [180, y + 39, 16, 16]);
             label(
                 ui,
@@ -964,4 +902,53 @@ impl Form {
             }
         }
     }
+}
+
+fn clear_rr(o: &mut Options) -> Result<()> {
+    o.set("quality", "rayReconstruction", "false")?;
+    if o.get("quality", "denoiser") == Some("rr") {
+        o.set("quality", "denoiser", "auto")?;
+    }
+    Ok(())
+}
+
+fn arrow(ui: &mut Ui, [x, y, w, h]: Rect, up: bool, c: u32) {
+    for i in 0..3 {
+        ui.rect(
+            [
+                x + w / 2 - i,
+                y + h / 2 + if up { i - 1 } else { 1 - i },
+                1 + 2 * i,
+                1,
+            ],
+            c,
+        );
+    }
+}
+fn check(ui: &mut Ui, [x, y, w, h]: Rect, title: &str, on: bool, enabled: bool) {
+    let r = [x, y + (h - 13) / 2, 13, 13];
+    ui.rect(
+        r,
+        if !enabled {
+            FACE
+        } else if on {
+            SELECT
+        } else {
+            WHITE
+        },
+    );
+    ui.border(r, if on && enabled { SELECT } else { EDGE });
+    if on {
+        for d in 0..2 {
+            ui.line([x + 2, r[1] + 6 + d], [x + 5, r[1] + 9 + d], WHITE);
+            ui.line([x + 5, r[1] + 9 + d], [x + 10, r[1] + 3 + d], WHITE);
+        }
+    }
+    label(
+        ui,
+        [x + 19, y, w - 20, h],
+        title,
+        false,
+        if enabled { INK } else { EDGE },
+    );
 }

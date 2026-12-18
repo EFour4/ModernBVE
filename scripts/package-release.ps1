@@ -136,7 +136,7 @@ try {
     Copy-ReleaseFile "$root\crates\openbve-app\branding\ModernBVE.png" $assets
     $readme = [IO.File]::ReadAllText("$stage\README.md").Replace("crates/openbve-app/branding/", "assets/")
     [IO.File]::WriteAllText("$stage\README.md", $readme, $utf8)
-    foreach ($sub in 'Languages','In-game','Controls','Menu','Compatibility') {
+    foreach ($sub in 'Languages','In-game','Controls','Menu','Compatibility','Flags','Cursors') {
         $src = "$ref\assets\$sub"
         New-ReleaseDirectory "$assets\$sub"
         foreach ($file in Get-ChildItem -LiteralPath $src -Recurse -File) {

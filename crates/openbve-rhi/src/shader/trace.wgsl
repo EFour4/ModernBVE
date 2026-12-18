@@ -5,10 +5,23 @@ enable wgpu_ray_query;
 // Non-opaque route BLAS use the same meshlet ordering, UV transform and
 // level-zero coverage as raster shadow_depth.frag. Zero denotes no mask.
 fn frame(slot:u32)->u32{return data[data[0]+slot];}
-fn alpha(mask:u32,uv:vec2f)->f32{
+fn alpha(mask:u32,uv:vec2f,filtered:bool)->f32{
     if mask==0u{return 1.;}
     let i=frame(19)+mask-1u;
     let size=vec2u(data[i],data[i+1]);
+    if filtered {
+        let texel=uv*vec2f(size)-0.5;
+        let frac=fract(texel);
+        var coverage=0.;
+        for(var j=0u;j<4u;j++){
+            let o=vec2i(i32(j&1u),i32(j>>1u));
+            let q=vec2u(clamp(vec2i(floor(texel))+o,vec2i(0),vec2i(size)-1));
+            let p=q.y*size.x+q.x;
+            let w=select(1.-frac,frac,o!=vec2i(0));
+            coverage+=w.x*w.y*f32((data[i+2+p/32]>>(p%32))&1u);
+        }
+        return coverage;
+    }
     let xy=min(vec2u(uv*vec2f(size)),size-vec2u(1u));
     let p=xy.y*size.x+xy.x;
     return f32((data[i+2+p/32]>>(p%32))&1u);
@@ -17,7 +30,7 @@ fn uva(v:u32)->vec3f{
     let i=frame(0)+9*v;
     return vec3f(bitcast<vec2f>(vec2u(data[i+6],data[i+7])),f32(data[i+8]>>24u)/255.);
 }
-fn covered(id:u32,primitive:u32,bary:vec2f)->bool{
+fn covered(id:u32,primitive:u32,bary:vec2f,filtered:bool)->bool{
     if id>=data[3] || data[0]==0u{return false;}
     let i=frame(1)+data[48+17*id+14]+3*primitive;
     let t=uva(data[i])*(1.-bary.x-bary.y)+uva(data[i+1])*bary.x+uva(data[i+2])*bary.y;
@@ -25,10 +38,10 @@ fn covered(id:u32,primitive:u32,bary:vec2f)->bool{
     let flags=data[m+2];
     let shifted=t.xy+bitcast<vec2f>(vec2u(data[m+3],data[m+4]));
     let uv=select(saturate(shifted),fract(shifted),(vec2u(flags)&vec2u(1,2))!=vec2u(0));
-    var mask=alpha(data[m+8],uv);
+    var mask=alpha(data[m+8],uv,filtered);
     if data[m+1]!=0u{
         let blend=bitcast<f32>(data[m+5]);
-        let night=alpha(data[m+9],uv)*blend;
+        let night=alpha(data[m+9],uv,filtered)*blend;
         mask=mask*select(1.-night,1.-blend,(flags&16u)!=0u)+night;
     }
     return t.z*unpack4x8unorm(data[frame(2)+5*id+3]).a*mask>0.5;
@@ -40,12 +53,17 @@ fn trace(a:vec4f,b:vec4f,flags:u32)->vec4u {
         rayQueryInitialize(&query,scene,RayDesc(flags,255u,a.w,b.w,a.xyz,b.xyz));
         // Reject transparent texels until a real intersection or BVH
         // exhaustion. First-hit sun queries terminate on acceptance only.
+        // Budget filtered layers only. Continue exact binary tests beyond
+        // the budget so transparent texels never terminate the ray.
+        var remaining=0u;
+        if data[14]==0x80000004u && flags==4u {remaining=frame(59);}
         while rayQueryProceed(&query) {
             let candidate=rayQueryGetCandidateIntersection(&query);
             if candidate.kind==RAY_QUERY_INTERSECTION_TRIANGLE &&
-                covered(candidate.instance_custom_data,candidate.primitive_index,candidate.barycentrics){
+                covered(candidate.instance_custom_data,candidate.primitive_index,candidate.barycentrics,remaining>0u){
                 rayQueryConfirmIntersection(&query);
             }
+            remaining-=min(remaining,1u);
         }
         let hit=rayQueryGetCommittedIntersection(&query);
         if hit.kind!=RAY_QUERY_INTERSECTION_NONE {
@@ -114,8 +132,8 @@ fn diffuse_path(origin:vec3f,direction:vec3f,sun:vec3f,seed:u32,light:u32)->vec3
     let sunlight=select(vec3f(0.75),unpack4x8unorm(data[light+21]).rgb,ambient!=0u);
     var throughput=vec3f(1.);
     var radiance=vec3f(0.);
-    for(var j=0u;j<3u;j++) {
-        let h=trace(vec4f(p,0.0001),vec4f(d,bitcast<f32>(data[light+39])),0u);
+    for(var j=0u;j<frame(62);j++) {
+        let h=trace(vec4f(p,0.0001),vec4f(d,min(bitcast<f32>(data[light+39]),bitcast<f32>(frame(64)))),0u);
         if h.x>=data[3] {
             radiance+=throughput*pow(sky,vec3f(2.2));
             break;
@@ -147,7 +165,7 @@ fn lighting(pixel:u32,dst:u32) {
     let g=data[light+1]+8*pixel;
     if (data[g+3]&255u)==7u {return;} // Interior uses its own lighting, no world rays.
     let rough=bitcast<f32>(data[g+7]);
-    if (data[frame(4)+pixel]&0xffffffu)==0u && rough>=0.45 {return;}
+    if (data[frame(4)+pixel]&0xffffffu)==0u && rough>=bitcast<f32>(frame(65)) {return;}
     let path=data[light+22]!=0u;
     let seed=(pixel*16+data[light+11])*select(6u,18u,path);
     let pos=load3f(g);
@@ -158,7 +176,7 @@ fn lighting(pixel:u32,dst:u32) {
     let p=pos+select(face,-face,dot(face,n)<0.)*(0.00225+scale);
     var center=miss;
     var soft=miss;
-    if dot(n,sun)>0. {
+    if frame(58)!=0u && dot(n,sun)>0. {
         // A two-sided sheet can be wound either way. Bias into the
         // light-facing half-space, independently of its painted normals.
         let cosine=dot(face,sun);
@@ -172,13 +190,26 @@ fn lighting(pixel:u32,dst:u32) {
     data[dst+1]=soft;
     let xy=disk(n,seed+2);
     let d=xy+n*sqrt(max(0.,1.-dot(xy,xy)));
+    var occlusion=0.;
+    let rays=frame(60);
+    var samples=0u;
     if path {
-        let value=bitcast<vec3u>(diffuse_path(p,d,sun,seed,light));
+        var sum=vec3f(0.);
+        for(var j=0u;j<frame(63);j++){
+            let k=seed+j*73u;
+            let q=disk(n,k+2u);
+            sum+=diffuse_path(p,q+n*sqrt(max(0.,1.-dot(q,q))),sun,k,light);
+        }
+        let value=bitcast<vec3u>(sum/f32(frame(63)));
         data[dst+2]=value.x;
         data[dst+3]=value.y;
         data[dst+4]=value.z;
     } else {
-        let hit=trace(vec4f(p,0.0001),vec4f(d,bitcast<f32>(data[light+39])),0u);
+        let hit=trace(vec4f(p,0.0001),vec4f(d,min(bitcast<f32>(data[light+39]),bitcast<f32>(frame(64)))),0u);
+        if rays>0u {
+            samples=1u;
+            if hit.x!=miss {occlusion=1.-smoothstep(0.,2.,bitcast<f32>(hit.y));}
+        }
         var lit=0.;
         if hit.x<data[3] {
             let normal=hit_normal(hit.x,hit.z,d);
@@ -193,9 +224,15 @@ fn lighting(pixel:u32,dst:u32) {
         data[dst+3]=hit.y;
         data[dst+4]=bitcast<u32>(lit);
     }
+    for(var j=samples;j<rays;j++){
+        let q=disk(n,seed+37u+j*17u);
+        let h=trace(vec4f(p,0.0001),vec4f(q+n*sqrt(max(0.,1.-dot(q,q))),2.),0u);
+        if h.x!=miss {occlusion+=1.-smoothstep(0.,2.,bitcast<f32>(h.y));}
+    }
+    data[frame(66)+pixel]=bitcast<u32>(1.-occlusion/f32(max(rays,1u)));
     var glossy=miss;
     var distance_bits=0u;
-    if rough<0.45 {
+    if rough<bitcast<f32>(frame(65)) {
         let r=reflect(normalize(pos),n);
         let lobe=normalize(r+rough*rough*disk(r,seed+4));
         if dot(lobe,n)>0. {

@@ -161,6 +161,45 @@ pub struct Diagnostics {
     pub disable_taa: bool,
     pub capsule_fit: bool,
     pub legacy_glow_fix: bool,
+    pub suppress_glow: bool,
+    pub rays: Option<RaySettings>,
+    pub shadows: Option<Shadows>,
+    pub cab_near: f32,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shadows {
+    pub count: u8,
+    pub reach: f32,
+    pub strength: f32,
+    pub bias: f32,
+    pub normal: f32,
+    pub filter: f32,
+    pub cull: bool,
+}
+impl Default for Shadows {
+    fn default() -> Self {
+        Self {
+            count: 4,
+            reach: 400.,
+            strength: 1.,
+            bias: 0.,
+            normal: 0.8,
+            filter: 1.5,
+            cull: true,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RaySettings {
+    pub sun: bool,
+    pub layers: u8,
+    pub ao: u8,
+    pub gi: u8,
+    pub bounces: u8,
+    pub samples: u8,
+    pub reach: f32,
+    pub reflection: f32,
+    pub raw: bool,
 }
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[repr(u32)]
@@ -633,7 +672,7 @@ impl<D: Device> Renderer<D> {
         let mut data = job.input_words;
         let mut words = layout.words;
         let base = data.len();
-        const FRAME_WORDS: u32 = 58;
+        const FRAME_WORDS: u32 = 74;
         // Reserve the common case in one growth. Visibility produces a
         // tightly sized header, then draw records, two transforms per draw
         // and lighting data would otherwise repeatedly copy that header.
@@ -661,13 +700,31 @@ impl<D: Device> Renderer<D> {
         data[base + 50] = debug.anisotropy.min(16).into();
         data[base + 51] = pick.unwrap_or(u32::MAX);
         data[base + 52] = u32::from(debug.capsule_fit)
-            | (u32::from(debug.legacy_glow_fix) << 1)
             | (u32::from(if debug.anisotropy == 0 {
                 debug.native_anisotropy
             } else {
                 0
             }) << 8);
         // NewRenderer.cs renders the interior in its own projection.
+        // 58..65 are shared by the WGSL and DXR inline lighting paths.
+        let shadow = debug.shadows.unwrap_or_default();
+        data[base + 68..base + 74].copy_from_slice(&[
+            u32::from(shadow.count.clamp(1, 4)),
+            shadow.strength.to_bits(),
+            shadow.bias.to_bits(),
+            shadow.normal.to_bits(),
+            shadow.filter.to_bits(),
+            u32::from(shadow.cull),
+        ]);
+        let q = debug.rays;
+        data[base + 58] = u32::from(q.is_none_or(|v| v.sun));
+        data[base + 59] = q.map_or(0, |v| v.layers.into());
+        data[base + 60] = q.map_or(1, |v| v.ao.into());
+        data[base + 61] = q.map_or(3, |v| v.gi.into());
+        data[base + 62] = q.map_or(3, |v| v.bounces.into());
+        data[base + 63] = q.map_or(1, |v| v.samples.into());
+        data[base + 64] = q.map_or(1e6_f32, |v| v.reach).to_bits();
+        data[base + 65] = q.map_or(0.45, |v| v.reflection).to_bits();
         // Keep the cab on native pixel centres while the world jitters.
         // Preserve the previous jitter for the motion-vector convention.
         let cab_start = lighting
@@ -676,7 +733,11 @@ impl<D: Device> Renderer<D> {
             .map_or(draws.len(), |env| env.cab_start.min(draws.len()));
         data[base + 28] = cab_start as u32;
         if cab_start < draws.len() {
-            let cab_vp = camera.projection
+            let mut cab_projection = camera.projection;
+            if debug.cab_near > 0. && cab_projection.z_axis.w != 0. {
+                cab_projection.w_axis.z = debug.cab_near * (1. - cab_projection.z_axis.z);
+            }
+            let cab_vp = cab_projection
                 * view
                     .origin
                     .view_matrix(camera.eye.position, camera.eye.orientation);
@@ -761,8 +822,14 @@ impl<D: Device> Renderer<D> {
                 && draw.material.is_some_and(|m| m.glow_sheet)
                 && matches!(surface, Surface::Glass)
             {
-                // Debug legacy additive halos as emissive-only coverage.
+                // Only the overlay receives this flag. Bits above 7 in state[2]
+                // address the reflection tile, so keep that word intact.
                 state[2] |= 8;
+                state[7] = if debug.suppress_glow {
+                    0x01000000
+                } else {
+                    0x02000000
+                };
                 surface = Surface::Glass;
             }
             if i >= cab_start {

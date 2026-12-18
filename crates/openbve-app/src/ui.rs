@@ -55,6 +55,42 @@ pub fn install_dir() -> PathBuf {
         .unwrap_or_default()
 }
 
+/// Shared by the menu and the saved-preferences loader. Discovery must not
+/// load any vendor code before the user selects a graphics backend.
+#[derive(Default)]
+pub struct TemporalSupport {
+    pub dlss: bool,
+    pub rr: bool,
+    pub fg: bool,
+    pub fsr: bool,
+    pub advanced: bool,
+}
+impl TemporalSupport {
+    pub fn detect(base: &Path) -> Self {
+        let dir = base.join("temporal");
+        let has = |names: &[&str]| names.iter().all(|n| dir.join(n).is_file());
+        let dll = dir.join("ModernBVETemporal.dll");
+        let bridge = dll.is_file() && cfg!(windows);
+        let stream = bridge && has(&["sl.interposer.dll", "sl.common.dll"]);
+        let dlss = stream && has(&["sl.dlss.dll", "nvngx_dlss.dll"]);
+        Self {
+            dlss,
+            rr: dlss && has(&["sl.dlss_d.dll", "nvngx_dlssd.dll"]),
+            fg: stream
+                && has(&[
+                    "sl.dlss_g.dll",
+                    "nvngx_dlssg.dll",
+                    "sl.reflex.dll",
+                    "sl.pcl.dll",
+                ]),
+            fsr: bridge && has(&["amd_fidelityfx_dx12.dll"]),
+            advanced: bridge
+                && std::fs::read(dll)
+                    .is_ok_and(|bytes| bytes.windows(13).any(|w| w == b"temporalOpen2")),
+        }
+    }
+}
+
 fn assets_in(dir: &Path) -> PathBuf {
     let bundled = dir.join("assets");
     if bundled.is_dir() {
@@ -163,6 +199,8 @@ pub fn options() -> Result<openbve_formats::interface::Options> {
         portable.set("display", "Graphics Backend", "Vulkan 1.3")?;
         portable
     };
+    let mut options = options;
+    options.canonical_filtering()?;
     Ok(options)
 }
 pub fn controls() -> Result<openbve_formats::interface::Controls> {

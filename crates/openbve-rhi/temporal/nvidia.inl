@@ -48,10 +48,10 @@ struct Nvidia final : Vendor {
         if ((mode > 2 && !rr()) || (!mode && !fg)) throw std::runtime_error("Invalid DLSS mode");
         if (mode) features[featureCount++] = sl::kFeatureDLSS;
         if (rr()) features[featureCount++] = sl::kFeatureDLSS_RR;
-        if (fg) {
+        if (fg || reflexMode) {
             features[featureCount++] = sl::kFeatureReflex;
             features[featureCount++] = sl::kFeaturePCL;
-            features[featureCount++] = sl::kFeatureDLSS_G;
+            if (fg) features[featureCount++] = sl::kFeatureDLSS_G;
         }
         folder = path;
         pluginPath = folder.c_str();
@@ -98,10 +98,12 @@ struct Nvidia final : Vendor {
         if (fg) {
             setGeneration = load<PFun_slDLSSGSetOptions>(sl::kFeatureDLSS_G, "slDLSSGSetOptions");
             getGeneration = load<PFun_slDLSSGGetState>(sl::kFeatureDLSS_G, "slDLSSGGetState");
+        }
+        if (fg || reflexMode) {
             sleep = load<PFun_slReflexSleep>(sl::kFeatureReflex, "slReflexSleep");
             marker = load<PFun_slPCLSetMarker>(sl::kFeaturePCL, "slPCLSetMarker");
             sl::ReflexOptions reflex{};
-            reflex.mode = sl::ReflexMode::eLowLatency;
+            reflex.mode = reflexMode==2 ? sl::ReflexMode::eLowLatencyWithBoost : sl::ReflexMode::eLowLatency;
             auto setReflex = load<PFun_slReflexSetOptions>(sl::kFeatureReflex, "slReflexSetOptions");
             check(setReflex(reflex), "Reflex low latency");
         }
@@ -120,7 +122,7 @@ struct Nvidia final : Vendor {
     void beginFrame() override {
         if (!created || token) return;
         check(slGetNewFrameToken(token), "slGetNewFrameToken");
-        if (fg) {
+        if (fg || reflexMode) {
             check(sleep(*token), "slReflexSleep");
             check(marker(sl::PCLMarker::eSimulationStart, *token), "simulation start");
         }
@@ -128,7 +130,7 @@ struct Nvidia final : Vendor {
     void beginRender() override {
         if (!created) return;
         beginFrame();
-        if (fg && !rendering) {
+        if ((fg || reflexMode) && !rendering) {
             check(marker(sl::PCLMarker::eSimulationEnd, *token), "simulation end");
             check(marker(sl::PCLMarker::eRenderSubmitStart, *token), "render start");
         }
@@ -138,8 +140,9 @@ struct Nvidia final : Vendor {
     void configure(const Frame& f) {
         if (mode) {
             sl::DLSSOptions options{};
-            options.mode = native() ? sl::DLSSMode::eDLAA : sl::DLSSMode::eMaxQuality;
-            options.qualityPreset = options.dlaaPreset = sl::DLSSPreset::ePresetK;
+            options.mode = native() ? sl::DLSSMode::eDLAA : sl::DLSSMode(profile);
+            options.qualityPreset = options.dlaaPreset = options.balancedPreset = options.performancePreset =
+                options.ultraPerformancePreset = options.ultraQualityPreset = sl::DLSSPreset(model);
             options.outputWidth = f.display[0];
             options.outputHeight = f.display[1];
             options.colorBuffersHDR = rr() ? sl::eTrue : sl::eFalse;
@@ -148,14 +151,19 @@ struct Nvidia final : Vendor {
             check(optimal(options, settings), "DLSS optimal settings");
             check(setUpscale(viewport, options), "DLSS configuration");
             std::fprintf(stderr, "%s %s %ux%u -> %ux%u (recommended %ux%u)\n",
-                native() ? "DLAA" : "DLSS Quality", rr()?"Ray Reconstruction":"preset K", f.input[0], f.input[1],
+                native() ? "DLAA" : "DLSS", rr()?"Ray Reconstruction":"super resolution", f.input[0], f.input[1],
                 f.display[0], f.display[1], settings.optimalRenderWidth, settings.optimalRenderHeight);
         }
         if (fg) {
             sl::DLSSGOptions options{};
             options.mode = sl::DLSSGMode::eOn;
-            options.numFramesToGenerate = 1;
-            check(setGeneration(viewport, options), "DLSS Frame Generation 2x");
+            sl::DLSSGState support{};
+            check(getGeneration(viewport, support, &options), "DLSS-G capabilities");
+            unsigned maximum=support.numFramesToGenerateMax ? support.numFramesToGenerateMax : 1;
+            options.numFramesToGenerate = multiplier-1 < maximum ? multiplier-1 : maximum;
+            std::fprintf(stderr,"DLSS-G requested %ux, selected %ux, device limit %ux\n",
+                multiplier, options.numFramesToGenerate+1, maximum+1);
+            check(setGeneration(viewport, options), "DLSS Frame Generation");
         }
     }
 
@@ -192,10 +200,12 @@ struct Nvidia final : Vendor {
         pose[3] = {c.cameraPos.x, c.cameraPos.y, c.cameraPos.z, 1};
         if (rr()) {
             sl::DLSSDOptions options{};
-            options.mode = native() ? sl::DLSSMode::eDLAA : sl::DLSSMode::eMaxQuality;
+            options.mode = native() ? sl::DLSSMode::eDLAA : sl::DLSSMode(profile);
             options.outputWidth = f.display[0];
             options.outputHeight = f.display[1];
             options.colorBuffersHDR = sl::eTrue;
+            options.qualityPreset = options.dlaaPreset = options.balancedPreset = options.performancePreset =
+                options.ultraPerformancePreset = options.ultraQualityPreset = sl::DLSSDPreset(rrModel);
             options.normalRoughnessMode = sl::DLSSDNormalRoughnessMode::ePacked;
             options.cameraViewToWorld = pose;
             sl::matrixFullInvert(options.worldToCameraView, pose);
@@ -274,14 +284,14 @@ struct Nvidia final : Vendor {
     }
 
     void beforePresent() override {
-        if (!token || !fg) return;
+        if (!token || !(fg || reflexMode)) return;
         check(marker(sl::PCLMarker::eRenderSubmitEnd, *token), "render end");
         check(marker(sl::PCLMarker::ePresentStart, *token), "present start");
     }
     void afterPresent() override {
         if (!token) return;
+        if (fg || reflexMode) check(marker(sl::PCLMarker::ePresentEnd, *token), "present end");
         if (fg) {
-            check(marker(sl::PCLMarker::ePresentEnd, *token), "present end");
             sl::DLSSGState state{};
             check(getGeneration(viewport, state, nullptr), "DLSS-G state");
             if (state.status != sl::DLSSGStatus::eOk)

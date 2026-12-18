@@ -246,6 +246,7 @@ fn prepare<D: AccelerationDevice>(
     }
     assets.load_timetables(&route, sources.train.as_deref())?;
     let pinned = assets.pinned_images();
+    let detail = assets.detail_images();
     let models = Models::build(&mut atlas, &train)?;
     let mut keys = Vec::new();
     if inline {
@@ -265,8 +266,9 @@ fn prepare<D: AccelerationDevice>(
     update(35)?;
     let started = std::time::Instant::now();
     let mut images = assets.take_images();
-    let fixed = pinned
+    let mut fixed = pinned
         .iter()
+        .chain(&detail)
         .map(|id| id.0)
         .collect::<std::collections::HashSet<_>>();
     if sources.bc7 {
@@ -278,34 +280,45 @@ fn prepare<D: AccelerationDevice>(
     }
     let cache = assets.finish_sources();
     let count = images.len();
-    let textures =
-        match PreparedTextures::with_target(images, sources.page_target, sources.budget, &pinned) {
-            Err(
-                error @ (openbve_render::RenderError::MaterialBudget { .. }
-                | openbve_render::RenderError::Invalid("texture array dimensions")),
-            ) if !request.separate && sources.consist.is_some() => {
-                // A large add-on may exceed the layer count or require more
-                // than the adapter budget for a joint page. Keep the budget
-                // and pinned instrument resolution, retry only the active view.
-                eprintln!("Loading train views separately: {error}");
-                drop((atlas, assets, keys));
-                return prepare::<D>(
-                    sources,
-                    cache,
-                    route,
-                    train,
-                    Request {
-                        separate: true,
-                        ..request
-                    },
-                    progress,
-                    inline,
-                );
-            }
-            result => result?,
-        };
+    let textures = match PreparedTextures::prioritized(
+        images,
+        sources.page_target,
+        sources.budget,
+        &pinned,
+        &detail,
+    ) {
+        Err(
+            error @ (openbve_render::RenderError::MaterialBudget { .. }
+            | openbve_render::RenderError::Invalid("texture array dimensions")),
+        ) if !request.separate && sources.consist.is_some() => {
+            // A large add-on may exceed the layer count or require more
+            // than the adapter budget for a joint page. Keep the budget
+            // and pinned instrument resolution, retry only the active view.
+            eprintln!("Loading train views separately: {error}");
+            drop((atlas, assets, keys));
+            return prepare::<D>(
+                sources,
+                cache,
+                route,
+                train,
+                Request {
+                    separate: true,
+                    ..request
+                },
+                progress,
+                inline,
+            );
+        }
+        result => result?,
+    };
+
     update(50)?;
     let residency = textures.residency();
+    fixed.retain(|&id| {
+        residency
+            .get(id)
+            .is_some_and(|r| r.native[0] <= r.extent[0] && r.native[1] <= r.extent[1])
+    });
     crate::debug::info(
         "texture",
         format!(

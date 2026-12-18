@@ -45,6 +45,10 @@ impl Link {
 
 // Keep launcher-specific wording separate from the read-only upstream XLIFF.
 pub(super) fn caption<'a>(lang: &'a Language, key: &str, fallback: &'a str) -> &'a str {
+    let translated = super::pages::term(lang, key);
+    if translated != key && matches!(lang.code.as_str(), "zh-HK" | "zh-TW" | "ja-JP" | "en-US") {
+        return super::pages::sidebar(lang, key).unwrap_or(fallback);
+    }
     if lang.code.eq_ignore_ascii_case("zh-HK") {
         match key {
             "panel.controls" => return "個人化設定",

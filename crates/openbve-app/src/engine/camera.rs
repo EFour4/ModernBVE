@@ -178,6 +178,7 @@ impl Engine<'_> {
             .axle_offsets();
         let origin = train.specification().cab.position + DVec3::Z * (0.5 * (axles[0] + axles[1]));
         let (eye, yaw, pitch) = match view {
+            "stickers" => (DVec3::new(-0.15, 2.64, 0.44), -108_f64, -10_f64),
             "saloon" => (DVec3::new(0.48, 2.75, 7.85), -176_f64, 0_f64),
             "carriage" => (DVec3::new(0., 2.68, 9.05), -90_f64, -12_f64),
             "door-detail" => (DVec3::new(-2.8, 2.88, -0.4), 90_f64, 0_f64),

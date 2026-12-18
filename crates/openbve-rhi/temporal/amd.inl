@@ -147,6 +147,8 @@ struct Amd final : Vendor {
             geometry(d, list, f, images, ms);
             d.color = hudless;
             d.output = ffxApiGetResourceDX12(images.output, FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
+            d.enableSharpening = sharpness != 0;
+            d.sharpness = float(sharpness)/100.f;
             d.upscaleSize = {f.display[0], f.display[1]};
             d.flags = FFX_UPSCALE_FLAG_NON_LINEAR_COLOR_SRGB;
             d.preExposure = 1.f;

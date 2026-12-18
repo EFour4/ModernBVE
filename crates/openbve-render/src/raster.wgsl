@@ -36,6 +36,7 @@ struct Sample {
     overlay:u32,
     overlay_depth:f32,
     lod:f32,
+    variance:f32,
 }
 fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
     let size=vec2f(f32(data[1]),f32(data[2]));
@@ -213,14 +214,11 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                     let tc=uv*w;
                     let wx=weights(a,b,c,p+vec2f(scale.x,0.));
                     let wy=weights(a,b,c,p+vec2f(0.,scale.y));
-                    let tx=dot(wx,vec3f(1.));
-                    let ty=dot(wy,vec3f(1.));
-                    let dx=select(vec2f(0.),uv*(wx/tx)-tc,tx!=0.);
-                    let dy=select(vec2f(0.),uv*(wy/ty)-tc,ty!=0.);
-                    // Retain fine printed strokes on nearby labels, including
-                    // the F2 passenger view. Fade the half-octave bias out
-                    // before distant geometry starts to shimmer.
-                    let footprint=select(mix(0.70710678,1.,smoothstep(2.,6.,clip.w))*bitcast<f32>(frame(49)),1.,cab);
+                    // Quotient rule on homogeneous edge planes. Sampling
+                    // a neighbouring UV can cross the horizon at grazing angles.
+                    let dx=(uv*wx-tc*dot(wx,vec3f(1.)))/total;
+                    let dy=(uv*wy-tc*dot(wy,vec3f(1.)))/total;
+                    let footprint=select(bitcast<f32>(frame(49)),1.,cab);
                     if !depth_only && (frame(48)==4u || frame(51)==index) && (flags&128u)==0u {
                         let dims=resident_size(select(data[material],data[material+1],data[material]==0u));
                         let ax=length(dx*dims)*footprint;
@@ -279,7 +277,10 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                             next_light=emission*color.a;
                         }
                     } else if (flags&8u)!=0 {
-                        additive+=emission*color.a;
+                        let halo=data[material+7]>>24u;
+                        let physical=frame(16)!=0u && data[frame(16)+34]!=0u;
+                        let strength=select(1.,select(0.32,0.,halo==1u),halo==1u || (halo==2u && physical));
+                        additive+=emission*(color.a*strength);
                     } else {
                         let weight=color.a*(0.01+depth*depth*depth);
                         accum+=vec4f(color.rgb,1.)*weight;
@@ -287,9 +288,9 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                         reveal*=1.-color.a;
                     }
                 }
-                // Additive sprites carry radiance only. The debug override
-                // keeps their low-alpha rectangle out of the G-buffer.
-                if layer>0u && (flags&8u)!=0u && (frame(52)&2u)!=0u && result.depth>0. {continue;}
+                // A halo has no physical surface. Ordinary additive sprites
+                // still participate in picking and motion over empty sky.
+                if layer>0u && (flags&8u)!=0u && (data[material+7]>>24u)!=0u {continue;}
                 // A lightly tinted pane contributes to WBOIT but must not
                 // replace the visible track's position, normal and velocity.
                 // Keep the nearest pane as a fallback when looking into sky.
@@ -321,6 +322,13 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                             let axes=mat3x3f(model[0].xyz,model[1].xyz,model[2].xyz);
                             n=normalize(axes*(interpolated/vec3f(dot(axes[0],axes[0]),dot(axes[1],axes[1]),dot(axes[2],axes[2]))));
                         }
+                        // Integrate normal variation over the pixel footprint.
+                        let ns=mat3x3f(column(va+3).xyz,column(vb+3).xyz,column(vc+3).xyz);
+                        let wx=weights(a,b,c,p+vec2f(scale.x,0.));
+                        let wy=weights(a,b,c,p+vec2f(0.,scale.y));
+                        let gx=(ns*wx-interpolated*dot(wx,vec3f(1.)))/total;
+                        let gy=(ns*wy-interpolated*dot(wy,vec3f(1.)))/total;
+                        result.variance=min(0.15,(dot(gx,gx)+dot(gy,gy))/6.);
                         result.face=face;
                         result.normal=n;
                         result.draw_id=id;
@@ -428,6 +436,10 @@ fn pixel_main(xy:vec2u,depth_only:bool){
         // Authored shading normals can be tangent to the triangle. Keep
         // the independent geometric normal in the unused finish bytes.
         data[g+3]=finish|(pack4x8snorm(vec4f(nearest.face,0.))<<8u);
+        if finish!=7u && data[header+23]==2u && nearest.variance>0.000001 {
+            let a=bitcast<f32>(rough);
+            rough=bitcast<u32>(sqrt(sqrt(min(1.,a*a*a*a+nearest.variance))));
+        }
         data[g+7]=rough;
         if frame(51)==index {
             data[data[0]+53]=select(0u,nearest.draw_id+1u,nearest.nearest>0.);

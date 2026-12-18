@@ -519,7 +519,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             projection: perspective_lh(
                 Radians64(fov),
                 f64::from(self.extent[0]) / f64::from(self.extent[1]),
-                0.15,
+                f64::from(self.inspector.near),
                 self.sources.viewing.far_plane(),
                 DepthMode::ReverseZ,
             )?,
@@ -802,7 +802,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                     motion: frame.motion,
                     output: frame.output,
                     jitter,
-                    near: 0.15,
+                    near: self.inspector.near,
                     far: self.sources.viewing.far_plane() as f32,
                     fov: fov as f32,
                     eye: view.eye.position.0.as_vec3().to_array(),

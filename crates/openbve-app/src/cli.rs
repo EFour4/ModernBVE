@@ -53,6 +53,27 @@ mod tests {
     }
 
     #[test]
+    fn missing_saved_runtimes_fall_back_without_changing_cli_policy() -> Result<()> {
+        let mut opts = Options::parse(
+            "--rt path --upscaler dlss4 --ray-reconstruction on --frame-generation dlss"
+                .split_whitespace()
+                .map(OsString::from),
+        )?;
+        let available = crate::ui::TemporalSupport {
+            dlss: true,
+            ..Default::default()
+        };
+        assert!(opts.temporal()?.ray_reconstruction());
+        opts.restrict_saved_temporal(&available);
+        let reduced = opts.temporal()?;
+        assert_eq!(reduced.reconstruction, openbve_rhi::Reconstruction::Dlss);
+        assert_eq!(reduced.generation, openbve_rhi::Generation::Off);
+        opts.restrict_saved_temporal(&Default::default());
+        assert!(!opts.temporal()?.enabled());
+        Ok(())
+    }
+
+    #[test]
     fn ray_reconstruction_modes_are_explicit() -> Result<()> {
         let args = |s: &str| Options::parse(s.split_whitespace().map(OsString::from));
         let opts = args("--rt path --ray-reconstruction on")?;
@@ -286,6 +307,7 @@ pub struct Options {
     pub graphics: Option<Graphics>,
     pub upscale: Option<String>,
     pub generation: Option<String>,
+    tuning: openbve_rhi::TemporalTuning,
     rr: Option<bool>,
     explicit_rt: bool,
     pub frames: Option<u64>,
@@ -374,13 +396,55 @@ impl Options {
         {
             self.upscale = config.get("quality", "upscaler").map(str::to_owned);
             self.generation = config.get("quality", "frameGeneration").map(str::to_owned);
-            if self.rt == RtMode::Off {
+            let quality = |key| config.get("quality", key).unwrap_or_default();
+            self.tuning = openbve_rhi::TemporalTuning {
+                profile: match quality("profile") {
+                    "performance" => 1,
+                    "balanced" => 2,
+                    "ultraPerformance" => 4,
+                    "ultraQuality" => 5,
+                    _ => 3,
+                },
+                preset: match quality("dlssPreset") {
+                    "J" => 10,
+                    "K" => 11,
+                    _ => 0,
+                },
+                rr_preset: match quality("rrPreset") {
+                    "D" => 4,
+                    "E" => 5,
+                    "F" => 6,
+                    _ => 0,
+                },
+                sharpness: (quality("sharpness")
+                    .parse::<f32>()
+                    .unwrap_or_default()
+                    .clamp(0., 1.)
+                    * 100.)
+                    .round() as u8,
+                multiplier: quality("multiplier").parse::<u8>().unwrap_or(2).clamp(2, 4),
+                reflex: match quality("reflex") {
+                    "on" => 1,
+                    "boost" => 2,
+                    _ => 0,
+                },
+            };
+            if quality("profile") == "nativeAA" {
                 match self.upscale.as_deref() {
-                    Some("dlss-rr") => self.upscale = Some("dlss4".into()),
-                    Some("dlaa-rr") => self.upscale = Some("dlaa".into()),
+                    Some("dlss4" | "dlss") => self.upscale = Some("dlaa".into()),
+                    Some("fsr3") => self.upscale = Some("fsr3-native".into()),
                     _ => {}
                 }
             }
+            if quality("rayReconstruction") == "true"
+                && self.rt != RtMode::Off
+                && matches!(self.upscale.as_deref(), Some("dlaa" | "dlss4" | "dlss"))
+            {
+                self.rr = Some(true);
+            }
+            self.restrict_saved_temporal(&crate::ui::TemporalSupport::detect(
+                &crate::ui::install_dir(),
+            ));
         }
         let temporal = self.temporal()?;
         if temporal.ray_reconstruction() {
@@ -401,6 +465,41 @@ impl Options {
             self.backend = Some(Backend::Dx12);
         }
         Ok(())
+    }
+
+    fn restrict_saved_temporal(&mut self, sdk: &crate::ui::TemporalSupport) {
+        let previous = (self.upscale.clone(), self.generation.clone(), self.rr);
+        if self.rt == RtMode::Off || !sdk.rr {
+            self.rr = None;
+            match self.upscale.as_deref() {
+                Some("dlss-rr") => self.upscale = Some("dlss4".into()),
+                Some("dlaa-rr") => self.upscale = Some("dlaa".into()),
+                _ => {}
+            }
+        }
+        match self.upscale.as_deref() {
+            Some("dlss4" | "dlss" | "dlaa" | "dlss-rr" | "dlaa-rr") if !sdk.dlss => {
+                self.upscale = None;
+                self.rr = None;
+            }
+            Some("fsr3" | "fsr3-native") if !sdk.fsr => self.upscale = None,
+            _ => {}
+        }
+        if matches!(self.generation.as_deref(),Some("dlss") if !sdk.fg)
+            || matches!(self.generation.as_deref(),Some("fsr3") if !sdk.fsr)
+        {
+            self.generation = None;
+        }
+        if previous.0 != self.upscale || previous.1 != self.generation || previous.2 != self.rr {
+            crate::debug::log(
+                crate::debug::Level::Warn,
+                "rhi",
+                format!(
+                    "Saved temporal settings {previous:?} unavailable for this installation or lighting mode. Using {:?}",
+                    self.temporal()
+                ),
+            );
+        }
     }
 
     pub fn temporal(&self) -> Result<openbve_rhi::TemporalOptions> {
@@ -425,6 +524,9 @@ impl Options {
                     || options.generation != openbve_rhi::Generation::Fsr3,
                 "Ray Reconstruction cannot use FSR frame generation"
             );
+        }
+        if options.enabled() {
+            options.tuning = self.tuning;
         }
         Ok(options)
     }
@@ -528,6 +630,11 @@ impl Options {
                                 | "drm"
                                 | "broadside"
                                 | "door-detail"
+                                | "stickers"
+                                | "options1"
+                                | "options2"
+                                | "options3"
+                                | "options4"
                                 | "return-cab"
                                 | "ats"
                                 | "instruments"
@@ -646,7 +753,16 @@ impl Options {
             out.capture_size.is_none()
                 || !matches!(
                     out.preview.as_deref(),
-                    Some("map" | "gradient" | "controls" | "about")
+                    Some(
+                        "map"
+                            | "gradient"
+                            | "controls"
+                            | "about"
+                            | "options1"
+                            | "options2"
+                            | "options3"
+                            | "options4"
+                    )
                 ),
             "launcher previews have a fixed layout"
         );

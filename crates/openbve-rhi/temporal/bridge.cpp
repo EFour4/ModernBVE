@@ -41,7 +41,7 @@ struct Context {
         D3D12_DESCRIPTOR_RANGE range{D3D12_DESCRIPTOR_RANGE_TYPE_UAV,10,0,0,0};
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
-        params[0].Constants={0,0,10};
+        params[0].Constants={0,0,11};
         params[1].ParameterType=D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
         params[1].DescriptorTable={1,&range};
         D3D12_ROOT_SIGNATURE_DESC desc{2,params};
@@ -123,6 +123,7 @@ struct Context {
             list->SetComputeRoot32BitConstants(0,8,&f,0);
             list->SetComputeRoot32BitConstant(0,rr()?1u:0u,8);
             list->SetComputeRoot32BitConstant(0,sdrHudless?1u:0u,9);
+            list->SetComputeRoot32BitConstant(0,mode==3||mode==4?0u:vendor->sharpness,10);
             list->SetComputeRootDescriptorTable(1,gpu);
             list->SetPipelineState(p);
             list->Dispatch((size[0]+7)/8,(size[1]+7)/8,1);
@@ -161,16 +162,25 @@ template<class F> static int invoke(F fn) noexcept {
     return -1;
 }
 #define API extern "C" __declspec(dllexport)
-API int temporalOpen(Context** out,uint32_t mode,uint32_t gen,const wchar_t* path) {
+API int temporalOpen2(Context** out,uint32_t mode,uint32_t gen,const wchar_t* path,const uint32_t* options) {
     return invoke([&] {
         auto c=std::make_unique<Context>();
         c->mode=mode;
         c->sdrHudless=c->rr() && gen==1;
         if(mode==1 || mode==2 || c->rr() || gen==1) c->vendor=std::make_unique<Nvidia>();
         else c->vendor=std::make_unique<Amd>();
+        if(options) {
+            auto& v=*c->vendor;
+            v.profile=options[0]?options[0]:3;
+            v.model=options[1]; v.rrModel=options[2]; v.sharpness=options[3];
+            v.multiplier=options[4]?options[4]:2; v.reflexMode=options[5];
+        }
         c->vendor->init(mode,gen!=0,path);
         *out=c.release();
     });
+}
+API int temporalOpen(Context** out,uint32_t mode,uint32_t gen,const wchar_t* path) {
+    return temporalOpen2(out,mode,gen,path,nullptr);
 }
 API int temporalChain(Context* c,ID3D12Device* d,ID3D12CommandQueue* q,IDXGIFactory4* factory,
                       HWND hwnd,const DXGI_SWAP_CHAIN_DESC1* desc,IDXGISwapChain3** out) {

@@ -342,6 +342,7 @@ impl Simulator<'_> {
             } => {
                 use winit::keyboard::KeyCode::*;
                 if self.loaded
+                    && !self.engine.ui.console.disabled
                     && matches!(code, F12 | Backquote)
                     && self.input.modifiers.is_empty()
                     && self.engine.ui.menu != crate::overlay::Menu::Assign
@@ -503,16 +504,24 @@ impl ApplicationHandler for Simulator<'_> {
             config
                 .get("display", key)
                 .and_then(|s| s.parse::<u32>().ok())
+                .filter(|n| *n > 0)
                 .unwrap_or(default)
                 .clamp(300, 8192)
         };
+        let native = event_loop
+            .primary_monitor()
+            .map(|m| m.size().to_logical::<u32>(m.scale_factor()))
+            .unwrap_or(LogicalSize::new(960, 600));
+        let auto = ["windowWidth", "windowHeight"]
+            .iter()
+            .all(|k| config.get("display", k).is_none_or(|v| v == "0"));
         let attributes = Window::default_attributes()
             .with_title(crate::MODERNBVE_VERSION_DISPLAY)
             .with_window_icon(crate::ui::window_icon().ok())
-            .with_maximized(config.get("display", "maximized") == Some("true"))
+            .with_maximized(auto || config.get("display", "maximized") == Some("true"))
             .with_inner_size(LogicalSize::new(
-                dimension("windowWidth", 960),
-                dimension("windowHeight", 600),
+                dimension("windowWidth", native.width),
+                dimension("windowHeight", native.height),
             ))
             .with_min_inner_size(LogicalSize::new(540, 304));
         let attributes = if let Some((_, _, [w, h])) = self.engine.benchmark {

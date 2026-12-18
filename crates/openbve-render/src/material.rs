@@ -52,6 +52,28 @@ pub enum Finish {
     Fixture,
     Metal,
 }
+fn halo(m: &Material) -> bool {
+    m.daytime.iter().chain(&m.nighttime).any(|s| {
+        let name = s
+            .rsplit(['/', '\\'])
+            .next()
+            .unwrap_or_default()
+            .to_lowercase();
+        [
+            "glow",
+            "halo",
+            "lightbeam",
+            "lightcone",
+            "light_beam",
+            "light_cone",
+            "光暈",
+            "光束",
+        ]
+        .iter()
+        .any(|word| name.contains(word))
+    }) || (m.glow_half_distance != 0 && (m.emissive_enabled || m.blend == BlendMode::Additive))
+}
+
 impl Finish {
     fn infer(m: &Material) -> Self {
         let name = m
@@ -67,7 +89,8 @@ impl Finish {
             name.split(|c: char| !c.is_alphabetic())
                 .any(|word| words.contains(&word))
         };
-        if m.transparent_color.is_some()
+        if halo(m)
+            || m.transparent_color.is_some()
             || m.transparency_texture.is_some()
             || m.glow_half_distance != 0
             || has(&[
@@ -227,11 +250,7 @@ impl MaterialState {
             finish: Finish::infer(material),
             // Signed half-distance encodes the exponent in Glow.GetDistanceFactor.
             cull_back_face: false,
-            glow_sheet: material
-                .daytime
-                .as_deref()
-                .and_then(|s| s.rsplit(['/', '\\']).next())
-                .is_some_and(|s| s.to_ascii_lowercase().contains("glow")),
+            glow_sheet: halo(material),
             glow: match material.glow_attenuation {
                 GlowAttenuation::None => 0.,
                 GlowAttenuation::DivideExponent2 => distance,
@@ -323,7 +342,17 @@ impl PreparedTextures {
         budget: u64,
         pinned: &[ImageId],
     ) -> Result<Self> {
-        let (arrays, layers, masks) = prepare(images, target.min(budget), budget, pinned)?;
+        Self::prioritized(images, target, budget, pinned, &[])
+    }
+    pub fn prioritized(
+        images: Vec<RawImageRgba8>,
+        target: u64,
+        budget: u64,
+        pinned: &[ImageId],
+        detail: &[ImageId],
+    ) -> Result<Self> {
+        let (arrays, layers, masks) =
+            prepare_ranked(images, target.min(budget), budget, pinned, detail)?;
         let lookup = groups::lookup_shader(arrays.len());
         let source = [
             crate::texture::SAMPLE_WGSL,
@@ -607,11 +636,21 @@ impl<D: Device> Materials<D> {
     }
 }
 
+#[cfg(test)]
 fn prepare(
     images: Vec<RawImageRgba8>,
     target: u64,
     budget: u64,
     pinned: &[ImageId],
+) -> Result<(Vec<TextureArray>, Vec<Layer>, Vec<u32>)> {
+    prepare_ranked(images, target, budget, pinned, &[])
+}
+fn prepare_ranked(
+    images: Vec<RawImageRgba8>,
+    target: u64,
+    budget: u64,
+    pinned: &[ImageId],
+    detail: &[ImageId],
 ) -> Result<(Vec<TextureArray>, Vec<Layer>, Vec<u32>)> {
     let mut keep = vec![false; images.len()];
     for &ImageId(id) in pinned {
@@ -637,19 +676,32 @@ fn prepare(
         .filter(|im| im.width >= 16 && im.height >= 16)
         .count() as u64
         * 1024;
-    let allocate = |limit: u64| {
+    let allocate = |limit: u64, keep: &[bool]| {
         let available = limit.saturating_sub(mask_bytes);
         if tile_bytes <= limit / 128
             && let Ok(layout) =
-                groups::allocate_arrays(&extents, available.saturating_sub(tile_bytes), &keep)
+                groups::allocate_arrays(&extents, available.saturating_sub(tile_bytes), keep)
         {
             return Ok((layout, true));
         }
-        groups::allocate_arrays(&extents, available, &keep).map(|layout| (layout, false))
+        groups::allocate_arrays(&extents, available, keep).map(|layout| (layout, false))
     };
-    let ((mut arrays, assignments), tiles) = match allocate(target) {
-        Err(crate::RenderError::MaterialBudget { .. }) if target < budget => allocate(budget)?,
-        result => result?,
+    // Moving sessions reserve half of the budget for the incoming page.
+    // Retain the highest-priority decals that fit instead of discarding
+    // every poster when a single large atlas exceeds the page allowance.
+    let mut count = detail.len();
+    let ((mut arrays, assignments), tiles) = loop {
+        let mut preferred = keep.clone();
+        for &ImageId(id) in &detail[..count] {
+            *preferred.get_mut(id).ok_or(Invalid("detail image index"))? = true;
+        }
+        match allocate(target, &preferred) {
+            Err(crate::RenderError::MaterialBudget { .. }) if count > 0 => count /= 2,
+            Err(crate::RenderError::MaterialBudget { .. }) if target < budget => {
+                break allocate(budget, &keep)?;
+            }
+            result => break result?,
+        }
     };
     let mut metadata = Vec::with_capacity(images.len());
     let mut masks = Vec::new();
@@ -855,6 +907,37 @@ fn expand(image: RawImageRgba8, width: u32, height: u32) -> RawImageRgba8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn prefer_print_until_the_page_budget_is_exhausted() -> Result<()> {
+        let sheet = RawImageRgba8 {
+            width: 256,
+            height: 256,
+            rgba: [115, 91, 25, 255].repeat(256 * 256),
+            transparency: TransparencyClass::Opaque,
+        };
+        for (limit, full) in [(1 << 19, true), (1 << 17, false)] {
+            let (_, layers, _) =
+                prepare_ranked(vec![sheet.clone()], limit, limit, &[], &[ImageId(0)])?;
+            assert_eq!(layers[0].residency.first_mip == 0, full);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn glow_overlay_is_not_a_second_lamp() {
+        let mut m = Material {
+            daytime: Some("fixture/lightglow.png".into()),
+            emissive_enabled: true,
+            emissive: [255; 4],
+            ..Default::default()
+        };
+        assert!(halo(&m));
+        assert_eq!(Finish::infer(&m), Finish::Protected);
+        m.daytime = Some("fixture/light.bmp".into());
+        assert!(!halo(&m));
+        assert_eq!(Finish::infer(&m), Finish::Fixture);
+    }
+
     #[test]
     fn pinned_cab_base_survives_page_pressure_byte_for_byte() -> Result<()> {
         let image = RawImageRgba8 {

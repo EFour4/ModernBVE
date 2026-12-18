@@ -28,6 +28,13 @@ internal sealed class Worker
     [STAThread]
     private static int Main(string[] args)
     {
+#if INPUT_CONFIG
+        if (args.Length == 3 && args[0] == "--input-config")
+        {
+            try { InputConfig.Run(FrameworkPath(args[1]), FrameworkPath(args[2])); return 0; }
+            catch (Exception ex) { Console.Error.WriteLine(ex); return 1; }
+        }
+#endif
         if (args.Length < 1 || args.Length > 2 || IntPtr.Size != 4) return 2;
         SetErrorMode(0x0001 | 0x0002 | 0x8000); // Avoid interactive crash / missing DLL dialogs
         var input = new BinaryReader(Console.OpenStandardInput());

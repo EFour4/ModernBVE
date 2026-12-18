@@ -60,27 +60,17 @@ fn demo_train() -> Result<TrainDat> {
 type Config = openbve_formats::interface::Options;
 
 fn device_settings(config: &Config) -> openbve_rhi::GraphicsSettings {
-    let level = |key| {
-        config
-            .get("quality", key)
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(0)
-            .min(16) as u8
-    };
-    let requested = level("anisotropicFilteringLevel");
-    let anisotropic = config
+    let anisotropy = if config
         .get("quality", "interpolation")
-        .map_or(requested > 1, |v| {
-            v.eq_ignore_ascii_case("AnisotropicFiltering")
-        });
-    let limit = match level("anisotropicFilteringMaximum") {
-        0 => 16,
-        n => n,
-    };
-    let anisotropy = match (anisotropic, requested) {
-        (false, _) => 1,
-        (true, 0) => limit,
-        (true, n) => n.min(limit),
+        .is_none_or(|v| v.eq_ignore_ascii_case("AnisotropicFiltering"))
+    {
+        config
+            .get("quality", "anisotropicFilteringLevel")
+            .and_then(|s| s.parse::<u8>().ok())
+            .filter(|v| (1..=16).contains(v))
+            .unwrap_or(16)
+    } else {
+        1
     };
     openbve_rhi::GraphicsSettings {
         vsync: !config
@@ -116,12 +106,12 @@ fn classic_graphics_settings_drive_device_and_scene() {
     );
     let prefs = device_settings(&config);
     assert!(!prefs.vsync);
-    assert_eq!(prefs.anisotropy, 4);
+    assert_eq!(prefs.anisotropy, 8);
     let (viewing, samples) = scene_settings(&config);
     assert_eq!((viewing.metres(), samples), (1600., 8));
     let defaults = Config::default();
     assert!(device_settings(&defaults).vsync);
-    assert_eq!(device_settings(&defaults).anisotropy, 1);
+    assert_eq!(device_settings(&defaults).anisotropy, 16);
     assert_eq!(scene_settings(&defaults).0.metres(), 600.);
     assert_eq!(scene_settings(&defaults).1, 1);
     let legacy = Config::parse(
@@ -154,7 +144,11 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
     if opts.gpu_validation && !info.validation {
         eprintln!("Requested {backend:?} validation layer is unavailable");
     }
-    if let Some(kind @ ("map" | "gradient" | "controls" | "about")) = opts.preview.as_deref() {
+    if let Some(
+        kind @ ("map" | "gradient" | "controls" | "about" | "options1" | "options2" | "options3"
+        | "options4"),
+    ) = opts.preview.as_deref()
+    {
         launcher::preview(
             &device,
             backend,
@@ -399,6 +393,7 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
     let display = Graphics {
         inspector: scene::inspect::Inspector::new(
             mode,
+            &config,
             device_settings(&config).anisotropy,
             samples,
             resolution,
@@ -450,6 +445,7 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
     );
     engine.debug.hold = opts.debug_hold;
     engine.profile_log = opts.profile_log;
+    engine.ui.console.disabled = config.get("verbosity", "terminal") == Some("false");
     engine.benchmark = opts.profile_run.map(|(end, kmh)| {
         (
             end,

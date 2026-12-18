@@ -29,6 +29,7 @@ struct Images {
     // output UNORDERED_ACCESS, always restore these states.
 };
 struct Vendor {
+    uint32_t profile=3, model=0, rrModel=0, sharpness=0, multiplier=2, reflexMode=0;
     uint32_t lastPresents = 0; // zero means no SDK present count is available
     virtual ~Vendor() = default;
     // Mode 0 native TAA + FG, 1 DLSS quality, 2 DLAA, 3 FSR3 quality, 4 FSR native.

@@ -85,9 +85,18 @@ Quote the complete route and train arguments, including paths with spaces. Suppl
 - **Source builds after beta 3** include a [developer console and local MCP tools](docs/DEBUGGING_MCP.md) for inspecting pixels, lighting and frame timings.
 - Use `--require-hardware-gpu` to reject software adapters and `--gpu-validation` to request installed debug layers. Set `$env:OPENBVE_LOAD_LOG='1'` to echo F9 messages to stderr. Redact personal paths before sharing logs.
 
+## Options in source builds after beta 3
+
+The first three pages cover display and controls, image quality and shadows, and package paths and input devices. The fourth page, **Modern graphics, upscaling and RT**, brings together the backend, adapter, memory budget, temporal reconstruction, lighting and debugging. English, Traditional Chinese (Hong Kong and Taiwan) and Japanese are supported. The packaged beta 3 keeps its original menu.
+
+- **Display** uses the monitor work area on a new windowed installation and the desktop resolution for borderless fullscreen. A saved window size takes precedence. Select Automatic for both dimensions to restore automatic sizing.
+- **Quality** uses one `anisotropicFilteringLevel` in `[quality]`. The last valid value from 1 through 16 wins. Missing levels and the legacy zero value default to 16. The old maximum is removed when saving. The edge slider adjusts the automatic temporal mip bias. Cab glyphs keep the base level. Poster and signage residency depends on the page budget.
+- **Lighting** offers Classic, Enhanced, hybrid ray tracing and path tracing. The legacy glow filter can preserve the original sheets, attenuate them automatically, or suppress them. Capsule fitting affects elongated emitters. Baked highlights in route photographs remain visible.
+- **Input devices** lists DLLs in `InputDevicePlugins`. Config runs the selected plugin in a separate x86 worker built with the full OpenBveApi distribution. Only configure plugins you trust. The checkbox saves the enabled list. Live driving callbacks for these device plugins are pending. RailDriver calibration opens the Windows controller panel.
+
 ## Beta 3 graphics modes
 
-Select **Options → Quality → Graphics mode** or supply one of these switches when launching a route.
+In the beta 3 ZIP, select **Options → Quality → Graphics mode**. In newer source builds, use **Modern graphics, upscaling and RT → Lighting pipeline**. These switches are also available when launching a route.
 
 | Mode | Command | Effect |
 | --- | --- | --- |
@@ -135,7 +144,7 @@ The fetch script verifies pinned SHA-256 hashes. The build script puts the optio
 | `--ray-reconstruction` | `on` with native/DLAA or DLSS, or `off` |
 | `--frame-generation` | `off`, `dlss`, `fsr3` |
 
-Open **Options → Quality and shadows** to select DX12 reconstruction and frame generation when the optional DLLs are installed. Quality modes render the scene at about two-thirds of the output width and height. DLAA and FSR native AA keep the original resolution. The HUD is composited at display resolution. Frame generation requests one intermediate frame per rendered frame and requires a compatible GPU and driver. Use the same vendor for both options, or pair generation with native rendering. Settings are stored as `upscaler` and `frameGeneration` under `[quality]` in `Settings/options.cfg`. An explicit reconstruction or generation switch overrides the saved pair.
+Select DX12 reconstruction and frame generation in **Quality and shadows** in the beta 3 ZIP or **Modern graphics, upscaling and RT** in newer builds. Quality modes render the scene at about two-thirds of the output width and height. DLAA and FSR native AA keep the original resolution. The HUD is composited at display resolution. Frame generation defaults to 2× and requires a compatible GPU and driver. Rebuild the temporal bridge for model and quality presets, sharpness, Reflex and 3× or 4× DLSS generation on supported RTX 50-series hardware. Streamline checks the device limit. The current SDK leaves the legacy CNN family unavailable. Use the same vendor for both options, or pair generation with native rendering. Settings are stored as `upscaler` and `frameGeneration` under `[quality]` in `Settings/options.cfg`. An explicit reconstruction or generation switch overrides the saved pair.
 
 For a log in the settings folder, enable `frameLog = true` under `[quality]` and `maximized = true` under `[display]`. F10 and `Settings/frames.csv` measure application frames. Additional generated frames do not advance train physics. The CSV records client pixels, frame intervals, track position, speed and scenery waits. The `vendor_presents` column reports DLSS-G's present count per frame, or zero when unavailable. Save a copy before starting another drive.
 

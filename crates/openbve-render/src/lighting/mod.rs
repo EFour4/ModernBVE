@@ -326,6 +326,8 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             light_distance: self.light_distance,
             draws: scene.draws,
             rr: self.rr,
+            shadows: self.base.diagnostics.shadows.unwrap_or_default(),
+            raw: self.base.diagnostics.rays.is_some_and(|v| v.raw) && !self.rr,
             path_tracing: self.path_tracing,
             passes: &self.passes,
             composite: &self.composite,
@@ -357,6 +359,8 @@ type Trace<'a, B> = dyn Fn(&B, [u32; 3]) -> Result<()> + 'a;
 
 pub(crate) struct LightingPlan<'a, D: Device> {
     pub(crate) rr: bool,
+    shadows: crate::Shadows,
+    raw: bool,
     classic: bool,
     pub(crate) environment: Option<&'a Environment>,
     exposure: f32,
@@ -429,7 +433,7 @@ impl<D: Device> LightingPlan<'_, D> {
         };
         match self.passes {
             Passes::Raster { .. } => {
-                let cascades = fallback::prepare(camera, self.sun, self.resolution)?;
+                let cascades = fallback::prepare(camera, self.sun, self.resolution, self.shadows)?;
                 header[6] = allocate(words, cascades.len() as u32)?;
                 data.extend(cascades);
                 header[8] = self.resolution;
@@ -452,7 +456,10 @@ impl<D: Device> LightingPlan<'_, D> {
                     data.extend(pos.extend(p.radius).to_array().map(f32::to_bits));
                     data.extend(p.irradiance.extend(0.).to_array().map(f32::to_bits));
                 }
-                header[7] = allocate(words, 4 * self.resolution * self.resolution)?;
+                header[7] = allocate(
+                    words,
+                    u32::from(self.shadows.count.clamp(1, 4)) * self.resolution * self.resolution,
+                )?;
                 header[0] = allocate(words, n)?;
             }
             Passes::Inline { .. } => {
@@ -463,8 +470,18 @@ impl<D: Device> LightingPlan<'_, D> {
                 data[15] = allocate(words, n * 6)?;
                 header[17] = data[15];
                 header[11] = phase;
-                header[22] = u32::from(self.path_tracing);
-                if self.rr {
+                header[22] = u32::from(match data[base + 61] {
+                    2 => true,
+                    3 => self.path_tracing,
+                    1 => data[base + 63] > 1,
+                    _ => false,
+                });
+                data[base + 66] = allocate(words, n)?;
+                data[base + 67] = u32::from(self.raw);
+                if data[base + 61] == 1 {
+                    data[base + 62] = 1;
+                }
+                if self.rr || self.raw {
                     // Linear RGB and world-space glossy hit distance, four f32s.
                     // The native denoiser's two histories are unnecessary for RR.
                     header[18] = allocate(words, 4 * n)?;
@@ -505,12 +522,15 @@ impl<D: Device> LightingPlan<'_, D> {
                 light,
             } => {
                 let size = self.resolution.div_ceil(8);
-                encoder.dispatch(clear, buffer, [size, size, 4])?;
-                if draws > 0 {
+                let count = u32::from(self.shadows.count.clamp(1, 4));
+                if self.shadows.strength > 0. {
+                    encoder.dispatch(clear, buffer, [size, size, count])?;
+                }
+                if draws > 0 && self.shadows.strength > 0. {
                     encoder.dispatch(
                         shadows,
                         buffer,
-                        [draws.min(65535), 4, draws.div_ceil(65535)],
+                        [draws.min(65535), count, draws.div_ceil(65535)],
                     )?;
                 }
                 encoder.dispatch(light, buffer, groups)?;
@@ -528,7 +548,7 @@ impl<D: Device> LightingPlan<'_, D> {
                     encoder = device.create_encoder();
                 }
                 encoder.mark(openbve_rhi::profile::Pass::Resolve);
-                if self.rr {
+                if self.rr || self.raw {
                     encoder.dispatch(noisy, buffer, groups)?;
                 } else {
                     for pass in [temporal, first, second] {

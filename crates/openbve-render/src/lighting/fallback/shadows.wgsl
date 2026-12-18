@@ -77,7 +77,7 @@ fn shadows(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) 
     let center=(sun*vec4f(0.5*(low+high),1.)).xyz;
     let extent=0.5*(high-low);
     let radius=abs(sun[0].xyz)*extent.x+abs(sun[1].xyz)*extent.y+abs(sun[2].xyz)*extent.z;
-    if any(center+radius<vec3f(-0.0001)) || any(center-radius>vec3f(1.0001)) {return;}
+    if frame(73)!=0u && (any(center+radius<vec3f(-0.0001)) || any(center-radius>vec3f(1.0001))) {return;}
     let draw=bounds+12;
     let indices=frame(1)+load(draw+2);
     let vertices=frame(0);

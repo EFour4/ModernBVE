@@ -2,6 +2,10 @@
 // clamping so history cannot leave a trail outside the current silhouette.
 @group(0) @binding(0) var<storage,read_write> data:array<u32>;
 fn frame(i:u32)->u32 {return data[data[0]+i];}
+fn ycocg(v:vec3f)->vec3f{
+    return vec3f(dot(v,vec3f(0.25,0.5,0.25)),(v.r-v.b)*0.5,(2.*v.g-v.r-v.b)*0.25);
+}
+fn rgb(v:vec3f)->vec3f{return vec3f(v.x+v.y-v.z,v.x+v.z,v.x-v.y-v.z);}
 fn resolve_pixel(xy:vec2u,i:u32)->vec4f {
     let color=unpack4x8unorm(data[frame(4)+i]);
     if frame(11)==0 {return color;}
@@ -28,17 +32,26 @@ fn resolve_pixel(xy:vec2u,i:u32)->vec4f {
         total+=f.x*f.y;
     }
     if total<=0.00001 {return color;}
-    var lo=color;
-    var hi=color;
+    var lo=ycocg(color.rgb);
+    var hi=lo;
+    var mean=vec3f(0.);
+    var moment=mean;
     for(var y=-1;y<=1;y++){
         for(var x=-1;x<=1;x++){
             let q=clamp(vec2i(xy)+vec2i(x,y),vec2i(0),size-1);
-            let c=unpack4x8unorm(data[frame(4)+u32(q.y*size.x+q.x)]);
+            let c=ycocg(unpack4x8unorm(data[frame(4)+u32(q.y*size.x+q.x)]).rgb);
+            mean+=c/9.;
+            moment+=c*c/9.;
             lo=min(lo,c);
             hi=max(hi,c);
         }
     }
-    return mix(color,clamp(history/total,lo,hi),0.9*total);
+    let sigma=sqrt(max(moment-mean*mean,vec3f(0.)))+vec3f(0.003);
+    let radius=sigma*vec3f(1.6,1.25,1.25);
+    let old=ycocg(history.rgb/total);
+    let bounded=clamp(old,max(lo,mean-radius),min(hi,mean+radius));
+    let confidence=1.-smoothstep(0.08,0.35,abs(old.x-bounded.x));
+    return vec4f(mix(color.rgb,rgb(bounded),0.94*total*confidence),color.a);
 }
 @compute @workgroup_size(8,8)
 fn resolve(@builtin(global_invocation_id) id:vec3u){

@@ -95,7 +95,13 @@ fn exercise_mode<D: AccelerationDevice + PresentDevice>(
     renderer.set_shadow_resolution(64)?;
     let extent = [96, 54];
     let display = Graphics {
-        inspector: crate::scene::inspect::Inspector::new("enhanced", 8, 1, 64),
+        inspector: crate::scene::inspect::Inspector::new(
+            "enhanced",
+            &crate::Config::default(),
+            8,
+            1,
+            64,
+        ),
         presenter: None,
         #[cfg(windows)]
         progress: None,

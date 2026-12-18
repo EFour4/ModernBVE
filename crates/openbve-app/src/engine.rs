@@ -891,12 +891,20 @@ impl<'a> Engine<'a> {
             if matches!(
                 preview,
                 Some(
-                    "exterior" | "carriage" | "saloon" | "broadside" | "door-detail" | "return-cab"
+                    "exterior"
+                        | "carriage"
+                        | "stickers"
+                        | "saloon"
+                        | "broadside"
+                        | "door-detail"
+                        | "return-cab"
                 )
             ) && frame == n.min(2)
             {
                 self.input(Action::Camera(Camera::Exterior))?;
-                if let Some(side @ ("carriage" | "saloon" | "broadside" | "door-detail")) = preview
+                if let Some(
+                    side @ ("carriage" | "stickers" | "saloon" | "broadside" | "door-detail"),
+                ) = preview
                 {
                     self.capture_side(side)?;
                 }

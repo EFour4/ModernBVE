@@ -12,13 +12,13 @@ pub(super) const WGSL: &str = include_str!("fallback.wgsl");
 mod golden;
 
 // LibRender2/Shadows/CascadedShadowCaster.cs:15-23, FrustumUtils.cs:44-57.
-const MAX_DISTANCE: f64 = 400.;
+
 const DEPTH_MARGIN: f64 = 40.;
 // FrustumUtils.GetStableRadius applies the literal 785398 microradians.
 const MIN_FOV: f64 = 785_398. / 1_000_000.;
 
-fn split(near: f64, far: f64, i: u32) -> f64 {
-    let t = f64::from(i) / 4.;
+fn split(near: f64, far: f64, i: u32, count: u32) -> f64 {
+    let t = f64::from(i) / f64::from(count);
     let linear = near + (far - near) * t;
     if near <= 0. {
         return linear;
@@ -29,11 +29,17 @@ fn split(near: f64, far: f64, i: u32) -> f64 {
 
 /// Camera forward and perspective flag, then four column-major UVZ
 /// matrices with their forward split distances and normalized depth bias.
-pub(super) fn prepare(camera: Camera, sun: Vec3, resolution: u32) -> Result<Vec<u32>, RenderError> {
+pub(super) fn prepare(
+    camera: Camera,
+    sun: Vec3,
+    resolution: u32,
+    settings: crate::Shadows,
+) -> Result<Vec<u32>, RenderError> {
     use RenderError::Invalid;
     if !(16..=4096).contains(&resolution) {
         return Err(Invalid("shadow resolution"));
     }
+    let limit = f64::from(settings.reach.clamp(1., 10000.));
     let sun = sun
         .as_dvec3()
         .try_normalize()
@@ -52,13 +58,13 @@ pub(super) fn prepare(camera: Camera, sun: Vec3, resolution: u32) -> Result<Vec<
     // Solve z_ndc=(a*z+b)/(c*z+d) at both clip planes. The same
     // equations handle orthographic views and infinite reverse Z.
     let zero = if p.z_axis.z == 0. {
-        MAX_DISTANCE
+        limit
     } else {
         -p.w_axis.z / p.z_axis.z
     };
     let one = (p.w_axis.w - p.w_axis.z) / (p.z_axis.z - p.z_axis.w);
     let near = zero.min(one).max(0.);
-    let far = zero.max(one).min(MAX_DISTANCE);
+    let far = zero.max(one).min(limit);
     if !p.is_finite() || far <= near || p.x_axis.x == 0. || p.y_axis.y == 0. {
         return Err(Invalid("shadow projection"));
     }
@@ -70,8 +76,9 @@ pub(super) fn prepare(camera: Camera, sun: Vec3, resolution: u32) -> Result<Vec<
     let offset = camera.eye.orientation.side * (-p.w_axis.x / p.x_axis.x)
         + camera.eye.orientation.up * (-p.w_axis.y / p.y_axis.y);
     let mut start = 0.;
-    for i in 1..=4 {
-        let end = split(near, far, i);
+    let count = u32::from(settings.count.clamp(1, 4));
+    for i in 1..=count {
+        let end = split(near, far, i, count);
         let middle = (start + end) * 0.5;
         let center = forward * middle + offset;
         // FrustumUtils.GetStableRadius: use the far corner and a 45
@@ -138,9 +145,9 @@ mod tests {
             112.72925289048806,
             400.,
         ];
-        let words = prepare(camera(), Vec3::Y, 2048)?;
+        let words = prepare(camera(), Vec3::Y, 2048, Default::default())?;
         for (i, end) in expected.into_iter().enumerate() {
-            assert!((split(0.1, 400., i as u32 + 1) - end).abs() < 1e-10);
+            assert!((split(0.1, 400., i as u32 + 1, 4) - end).abs() < 1e-10);
             assert!((f32::from_bits(words[20 + 18 * i]) - end as f32).abs() < 1e-5);
             let corner = matrix(&words, i) * Vec4::new(end as f32, end as f32, end as f32, 1.);
             assert!(corner.cmpge(Vec4::ZERO).all() && corner.cmple(Vec4::ONE).all());
@@ -155,9 +162,9 @@ mod tests {
     fn distant_camera_motion_preserves_the_world_texel_grid() -> Result<(), RenderError> {
         let mut view = camera();
         view.eye.position.0.z = 150_000.;
-        let words = prepare(view, Vec3::Y, 1024)?;
+        let words = prepare(view, Vec3::Y, 1024, Default::default())?;
         view.eye.position.0.x += 0.001;
-        let moved = prepare(view, Vec3::Y, 1024)?;
+        let moved = prepare(view, Vec3::Y, 1024, Default::default())?;
         for i in 0..4 {
             let world = Vec4::new(0., 1., 12., 1.);
             let old = matrix(&words, i) * world;
@@ -171,15 +178,15 @@ mod tests {
     fn finite_far_clip_and_invalid_input() -> Result<(), RenderError> {
         let mut view = camera();
         view.projection = Mat4::from_cols(Vec4::X, Vec4::Y, Vec4::NEG_Z / 25., Vec4::W + Vec4::Z);
-        let words = prepare(view, Vec3::NEG_Y, 128)?;
+        let words = prepare(view, Vec3::NEG_Y, 128, Default::default())?;
         assert!((f32::from_bits(words[74]) - 25.).abs() < 1e-5);
         view.projection.w_axis.x = -100.;
-        let offset = prepare(view, Vec3::NEG_Y, 128)?;
+        let offset = prepare(view, Vec3::NEG_Y, 128, Default::default())?;
         let relative = Vec4::new(100., 0., 2., 1.);
         let uv = matrix(&offset, 0) * relative;
         assert!((uv.y - 0.5).abs() < 1. / 128.);
-        assert!(prepare(view, Vec3::ZERO, 128).is_err());
-        assert!(prepare(view, Vec3::Y, 0).is_err());
+        assert!(prepare(view, Vec3::ZERO, 128, Default::default()).is_err());
+        assert!(prepare(view, Vec3::Y, 0, Default::default()).is_err());
         Ok(())
     }
 }

@@ -46,6 +46,11 @@ impl Settings {
                     "rt" => "rt",
                     "pt" => "pt",
                     _ => bail!("expected classic, enhanced, rt or pt"),
+                };
+                if self.mode == "pt"
+                    && let Some(rays) = &mut self.render.rays
+                {
+                    rays.gi = 2;
                 }
             }
             "light.capsule_fit" => self.render.capsule_fit = on()?,
@@ -77,6 +82,7 @@ pub enum Query {
 }
 pub struct Inspector {
     pub settings: Settings,
+    pub near: f32,
     pub pending: Option<(Request, Query)>,
     pub extent: [u32; 2],
     pub dpi: f64,
@@ -86,12 +92,89 @@ pub struct Inspector {
     pub resolution: u32,
 }
 impl Inspector {
-    pub fn new(mode: &'static str, aniso: u8, samples: u32, resolution: u32) -> Self {
+    pub fn new(
+        mode: &'static str,
+        cfg: &crate::Config,
+        aniso: u8,
+        samples: u32,
+        resolution: u32,
+    ) -> Self {
+        let get = |k| cfg.get("quality", k).unwrap_or_default();
+        let n = |k, default, max| get(k).parse::<u8>().unwrap_or(default).clamp(1, max);
+        let f = |k, default: f32| {
+            get(k)
+                .parse::<f32>()
+                .ok()
+                .filter(|x| x.is_finite())
+                .unwrap_or(default)
+        };
+        let rays = openbve_render::RaySettings {
+            sun: get("rtSun") != "false",
+            layers: n("cutoutLayers", 48, 128),
+            ao: match get("rtao") {
+                "off" => 0,
+                "medium" => 2,
+                "high" => 4,
+                _ => 1,
+            },
+            gi: match get("rtgi") {
+                "off" => 0,
+                "multi" => 2,
+                "one" => 1,
+                _ => {
+                    if mode == "pt" {
+                        2
+                    } else {
+                        1
+                    }
+                }
+            },
+            bounces: n("giBounces", 3, 4),
+            samples: n("spp", 1, 4),
+            reach: f("giDistance", 3200.).clamp(1., 10000.),
+            reflection: match get("reflections") {
+                "off" => 0.,
+                "all" => 1.01,
+                _ => f("roughness", 0.45).clamp(0., 1.),
+            },
+            raw: get("denoiser") == "raw",
+        };
         Self {
+            near: f("nearclipscenery", f("nearclipbase", 0.15)).clamp(0.01, 5.),
             settings: Settings {
                 mode,
                 render: Diagnostics {
                     native_anisotropy: aniso,
+                    rays: Some(rays),
+                    shadows: Some(openbve_render::Shadows {
+                        count: n("shadowcascades", 4, 4),
+                        reach: match get("shadowdrawdistance") {
+                            "Near" => 150.,
+                            "Far" => 500.,
+                            "VeryFar" => 800.,
+                            "ViewingDistance" => f("viewingDistance", 600.).clamp(200., 3200.),
+                            _ => 300.,
+                        },
+                        strength: if get("shadowresolution") == "Off" {
+                            0.
+                        } else {
+                            f("shadowstrength", 0.7).clamp(0., 1.)
+                        },
+                        bias: f("shadowbias", 0.000005).clamp(0., 0.01),
+                        normal: f("shadownormalbias", 0.8).clamp(0., 5.),
+                        filter: if get("shadowsmooth") == "false" {
+                            0.
+                        } else {
+                            f("shadowfilterradius", 1.5).clamp(0., 5.)
+                        },
+                        cull: get("shadowfiltercascades") == "true",
+                    }),
+                    cab_near: f("nearclipcab", 0.).clamp(0., 1.),
+                    disable_taa: get("upscaler") == "off",
+                    mip_bias: (f("transparencyMode", 1.).clamp(0., 2.) - 1.) * 0.5,
+                    capsule_fit: get("capsuleFit") != "false",
+                    legacy_glow_fix: get("legacyGlow") != "preserve",
+                    suppress_glow: get("legacyGlow") == "suppress",
                     ..Default::default()
                 },
                 bc7: false,
@@ -139,6 +222,9 @@ impl Inspector {
                 }
                 _ => {}
             }
+        }
+        if !d.disable_taa || temporal.reconstruction != openbve_rhi::Reconstruction::Native {
+            d.mip_bias += (camera.extent[0] as f32 / extent[0].max(1) as f32).log2() - 0.5;
         }
         d
     }
@@ -236,7 +322,7 @@ impl<D: AccelerationDevice> Snapshot<'_, D> {
         selected.into_iter().take(limit).map(|(distance,l)|{
             let source=self.draws.get(l.draw).and_then(|d|self.assets.sources.get(&d.meshlet.first_index));
             json!({"distance":distance,"draw":l.draw,"source":source.map(|s|s.as_ref()),"world":l.center.to_array(),
-                "bounds":l.bounds.map(|p|p.to_array()),"type":if self.settings.capsule_fit{"capsule"}else{"point"},
+                "bounds":l.bounds.map(|p|p.to_array()),"type":if self.settings.capsule_fit && l.half_axis.length_squared()>0.{"capsule"}else{"point"},
                 "half_axis":l.half_axis.to_array(),"radius":l.radius,"texture":self.draws.get(l.draw).and_then(|d|d.material?.day).and_then(|id|self.assets.paths.get(&id.0)),"intensity_rgb":(l.intensity*7.).to_array()})
         }).collect()
     }
@@ -305,7 +391,7 @@ impl<D: AccelerationDevice> Snapshot<'_, D> {
 }
 #[test]
 fn cvars_validate_before_replacing_live_state() {
-    let initial = Inspector::new("classic", 8, 1, 512).settings;
+    let initial = Inspector::new("classic", &crate::Config::default(), 8, 1, 512).settings;
     for (name, value) in [
         ("r.anisotropy", "0"),
         ("r.anisotropy", "17"),

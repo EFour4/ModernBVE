@@ -124,6 +124,11 @@ enum Hit {
     Edit(EditAction),
     Setting(usize),
     OptionsTab(usize),
+    Adjust(usize, i32),
+    Slide(usize, i32, i32),
+    Plugin(usize),
+    EnablePlugin,
+    ConfigPlugin,
     Choice(usize),
 }
 struct Widgets {
@@ -263,6 +268,9 @@ pub struct Form {
     review: Vec<Vec<String>>,
     review_scroll: usize,
     fields: Vec<Setting>,
+    devices: pages::Devices,
+    slider: Option<(usize, i32, i32)>,
+    number: Option<(usize, String)>,
     options_tab: usize,
     popup: Option<Hit>,
     status: String,
@@ -270,7 +278,25 @@ pub struct Form {
 
 impl Form {
     pub fn new(options: Options, controls: Controls) -> Result<Self> {
-        let fields = pages::fields();
+        let fields = pages::fields()?;
+        let mut options = options;
+        options.canonical_filtering()?;
+        for (old, new) in [
+            ("dlaa", "dlss4"),
+            ("dlaa-rr", "dlss4"),
+            ("dlss-rr", "dlss4"),
+            ("fsr3-native", "fsr3"),
+        ] {
+            if options.get("quality", "upscaler") == Some(old) {
+                options.set("quality", "upscaler", new)?;
+                if old != "dlss-rr" {
+                    options.set("quality", "profile", "nativeAA")?;
+                }
+                if old.ends_with("-rr") {
+                    options.set("quality", "rayReconstruction", "true")?;
+                }
+            }
+        }
         let code = options.get("language", "code").unwrap_or("en-US");
         let lang = pages::language(code).or_else(|_| pages::language("en-US"))?;
         let review = fs::read_to_string(settings().join("review.tsv"))
@@ -305,6 +331,9 @@ impl Form {
             review_scroll: 0,
             editor: Editor::default(),
             fields,
+            devices: pages::Devices::discover(),
+            slider: None,
+            number: None,
             options_tab: 0,
             popup: None,
             status: String::new(),
@@ -404,8 +433,12 @@ impl Form {
             self.pan[1] += (y - self.widgets.pointer[1]) as f32;
         }
         self.widgets.pointer = [x, y];
+        if let Some((i, start, w)) = self.slider {
+            self.slide(i, start, w);
+        }
     }
     pub fn release(&mut self) {
+        self.slider = None;
         self.editor.release();
         self.dragging = false;
     }
@@ -417,6 +450,7 @@ impl Form {
         }
     }
     fn activate(&mut self, double: bool) -> Result<()> {
+        self.finish_number();
         let hit = self.widgets.hovered();
         if self.about {
             if hit == Some(Hit::DismissAbout) {
@@ -457,7 +491,16 @@ impl Form {
                 self.popup = None;
             }
             Hit::Start => self.launch()?,
-            Hit::Mode | Hit::Browser(_, 2) | Hit::Setting(_) => self.popup = Some(hit),
+            Hit::Mode | Hit::Browser(_, 2) => self.popup = Some(hit),
+            Hit::Setting(i) => self.option_hit(i)?,
+            Hit::Adjust(i, d) => self.setting_input(i, d)?,
+            Hit::Slide(i, start, w) => {
+                self.slider = Some((i, start, w));
+                self.slide(i, start, w);
+            }
+            Hit::Plugin(i) => self.devices.selected = Some(i),
+            Hit::EnablePlugin => self.devices.toggle(&mut self.options)?,
+            Hit::ConfigPlugin => self.devices.config()?,
             Hit::Encoding(i, n) => {
                 self.popup = Some(Hit::Browser(i, 2));
                 self.choose(n)?;
@@ -551,6 +594,18 @@ impl Form {
                     .min(self.review.len().saturating_sub(2))
             }
             2 => self.editor.scroll(-3 * delta, self.controls.bindings.len()),
+            3 if self.options_tab == 2 => {
+                self.devices.scroll = self
+                    .devices
+                    .scroll
+                    .saturating_add_signed(-delta as isize)
+                    .min(self.devices.count())
+            }
+            3 => {
+                if let Err(e) = self.option_wheel(delta) {
+                    self.status = e.to_string();
+                }
+            }
             _ => {}
         }
     }
@@ -559,6 +614,9 @@ impl Form {
             if matches!(code, KeyCode::Escape | KeyCode::Enter | KeyCode::Space) {
                 self.about = false;
             }
+            return;
+        }
+        if self.page == 3 && self.edit_number(code, text) {
             return;
         }
         if self.page == 0 && self.popup.is_none() && self.browser_key(code, text, modifiers) {

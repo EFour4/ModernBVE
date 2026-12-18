@@ -365,6 +365,7 @@ pub fn run<D: PresentDevice>(
     if let Some(e) = launcher.error {
         return Err(e);
     }
+    launcher.form.finish_number();
     launcher
         .form
         .options
@@ -384,10 +385,17 @@ pub fn preview<D: Device>(
     path: &Path,
 ) -> Result<()> {
     let mut options = ui::options()?;
-    options.set("language", "code", "zh-HK")?;
+    let lang = if kind.starts_with("options") {
+        std::env::var("MODERNBVE_PREVIEW_LANGUAGE").unwrap_or_else(|_| "zh-HK".into())
+    } else {
+        "zh-HK".into()
+    };
+    options.set("language", "code", &lang)?;
     let mut form = Form::new(options, ui::controls()?)?;
     form.graphics = format!("{backend:?} · {}", device.adapter_info().name);
-    if matches!(kind, "controls" | "about") {
+    if let Some(tab) = kind.strip_prefix("options") {
+        form.options_preview(tab.parse::<usize>()? - 1);
+    } else if matches!(kind, "controls" | "about") {
         form.customize();
         form.key(winit::keyboard::KeyCode::Home, "", 0);
         form.about = kind == "about";
@@ -399,7 +407,11 @@ pub fn preview<D: Device>(
         )?;
     }
     let mut screen = Screen::new()?;
-    let size = [1200, 800];
+    let size = if kind.starts_with("options") {
+        [859, 661]
+    } else {
+        [1200, 800]
+    };
     screen.ui.begin(size);
     form.draw(&mut screen.ui, size[0] as i32, size[1] as i32)?;
     let data = screen.upload(device)?;

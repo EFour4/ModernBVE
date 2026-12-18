@@ -16,21 +16,23 @@ fn cascade_visibility(p:vec3f,n:vec3f,i:u32)->f32 {
         let cosine=dot(n,sun());
         let towards=select(n,-n,cosine<0.);
         let slope=1.-saturate(abs(cosine));
-        let lift=min(0.012,0.24*pitch/inv_range)*slope;
+        let lift=min(0.012,0.3*bitcast<f32>(frame(71))*pitch/inv_range)*slope;
         let uvz=(transform*vec4f(p+towards*lift,1.)).xyz;
         if any(uvz<vec3f(0.)) || any(uvz>vec3f(1.)) { return 1.; }
         let gradient=-pitch*vec2f(dot(towards,normalize(axes[0].xyz)),
             dot(towards,normalize(axes[1].xyz)))/max(0.02,abs(cosine));
-        let bias=0.00225*inv_range+pitch*(0.012+0.055*slope);
+        let bias=bitcast<f32>(frame(70))+0.00225*inv_range+pitch*(0.012+0.055*slope);
         // Weight each comparison by sub-texel position. Equal taps jump
         // by 25% whenever the camera crosses a texel on a shadow edge.
         let texel=uvz.xy*f32(res)-0.5;
         let lower=vec2i(floor(texel));
-        let fraction=fract(texel);
+        let radius=bitcast<f32>(frame(72));
+        let fraction=select(step(vec2f(0.5),fract(texel)),fract(texel),radius>0.);
+        let stride=max(1,i32(round(radius/1.5)));
         var visibility=0.;
         for(var j=0u;j<4;j++){
             let offset=vec2i(i32(j%2),i32(j/2));
-            let xy=lower+offset;
+            let xy=lower+offset*stride;
             let w=select(1.-fraction,fraction,offset!=vec2i(0));
             let weight=w.x*w.y;
             if any(xy<vec2i(0)) || any(xy>=vec2i(i32(res))) {
@@ -39,7 +41,7 @@ fn cascade_visibility(p:vec3f,n:vec3f,i:u32)->f32 {
             }
             let index=(i*res+u32(xy.y))*res+u32(xy.x);
             let z=bitcast<f32>(data[light(7)+index]);
-            let plane=dot(gradient,vec2f(offset)-fraction);
+            let plane=dot(gradient,vec2f(offset*stride)-fraction);
             if uvz.z+plane+bias>=z { visibility+=weight; }
         }
         return visibility;
@@ -48,14 +50,15 @@ fn cascade_visibility(p:vec3f,n:vec3f,i:u32)->f32 {
 // A short transition at each forward split prevents a hard change in
 // texel footprint as the viewer moves. Fade the last cascade into sunlight.
 fn shadow_visibility(p:vec3f,n:vec3f)->f32 {
+    if frame(69)==0u {return 1.;}
     let depth=dot(p,view_axis());
-    for(var i=0u;i<4u;i++) {
+    for(var i=0u;i<frame(68);i++) {
         let end=bitcast<f32>(data[light(6)+4+18*i+16]);
         if depth>end {continue;}
         let visibility=cascade_visibility(p,n,i);
         if depth<0.94*end {return visibility;}
         var next=1.;
-        if i<3u {next=cascade_visibility(p,n,i+1u);}
+        if i+1u<frame(68) {next=cascade_visibility(p,n,i+1u);}
         return mix(visibility,next,smoothstep(0.94*end,end,depth));
     }
     return 1.;
@@ -183,7 +186,7 @@ fn fallback(@builtin(global_invocation_id) id:vec3u){
     }
     let p=position(pixel);
     let n=normal(pixel);
-    let visibility=shadow_visibility(p,face_normal(pixel));
+    let visibility=mix(1.,shadow_visibility(p,face_normal(pixel)),bitcast<f32>(frame(69)));
     let direct=visibility*saturate(dot(n,sun()));
     if light(23)==1u {
         data[light(0)+pixel]=pack4x8unorm(vec4f(base.rgb*diffuse_light(1.,direct,vec3f(0.)),base.a));

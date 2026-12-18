@@ -4,10 +4,23 @@ cbuffer RayBindings : register(b1) { uint tlasIndex; };
 // Identical frame layout and level-zero alpha test to trace.wgsl.
 uint word(uint i) { return data.Load(4*i); }
 uint frame(uint slot) { return word(word(0)+slot); }
-float alpha(uint mask, float2 uv) {
+float alpha(uint mask, float2 uv,bool filtered) {
     if (!mask) return 1;
     uint i=frame(19)+mask-1;
     uint2 size=data.Load2(4*i);
+    if(filtered) {
+        float2 texel=uv*size-0.5;
+        float2 f=frac(texel);
+        float coverage=0.;
+        [unroll] for(uint j=0;j<4;j++){
+            int2 o=int2(j&1,j>>1);
+            uint2 q=clamp(int2(floor(texel))+o,0,int2(size)-1);
+            uint p=q.y*size.x+q.x;
+            float2 w=lerp(1.-f,f,float2(o));
+            coverage+=w.x*w.y*float((word(i+2+p/32)>>(p%32))&1);
+        }
+        return coverage;
+    }
     uint2 xy=min(uint2(uv*size),size-1);
     uint p=xy.y*size.x+xy.x;
     return float((word(i+2+p/32)>>(p%32))&1);
@@ -16,7 +29,7 @@ float3 uva(uint v) {
     uint i=frame(0)+9*v;
     return float3(asfloat(data.Load2(4*(i+6))),float(word(i+8)>>24)/255.);
 }
-bool covered(uint id,uint primitive,float2 bary) {
+bool covered(uint id,uint primitive,float2 bary,bool filtered) {
     if (id>=word(3) || word(0)==0) return false;
     uint i=frame(1)+word(48+17*id+14)+3*primitive;
     float3 t=uva(word(i))*(1.-bary.x-bary.y)+uva(word(i+1))*bary.x+uva(word(i+2))*bary.y;
@@ -24,10 +37,10 @@ bool covered(uint id,uint primitive,float2 bary) {
     float2 shifted=t.xy+asfloat(data.Load2(4*(m+3)));
     float2 uv=float2((flags&1)?frac(shifted.x):saturate(shifted.x),
                      (flags&2)?frac(shifted.y):saturate(shifted.y));
-    float mask=alpha(word(m+8),uv);
+    float mask=alpha(word(m+8),uv,filtered);
     if (word(m+1)!=0) {
         float blend=asfloat(word(m+5));
-        float night=alpha(word(m+9),uv)*blend;
+        float night=alpha(word(m+9),uv,filtered)*blend;
         mask=mask*((flags&16)?1.-blend:1.-night)+night;
     }
     return t.z*(float(word(frame(2)+5*id+3)>>24)/255.)*mask>0.5;
@@ -43,11 +56,14 @@ uint4 trace(RaytracingAccelerationStructure scene, float4 a, float4 b, uint flag
         RayQuery<RAY_FLAG_NONE> query;
         query.TraceRayInline(scene, flags, 255, ray);
         // No traversal-order-dependent budget for rejected alpha texels.
+        uint remaining=0;
+        if(word(14)==0x80000004u && flags==RAY_FLAG_ACCEPT_FIRST_HIT_AND_END_SEARCH) remaining=frame(59);
         while (query.Proceed()) {
             if (query.CandidateType()==CANDIDATE_NON_OPAQUE_TRIANGLE &&
-                covered(query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics())) {
+                covered(query.CandidateInstanceID(),query.CandidatePrimitiveIndex(),query.CandidateTriangleBarycentrics(),remaining>0)) {
                 query.CommitNonOpaqueTriangleHit();
             }
+            remaining-=min(remaining,1u);
         }
         if (query.CommittedStatus() == COMMITTED_TRIANGLE_HIT) {
             uint2 bary=uint2(saturate(query.CommittedTriangleBarycentrics())*65535.+0.5);
@@ -108,8 +124,8 @@ float3 diffusePath(RaytracingAccelerationStructure scene,float3 p,float3 d,float
     float3 sky=ambient?rgb(ambient):float3(0.5,0.6,0.75);
     float3 sunlight=ambient?rgb(word(light+21)):float3(0.75,0.75,0.75);
     float3 throughput=1., radiance=0.;
-    [loop] for(uint j=0;j<3;j++) {
-        uint4 h=trace(scene,float4(p,0.0001),float4(d,asfloat(word(light+39))),RAY_FLAG_NONE);
+    [loop] for(uint j=0;j<frame(62);j++) {
+        uint4 h=trace(scene,float4(p,0.0001),float4(d,min(asfloat(word(light+39)),asfloat(frame(64)))),RAY_FLAG_NONE);
         if(h.x>=word(3)) {
             radiance+=throughput*pow(sky,2.2);
             break;
@@ -141,7 +157,7 @@ void lighting(RaytracingAccelerationStructure scene,uint pixel,uint dst) {
     // The sky and fully emissive pixels have no diffuse response. Keep
     // tracing black glossy surfaces, which can still reflect their surroundings.
     float rough=asfloat(word(g+7));
-    if ((word(frame(4)+pixel)&0xffffffu)==0 && rough>=0.45) return;
+    if ((word(frame(4)+pixel)&0xffffffu)==0 && rough>=asfloat(frame(65))) return;
     bool path=word(light+22)!=0;
     uint seed=(pixel*16+word(light+11))*(path?18:6);
     float3 pos=load3f(g), n=load3f(g+4), sun=load3f(light+2);
@@ -151,7 +167,7 @@ void lighting(RaytracingAccelerationStructure scene,uint pixel,uint dst) {
     float scale=min(0.002,0.000004*length(pos));
     float3 p=pos+(dot(face,n)<0.?-face:face)*(0.00225+scale);
     uint center=miss, soft=miss;
-    if (dot(n,sun)>0.) {
+    if (frame(58) && dot(n,sun)>0.) {
         float cosine=dot(face,sun);
         float grazing=1.-saturate(abs(cosine));
         float3 origin=pos+(cosine<0.?-face:face)*(0.00225+scale+0.00075*grazing);
@@ -162,10 +178,22 @@ void lighting(RaytracingAccelerationStructure scene,uint pixel,uint dst) {
     data.Store2(dst,uint2(center,soft));
     float3 xy=disk(n,seed+2);
     float3 d=xy+n*sqrt(max(0.,1.-dot(xy,xy)));
+    float occlusion=0.;
+    uint rays=frame(60), samples=0;
     if(path) {
-        data.Store3(dst+8,asuint(diffusePath(scene,p,d,sun,seed,light)));
+        float3 sum=0.;
+        [loop] for(uint j=0;j<frame(63);j++){
+            uint k=seed+j*73;
+            float3 q=disk(n,k+2);
+            sum+=diffusePath(scene,p,q+n*sqrt(max(0.,1.-dot(q,q))),sun,k,light);
+        }
+        data.Store3(dst+8,asuint(sum/float(frame(63))));
     } else {
-        uint4 hit=trace(scene,float4(p,0.0001),float4(d,asfloat(word(light+39))),RAY_FLAG_NONE);
+        uint4 hit=trace(scene,float4(p,0.0001),float4(d,min(asfloat(word(light+39)),asfloat(frame(64)))),RAY_FLAG_NONE);
+        if(rays) {
+            samples=1;
+            if(hit.x!=miss) occlusion=1.-smoothstep(0.,2.,asfloat(hit.y));
+        }
         float lit=0.;
         if (hit.x < word(3)) {
             float3 normal=hitNormal(hit.x,hit.z,d);
@@ -178,8 +206,14 @@ void lighting(RaytracingAccelerationStructure scene,uint pixel,uint dst) {
         }
         data.Store3(dst+8,uint3(reflected(hit),hit.y,asuint(lit)));
     }
+    [loop] for(uint j=samples;j<rays;j++){
+        float3 q=disk(n,seed+37+j*17);
+        uint4 h=trace(scene,float4(p,0.0001),float4(q+n*sqrt(max(0.,1.-dot(q,q))),2.),RAY_FLAG_NONE);
+        if(h.x!=miss) occlusion+=1.-smoothstep(0.,2.,asfloat(h.y));
+    }
+    data.Store((frame(66)+pixel)*4,asuint(1.-occlusion/float(max(rays,1u))));
     uint glossy=miss, distanceBits=0;
-    if (rough<0.45) {
+    if (rough<asfloat(frame(65))) {
         float3 r=reflect(normalize(pos),n);
         float3 lobe=normalize(r+rough*rough*disk(r,seed+4));
         if (dot(lobe,n)>0.) {

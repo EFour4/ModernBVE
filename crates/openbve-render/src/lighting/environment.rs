@@ -102,7 +102,7 @@ impl Environment {
                     .as_vec3();
             let sphere = openbve_math::BoundingSphere {
                 center: pos.into(),
-                radius: RADIUS,
+                radius: RADIUS + extent.max_element() * 0.5,
             };
             if frustum.classify_sphere(sphere) == openbve_math::Classification::Outside {
                 continue;
@@ -136,6 +136,14 @@ impl Environment {
                 rot.y_axis * half.y
             } else {
                 rot.z_axis * half.z
+            };
+            // A billboard, square light box or point lamp has no strip axis.
+            let mut dimensions = extent.to_array();
+            dimensions.sort_by(f32::total_cmp);
+            let axis = if dimensions[2] >= 0.4 && dimensions[2] >= 2. * dimensions[1] {
+                axis
+            } else {
+                Vec3::ZERO
             };
             lamps.push(LocalLight {
                 draw: i,

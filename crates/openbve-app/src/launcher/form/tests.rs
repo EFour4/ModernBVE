@@ -138,7 +138,7 @@ fn scaled_display_menu_accepts_physical_clicks_and_keeps_legacy_factor() -> Resu
     let mut form = Form::new(Options::default(), Controls::default())?;
     let mut ui = Ui::new()?;
     form.page = 3;
-    form.options_tab = 1;
+    form.options_tab = 3;
     let draw = |form: &mut Form, ui: &mut Ui| {
         ui.begin([1289, 992]);
         ui.scale = ScaleChoice::Windows.resolve(1.5);
@@ -201,62 +201,98 @@ fn temporal_choices_select_dx12_and_clear_incompatible_modes() -> Result<()> {
     assert_eq!(form.options.get("quality", "upscaler"), Some("dlss4"));
     choose(&mut form, "frameGeneration", 2)?;
     assert_eq!(form.options.get("quality", "upscaler"), Some("native"));
-    choose(&mut form, "Ray Tracing", 2)?;
-    choose(&mut form, "upscaler", 6)?;
+    choose(&mut form, "denoiser", 2)?;
+    assert_eq!(
+        form.options.get("quality", "rayReconstruction"),
+        Some("true")
+    );
     assert_eq!(form.options.get("quality", "Ray Tracing"), Some("On"));
     assert_eq!(form.options.get("quality", "frameGeneration"), Some("off"));
-    choose(&mut form, "Ray Tracing", 3)?;
-    assert_eq!(form.options.get("quality", "upscaler"), Some("dlaa-rr"));
-    choose(&mut form, "Ray Tracing", 2)?;
-    assert_eq!(form.options.get("quality", "upscaler"), Some("dlaa"));
+    choose(&mut form, "Graphics Mode", 4)?;
+    assert_eq!(form.options.get("quality", "Ray Tracing"), Some("Path"));
+    choose(&mut form, "Graphics Mode", 2)?;
+    assert_eq!(
+        form.options.get("quality", "rayReconstruction"),
+        Some("false")
+    );
     choose(&mut form, "Graphics Backend", 0)?;
     assert_eq!(form.options.get("quality", "frameGeneration"), Some("off"));
     Ok(())
 }
 
 #[test]
-fn options_tabs_expose_each_scalar_from_reference_serializer() -> Result<()> {
-    let mut form = Form::new(Options::default(), Controls::default())?;
+fn options_pages_round_trip_each_control_and_preserve_unrelated_scalars() -> Result<()> {
     let mut ui = Ui::new()?;
-    let mut visible = std::collections::BTreeSet::new();
-    form.page = 3;
-    for tab in 0..4 {
-        form.options_tab = tab;
-        ui.begin([859, 661]);
-        form.draw(&mut ui, 859, 661)?;
-        for &(r, hit) in &form.widgets.hits {
-            if let Hit::Setting(i) = hit {
-                assert!(r[1] + r[3] < 629, "clipped field {i}");
-                visible.insert(i);
+    let temp = tempfile::tempdir()?;
+    let path = temp.path().join("options.cfg");
+    let mut form = Form::new(
+        Options::parse(
+            "[quality]\nanisotropicFilteringMaximum=8\nanisotropicFilteringLevel=12\nanisotropicFilteringLevel=8\n[display]\nforwardsCompatibleContext=true\ncustom=retained\n",
+        ),
+        Controls::default(),
+    )?;
+    assert_eq!(
+        form.options.get("quality", "anisotropicFilteringLevel"),
+        Some("8")
+    );
+    assert_eq!(
+        form.options
+            .as_str()
+            .matches("anisotropicFiltering")
+            .count(),
+        1
+    );
+    for code in ["en-US", "zh-HK", "zh-TW", "ja-JP"] {
+        form.lang = pages::language(code)?;
+        for tab in 0..4 {
+            form.options_preview(tab);
+            ui.begin([859, 661]);
+            form.draw(&mut ui, 859, 661)?;
+            for &(r, _) in &form.widgets.hits {
+                assert!(
+                    r[0] >= 0 && r[0] + r[2] <= 859 && r[1] + r[3] <= 661,
+                    "overflow {r:?}"
+                );
             }
         }
     }
-    assert_eq!(visible.len(), form.fields.len());
-    let mut settings = Options::default();
-    for index in visible {
-        form.popup = Some(Hit::Setting(index));
-        form.choose(0)?;
-    }
-    let src = fs::read_to_string(asset().join("../source/OpenBVE/System/Options.cs"))?;
-    let mut section = "";
-    for row in src
-        .lines()
-        .filter_map(|s| s.trim().strip_prefix("Builder.AppendLine(\""))
-    {
-        if let Some(header) = row.strip_prefix('[').and_then(|t| t.split_once(']')) {
-            section = header.0;
+    for index in 0..form.fields.len() {
+        let field = &form.fields[index];
+        let (section, key) = (field.section, field.key);
+        if section == "action" {
+            continue;
         }
-        if let Some((key, _)) = row.split_once(" = \"")
-            && section != "folders"
-        {
-            let val = form
-                .options
-                .get(section, key)
-                .with_context(|| format!("missing [{section}] {key}"))?;
-            settings.set(section, key, val)?;
-            assert_eq!(settings.get(section, key), Some(val));
+        for value in field.test_values() {
+            form.select_setting(index, &value)?;
+            form.options.save(&path)?;
+            let saved = Options::read(&path)?;
+            let expected = match (key, value.as_str()) {
+                ("Graphics Mode", "Path Traced") => "Ray Traced",
+                ("hudSize", _) => {
+                    assert!(saved.get("interface", "folder").is_some());
+                    continue;
+                }
+                ("uiscalefactor", _) => {
+                    assert_eq!(saved.get(section, "uiScalePercent"), Some(value.as_str()));
+                    continue;
+                }
+                _ => value.as_str(),
+            };
+            assert_eq!(saved.get(section, key), Some(expected), "{section}.{key}");
+            assert_eq!(saved.get("display", "custom"), Some("retained"));
+            assert_eq!(
+                saved.get("display", "forwardsCompatibleContext"),
+                Some("true")
+            );
         }
     }
+    form.options.toggle_input_plugin("Station.dll")?;
+    assert_eq!(
+        form.options.recent("enableInputDevicePlugins"),
+        [PathBuf::from("Station.dll")]
+    );
+    form.options.toggle_input_plugin("Station.dll")?;
+    assert!(form.options.recent("enableInputDevicePlugins").is_empty());
     Ok(())
 }
 
@@ -345,13 +381,16 @@ fn modes_encodings_and_adapter_map_to_classic_sections() -> Result<()> {
         draw(&mut f, &mut ui)?;
     }
     f.page = 3;
+    f.options_tab = 3;
     draw(&mut f, &mut ui)?;
     // Hit-test the display backend with the minimum client dimensions.
     let position = f
         .widgets
         .hits
         .iter()
-        .find_map(|(r, h)| (*h == Hit::Setting(7)).then_some(*r))
+        .find_map(|(r, h)| {
+            matches!(h, Hit::Setting(i) if f.fields[*i].key=="Graphics Backend").then_some(*r)
+        })
         .context("missing backend field")?;
     f.click(position[0] + 1, position[1] + 1, false);
     draw(&mut f, &mut ui)?;

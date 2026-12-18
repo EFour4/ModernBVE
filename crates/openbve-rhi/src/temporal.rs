@@ -23,7 +23,18 @@ pub enum Generation {
     Fsr3,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TemporalTuning {
+    /// DLSSMode values. Zero uses Quality. Native uses a distinct Reconstruction.
+    pub profile: u8,
+    pub preset: u8,
+    pub rr_preset: u8,
+    pub sharpness: u8,
+    pub multiplier: u8,
+    pub reflex: u8,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct TemporalOptions {
+    pub tuning: TemporalTuning,
     pub reconstruction: Reconstruction,
     pub generation: Generation,
 }
@@ -66,10 +77,11 @@ impl TemporalOptions {
         Ok(Self {
             reconstruction,
             generation,
+            tuning: TemporalTuning::default(),
         })
     }
     pub fn enabled(self) -> bool {
-        self != Self::default()
+        self.reconstruction != Reconstruction::Native || self.generation != Generation::Off
     }
     pub fn ray_reconstruction(self) -> bool {
         matches!(
@@ -80,7 +92,14 @@ impl TemporalOptions {
     pub fn render_extent(self, output: [u32; 2]) -> [u32; 2] {
         match self.reconstruction {
             Reconstruction::Dlss | Reconstruction::DlssRR | Reconstruction::Fsr3 => {
-                output.map(|n| ((u64::from(n) * 2 + 1) / 3).max(1) as u32)
+                let (numerator, divisor) = match self.tuning.profile {
+                    1 => (1, 2),
+                    2 => (10, 17),
+                    4 => (1, 3),
+                    5 => (10, 13),
+                    _ => (2, 3),
+                };
+                output.map(|n| ((u64::from(n) * numerator + divisor / 2) / divisor).max(1) as u32)
             }
             _ => output,
         }

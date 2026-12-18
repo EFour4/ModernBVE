@@ -642,6 +642,63 @@ impl Assets {
         pinned.dedup();
         pinned
     }
+    /// Prioritize fine print only on the current train and loaded station page.
+    /// The resident allocator can drop this tier before it drops cab instruments.
+    pub fn detail_images(&self) -> Vec<ImageId> {
+        let mut ids = Vec::new();
+        for (key, id) in &self.textures.ids {
+            let Some(id) = id else { continue };
+            let path = key.path.to_lowercase().replace('\\', "/");
+            let name = path.rsplit('/').next().unwrap_or_default();
+            let train = path.contains("/train/")
+                || path.contains("/exterior/")
+                || path.contains("/interior/");
+            let print = [
+                "door", "sign", "poster", "sticker", "decal", "advert", "warning", "notice",
+                "label", "display", "drm", "月台", "廣告", "標誌",
+            ]
+            .iter()
+            .any(|s| name.contains(s));
+            // Numbered stickers often share a folder with the door bar or map.
+            // Keep their base level without pinning distant apartment windows.
+            let panel = path.contains("/bar/")
+                && self
+                    .textures
+                    .images
+                    .get(id.0)
+                    .is_some_and(|im| im.width.max(im.height) <= 4096);
+            let station = path.contains("/station/") || path.contains("/platform/");
+            if print
+                || ((station || train) && ["map", "route", "exit"].iter().any(|s| name.contains(s)))
+                || (train
+                    && (panel
+                        || name.contains("window")
+                        || key.key.is_some()
+                        || key.mask.is_some()
+                        || name.contains("ground")
+                        || name.contains("seat")))
+            {
+                let priority = if (train && (name.contains("door") || panel))
+                    || ["poster", "sticker", "decal", "warning"]
+                        .iter()
+                        .any(|s| name.contains(s))
+                {
+                    0
+                } else if print || name.contains("map") {
+                    1
+                } else {
+                    2
+                };
+                ids.push((priority, *id));
+            }
+        }
+        ids.sort_unstable_by_key(|(priority, id)| (*priority, id.0));
+        let mut seen = std::collections::HashSet::new();
+        ids.into_iter()
+            .map(|(_, id)| id)
+            .filter(|id| seen.insert(id.0))
+            .collect()
+    }
     pub fn prewarm_keys(&self) -> Vec<openbve_render::lighting::BlasKey> {
         let mut seen = std::collections::HashSet::new();
         self.models

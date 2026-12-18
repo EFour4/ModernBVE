@@ -26,12 +26,22 @@ fn surface() -> Result<Vec<u32>, RenderError> {
         projection: Mat4::IDENTITY,
         extent: [WIDTH as u32; 2],
     };
-    let mut words = vec![0; SHADOW + 4 * 16 * 16];
-    words[..3].copy_from_slice(&[48, WIDTH as u32, WIDTH as u32]);
+    let mut words = vec![0; SHADOW + 4 * 16 * 16 + 74];
+    let frame = SHADOW + 4 * 16 * 16;
+    words[frame + 65] = 0.45_f32.to_bits();
+    words[frame + 68..frame + 74].copy_from_slice(&[
+        4,
+        1f32.to_bits(),
+        0,
+        0.8f32.to_bits(),
+        1.5f32.to_bits(),
+        1,
+    ]);
+    words[..3].copy_from_slice(&[frame as u32, WIDTH as u32, WIDTH as u32]);
     words[16..32].copy_from_slice(&camera.projection.to_cols_array().map(f32::to_bits));
-    words[48 + 4] = COLOR as u32;
-    words[48 + 6] = DEPTH as u32;
-    words[48 + 16] = 80;
+    words[frame + 4] = COLOR as u32;
+    words[frame + 6] = DEPTH as u32;
+    words[frame + 16] = 80;
     words[80..91].copy_from_slice(&[
         OUTPUT as u32,
         GBUFFER as u32,
@@ -45,7 +55,7 @@ fn surface() -> Result<Vec<u32>, RenderError> {
         192,
         0,
     ]);
-    words[112..188].copy_from_slice(&prepare(camera, Vec3::Z, 16)?);
+    words[112..188].copy_from_slice(&prepare(camera, Vec3::Z, 16, Default::default())?);
     for k in 0..PIXELS {
         let x = (k % WIDTH) as f32 / 32. - 1.;
         let y = 1. - (k / WIDTH) as f32 / 32.;

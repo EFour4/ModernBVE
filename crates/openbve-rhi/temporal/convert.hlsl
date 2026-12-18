@@ -4,7 +4,7 @@ cbuffer Layout : register(b0) {
     uint2 inputSize;
     uint2 displaySize;
     uint colorBase, depthBase, motionBase, outputBase;
-    uint rayReconstruction, sdrHudless;
+    uint rayReconstruction, sdrHudless, sharpness;
 };
 RWByteAddressBuffer storage : register(u0);
 RWTexture2D<float4> color : register(u1);
@@ -54,6 +54,14 @@ void unpack(uint3 id : SV_DispatchThreadID) {
 void pack(uint3 id : SV_DispatchThreadID) {
     if (any(id.xy >= displaySize)) return;
     float3 rgb=saturate(outputImage[id.xy].rgb);
+    if (sharpness!=0) {
+        int2 p=id.xy, hi=displaySize-1;
+        float3 a=outputImage[max(p-int2(1,0),0)].rgb;
+        float3 b=outputImage[min(p+int2(1,0),hi)].rgb;
+        float3 c=outputImage[max(p-int2(0,1),0)].rgb;
+        float3 d=outputImage[min(p+int2(0,1),hi)].rgb;
+        rgb=saturate(rgb+clamp(rgb-(a+b+c+d)*0.25,-0.12,0.12)*float(sharpness)*0.01);
+    }
     if(rayReconstruction) rgb=select(rgb<=0.0031308,rgb*12.92,1.055*pow(rgb,1./2.4)-0.055);
     if(sdrHudless) hudless[id.xy]=float4(rgb,1.);
     uint3 c=uint3(0.5+255.0*saturate(rgb));

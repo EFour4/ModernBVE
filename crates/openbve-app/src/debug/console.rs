@@ -4,6 +4,7 @@ use winit::keyboard::KeyCode;
 #[derive(Default)]
 pub struct Console {
     pub open: bool,
+    pub disabled: bool,
     input: String,
     filter: usize,
     scroll: usize,

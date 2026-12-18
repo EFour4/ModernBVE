@@ -187,7 +187,9 @@ fn enabled(c: &crate::Config) -> bool {
     })
 }
 pub fn start(opts: &crate::Options, config: &crate::Config) -> Result<bridge::Runtime> {
-    let console = opts.console || std::env::var("OPENBVE_CONSOLE").as_deref() == Ok("1");
+    let console = config.get("verbosity", "console") == Some("true")
+        || opts.console
+        || std::env::var("OPENBVE_CONSOLE").as_deref() == Ok("1");
     #[cfg(windows)]
     if !console && opts.frames.is_none() && !opts.probe {
         openbve_rhi::desktop::detach_private_console();
@@ -265,10 +267,14 @@ pub fn start(opts: &crate::Options, config: &crate::Config) -> Result<bridge::Ru
     info(
         "rhi",
         format!(
-            "NGX/DLSS/FSR sidecars={dlls:?}. Engine presets native, DLAA[-RR], FSR3-native 1x, DLSS[-RR], FSR3 quality 1.5x, DLSS/DLAA preset K, DLSS/FSR3 FG 2x. Vendor support checked on activation."
+            "NGX/DLSS/FSR sidecars={dlls:?}. Profiles native/ultra quality/quality/balanced/performance/ultra performance, DLSS auto/J/K, RR auto/D/E/F, FSR FG 2x, DLSS FG 2x-4x subject to SDK capability query."
         ),
     );
-    bridge::start(console, opts.bridge || enabled(config), dir)
+    bridge::start(
+        console,
+        opts.bridge || enabled(config) || config.get("verbosity", "mcpBridge") == Some("true"),
+        dir,
+    )
 }
 pub fn options(c: &crate::Config) {
     let mut section = "";

@@ -169,6 +169,36 @@ impl Options {
     pub fn get(&self, section: &str, key: &str) -> Option<&str> {
         self.find(section, key).0.and_then(|r| self.text.get(r))
     }
+    /// Migrate OpenBVE's device capability cache to a single user preference.
+    /// Keep comments, other sections and unrecognized extension keys intact.
+    pub fn canonical_filtering(&mut self) -> Result<()> {
+        let mut level = 16u8;
+        let mut quality = false;
+        self.text = self
+            .text
+            .split_inclusive('\n')
+            .filter(|raw| {
+                let line = content(raw);
+                if let Some(section) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                    quality = section.trim().eq_ignore_ascii_case("quality");
+                }
+                if quality && let Some((k, v)) = line.split_once('=') {
+                    match normalize(k).as_str() {
+                        "anisotropicfilteringlevel" => {
+                            if let Ok(n @ 1..=16) = v.trim().parse::<u8>() {
+                                level = n;
+                            }
+                            return false;
+                        }
+                        "anisotropicfilteringmaximum" => return false,
+                        _ => {}
+                    }
+                }
+                true
+            })
+            .collect();
+        self.set("quality", "anisotropicFilteringLevel", &level.to_string())
+    }
     pub fn set(&mut self, section: &str, key: &str, value: &str) -> Result<()> {
         if [section, key]
             .iter()
@@ -213,6 +243,44 @@ impl Options {
             }
         }
         paths
+    }
+    /// OpenBVE/System/Options.cs stores enabled input DLLs as bare filenames.
+    pub fn toggle_input_plugin(&mut self, name: &str) -> Result<()> {
+        if name.contains(['/', '\\', '\r', '\n', ';', '[', ']'])
+            || !name.to_ascii_lowercase().ends_with(".dll")
+        {
+            return Err(invalid("input plugin name"));
+        }
+        let section = "enableInputDevicePlugins";
+        let mut active = false;
+        let mut found = false;
+        let mut text = String::new();
+        for row in self.text.split_inclusive('\n') {
+            let line = content(row);
+            if let Some(s) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+                active = s.eq_ignore_ascii_case(section);
+            } else if active && line.eq_ignore_ascii_case(name) {
+                found = true;
+                continue;
+            }
+            text.push_str(row);
+        }
+        if !found {
+            let pos = self.find(section, "").1;
+            let end = pos.unwrap_or(text.len());
+            let mut extra = String::new();
+            if end != 0 && !text[..end].ends_with('\n') {
+                extra.push_str("\r\n");
+            }
+            if pos.is_none() {
+                extra.push_str("[enableInputDevicePlugins]\r\n");
+            }
+            extra.push_str(name);
+            extra.push_str("\r\n");
+            text.insert_str(end, &extra);
+        }
+        self.text = text;
+        Ok(())
     }
     pub fn remember(&mut self, section: &str, path: &Path) -> Result<()> {
         let name = path

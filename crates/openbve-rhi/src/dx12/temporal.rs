@@ -6,6 +6,7 @@ use libloading::os::windows::Library;
 use std::{ffi::c_void, os::windows::ffi::OsStrExt};
 use windows::Win32::Foundation::HWND;
 type Ptr = *mut c_void;
+type Open2 = unsafe extern "C" fn(*mut Ptr, u32, u32, *const u16, *const u32) -> i32;
 type Open = unsafe extern "C" fn(*mut Ptr, u32, u32, *const u16) -> i32;
 type Chain =
     unsafe extern "C" fn(Ptr, Ptr, Ptr, Ptr, Ptr, *const DXGI_SWAP_CHAIN_DESC1, *mut Ptr) -> i32;
@@ -67,12 +68,29 @@ impl Session {
             let event = *dll.get::<Event>(b"temporalEvent").map_err(missing)?;
             let presents = *dll.get::<Presents>(b"temporalPresents").map_err(missing)?;
             let mut context = std::ptr::null_mut();
-            status(open(
-                &mut context,
-                options.reconstruction as u32,
-                options.generation as u32,
-                wide.as_ptr(),
-            ))?;
+            let mode = options.reconstruction as u32;
+            let fg = options.generation as u32;
+            if let Ok(v2) = dll.get::<Open2>(b"temporalOpen2") {
+                let t = options.tuning;
+                let settings = [
+                    t.profile,
+                    t.preset,
+                    t.rr_preset,
+                    t.sharpness,
+                    t.multiplier,
+                    t.reflex,
+                ]
+                .map(u32::from);
+                // SAFETY: temporalOpen2 consumes six consecutive uint32_t values
+                // synchronously. Both arrays and the context slot remain live.
+                status(v2(&mut context, mode, fg, wide.as_ptr(), settings.as_ptr()))?;
+            } else if options.tuning.profile != 0 && options.tuning.profile != 3 {
+                return Err(RhiError::Unavailable(
+                    "update the temporal bridge for quality profiles".into(),
+                ));
+            } else {
+                status(open(&mut context, mode, fg, wide.as_ptr()))?;
+            }
             if context.is_null() {
                 return Err(RhiError::Driver("missing temporal session"));
             }
