@@ -533,7 +533,21 @@ Workspace fmt check, all-target/all-feature check, strict Clippy and tests exite
 
 ### Beta 3 · Runtime profiling, streaming, lamps and sound · 2026-12-18
 
-- F10 and `--profile-log` show CPU and delayed DX12 GPU pass times. Two frames in flight, resident texture array reuse, 8 MiB driving upload credits, speed-based prefetch, cooperative cascade rasterization and bounded cutout traversal. Preserve history on page swaps and include projected scenery bounds at the viewing limit.
-- RTX 5070 Ti DX12, 2560 × 1440, TMLDN 20144 / SP1900 ver2022, 600 m, validation and frame generation off. Desktop sweeps prescribed 130 km/h with 0.615 m cab offset. Compared with instrumented `81bda29`, WKS → TSH in reverse improved average / 1% low FPS from 108.9 / 54.4 to 113.5 / 73.3 Classic, 52.4 / 15.9 to 81.1 / 44.1 Enhanced and 78.3 / 30.7 to 80.7 / 50.3 Ray Traced. Classic maximum rose from 37.9 to 44.9 ms.
-- TUM → TIS forward, DLAA Ray Reconstruction, 40.3 / 7.5 to 65.1 / 43.9 FPS. Excluding the first two intervals, maximum fell from 354.9 to 55.6 ms. Warmup now precedes driving. All 35 revised swaps stayed within reserve. On a separate 1,030 m check, 134 of 135 streamed GPU BLAS batches met 1.5 ms, with a 2.63 ms peak. Local profiles, PNGs and per-pass results are in `target/runtime/benchmark.html`.
-- Clustered lighting reached 200 m on the 250 m walkway in Enhanced and inline RT. Both returned 152, 150, 147, 143, 140 before TAA. The WASAPI worker recovered from injected faults. All 25 simulated-rate and 25 default-device reloads submitted nonzero PCM. All four workspace checks passed with 510 tests. SHA-256, timestamps and attributes matched all 108,369 original LegacyContent files.
+Runtime commit `366bf75` follows the cab and controls work in `b599233` and `81bda29`. F10 and `--profile-log` report CPU and delayed DX12 GPU timings. The final logger separates streamed BLAS builds from the visible TLAS and reports asynchronous texture transfers separately.
+
+- DX12 keeps two frames in flight and reuses resident texture arrays. Driving uploads receive 8 MiB per frame. Prefetch scales with speed. Page swaps preserve temporal history, and scenery visibility includes projected object bounds. Shadow cascades distribute raster work across GPU threads. Cutout queries limit candidate tests.
+- The 250 m twin-wall test returned walkway values of 152, 150, 147, 143 and 140 before TAA at 15, 45, 90, 150 and 200 m in both Enhanced and inline RT. The WASAPI worker recovered from injected faults. All 25 simulated-rate and 25 default-device reloads submitted nonzero PCM.
+- All four workspace checks passed with 510 tests. SHA-256, timestamps and attributes matched all 108,369 original LegacyContent files.
+
+#### Desktop benchmark against instrumented `81bda29`
+
+RTX 5070 Ti, DX12, 2560 × 1440, TMLDN 20144 / SP1900 ver2022, 600 m viewing distance. The sweeps prescribed 130 km/h and moved the cab viewpoint forward 0.615 m to clear the seat. GPU validation and frame generation were off. WKS → TSH ran in reverse and TUM → TIS ran forward.
+
+| Corridor and mode | Average FPS | 1% low FPS | Maximum frame time (ms) |
+| --- | ---: | ---: | ---: |
+| WKS → TSH Classic | 108.9 → 113.5 | 54.4 → 73.3 | 37.9 → 44.9 |
+| WKS → TSH Enhanced | 52.4 → 81.1 | 15.9 → 44.1 | 87.6 → 44.0 |
+| WKS → TSH Ray Traced | 78.3 → 80.7 | 30.7 → 50.3 | 639.3 → 49.7 |
+| TUM → TIS Ray Traced with DLAA Ray Reconstruction | 40.3 → 65.1 | 7.5 → 43.9 | 2557.8 → 55.6 |
+
+Warmup now precedes driving. Excluding the first two intervals, TUM → TIS maximum frame time fell from 354.9 to 55.6 ms. All 35 revised page swaps stayed within reserve. Classic's maximum increased, and the 1.5 ms streamed BLAS target remains a timing goal. In an isolated 1,030 m check, 134 of 135 batches met it, with a 2.63 ms peak. Local profiles, PNGs and per-pass results are in `target/runtime/benchmark.html`.
