@@ -46,7 +46,11 @@ $inputSupport = @()
 if ($Api) {
     $inputSupport = @('/define:INPUT_CONFIG', '/reference:System.Windows.Forms.dll', "$PSScriptRoot\InputConfig.cs")
 }
-Invoke-CSharpCompiler @inputSupport /target:exe /platform:x86 /baseaddress:0x00400000 "/out:$Output\openbve-plugin-worker.exe" "/reference:$apiDll" `
+$signals = @()
+if ($Api -and (Test-Path -LiteralPath "$Output/TrainManager.dll") -and (Test-Path -LiteralPath "$Output/RouteManager2.dll") -and (Test-Path -LiteralPath "$Output/LibRender2.dll")) {
+    $signals = @('/define:ROUTE_SECTIONS', "/reference:$Output/TrainManager.dll", "/reference:$Output/RouteManager2.dll", "/reference:$Output/LibRender2.dll", "$PSScriptRoot/Signals.cs")
+}
+Invoke-CSharpCompiler @inputSupport @signals /target:exe /platform:x86 /baseaddress:0x00400000 "/out:$Output\openbve-plugin-worker.exe" "/reference:$apiDll" `
     "$PSScriptRoot\Worker.cs" "$PSScriptRoot\Native.cs" "$PSScriptRoot\PreferredImage.cs"
 
 if ($Fixtures -and $Api) {

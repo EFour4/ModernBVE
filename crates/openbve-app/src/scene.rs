@@ -799,11 +799,8 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 .compute_upscale()
                 .then_some((self.extent, temporal.tuning.sharpness)),
         );
-        self.renderer.set_output_words(if temporal.vendor() {
-            self.extent[0] * self.extent[1]
-        } else {
-            0
-        });
+        self.renderer
+            .set_vendor_output(temporal.vendor().then_some(self.extent));
         let frame = self
             .renderer
             .render(self.device, camera, &mut resident.page, scene)?;
@@ -865,6 +862,11 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             )?;
         }
         if let Some((request, query)) = self.inspector.pending.take() {
+            if matches!(query, inspect::Query::Capture(..))
+                && std::env::var_os("OPENBVE_PAGE_PROFILE").is_some()
+            {
+                eprintln!("Capture {:?}", frame.tile_stats(self.device)?);
+            }
             let snapshot = inspect::Snapshot {
                 device: self.device,
                 frame,

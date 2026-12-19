@@ -117,7 +117,16 @@ pub struct Station {
 }
 
 #[derive(Debug)]
+pub struct RouteSection {
+    pub position: f64,
+    pub permissive: bool,
+    pub value_based: bool,
+    pub aspects: Vec<(i32, f64)>,
+}
+#[derive(Debug)]
 pub enum Event {
+    Sections(Vec<RouteSection>),
+    SectionState(Vec<i32>),
     /// Supply ElapseData.Stations once before the first managed Elapse.
     Stations(Vec<Station>),
     Initialize(Initialization),
@@ -185,6 +194,8 @@ pub struct Frame {
 
 #[derive(Debug)]
 pub struct Output {
+    /// Zero-based explicit route section and authored aspect number.
+    pub wayside: Vec<(usize, i32)>,
     pub interlock: DoorInterlock,
     /// ElapseData.DisableTimeAcceleration is sampled on every plugin tick.
     pub disable_time_acceleration: bool,

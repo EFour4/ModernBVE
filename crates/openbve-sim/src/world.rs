@@ -20,6 +20,7 @@ pub enum Driver {
 #[derive(Clone, Copy, Debug)]
 pub struct Signal {
     pub aspect: i32,
+    pub block_aspect: i32,
     pub limit: f64,
     pub occupied: bool,
     pub permission: bool,
@@ -95,6 +96,7 @@ impl<'a> World<'a> {
             signals: vec![
                 Signal {
                     aspect: 0,
+                    block_aspect: 0,
                     limit: 0.,
                     occupied: false,
                     permission: false,
@@ -397,6 +399,25 @@ impl<'a> World<'a> {
             t.train.speed = v.speed_mps;
             t.train.sync_ends();
             t.receiver = receiver_position(&t.train);
+        }
+    }
+    /// Apply the managed controller's per-tick section choices after
+    /// refresh. Occupancy and the next fixed-block snapshot stay independent.
+    pub fn apply_wayside(&mut self, updates: &[(usize, i32)]) {
+        for &(index, aspect) in updates {
+            if let Some(section) = self.route.sections.get(index)
+                && section.aspects.contains(&aspect)
+                && let Some(signal) = self.signals.get_mut(index)
+            {
+                signal.aspect = aspect;
+                signal.limit = self
+                    .route
+                    .settings
+                    .signal_speeds
+                    .get(&aspect)
+                    .copied()
+                    .unwrap_or(f64::INFINITY);
+            }
         }
     }
     pub fn signals(&self) -> &[Signal] {
@@ -726,6 +747,7 @@ impl<'a> World<'a> {
                 .get(&sig.aspect)
                 .copied()
                 .unwrap_or(f64::INFINITY);
+            sig.block_aspect = sig.aspect;
             next = Some(sig.aspect);
             end = start;
         }

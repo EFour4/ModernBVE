@@ -60,7 +60,9 @@ fn bins(id:u32,phase:u32,lane:u32) {
     let glass=select(0u,0x80000000u,read_word(records+5*id+2)==2u);
     let side=select(0u,select(0x40000000u,0x80000000u,winding<0.),
                     (flags&64u)!=0 && winding!=0.);
-    let inset=select(0.,0.5,read_word(base+22)==1u);
+    // A reconstructed cab will be sampled again between input centres.
+    let fine=id>=read_word(base+28) && read_word(base+74)>size.x;
+    let inset=select(0.,0.5,read_word(base+22)==1u && !fine);
     let limit=read_word(base+24);
     for(var tri=lane;tri<count;tri+=64u){
         var low=vec2f(size);

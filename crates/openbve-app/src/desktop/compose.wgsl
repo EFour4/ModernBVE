@@ -8,6 +8,16 @@ const accent=0xffc4e15au;
     return unpack4x8unorm(compose(vec2u(p.xy)));
 }
 
+// The vendor presentation path writes its reconstructed image immediately
+// before the optional native cab. Empty overlay pixels keep the world.
+fn scene_color(offset:u32,index:u32,count:u32)->u32 {
+    let base=offset&0x7fffffffu;
+    if base!=offset {
+        let cab=data[base+count+index];
+        if cab!=0u {return cab;}
+    }
+    return data[base+index];
+}
 fn compose(id:vec2u)->u32 {
     let end=arrayLength(&data)-8u;
     let w=data[end];
@@ -25,7 +35,7 @@ fn compose(id:vec2u)->u32 {
             let pos=id-(vec2u(w,h)-size)/2u;
             if all(pos<size) {
                 let uv=pos*vec2u(sw,sh)/size;
-                let rgba=data[data[end+7]+uv.y*sw+uv.x];
+                let rgba=scene_color(data[end+7],uv.y*sw+uv.x,sw*sh);
                 dst=unpack4x8unorm(select(0xffedc594u,rgba|0xff000000u,rgba>>24u!=0u));
             }
         }
@@ -96,7 +106,7 @@ fn compose(id:vec2u)->u32 {
     var pixel=ink;
     if all(pos<size) {
         let uv=pos*vec2u(sw,sh)/size;
-        let rgba=data[data[end+7]+uv.y*sw+uv.x];
+        let rgba=scene_color(data[end+7],uv.y*sw+uv.x,sw*sh);
         pixel=select(0xffedc594u,rgba|0xff000000u,rgba>>24u!=0u);
     }
     return pixel;

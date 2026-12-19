@@ -135,6 +135,8 @@ pub struct Safety {
     section: Option<usize>,
     pub events: Vec<Event>,
     pub panel: Vec<i32>,
+    pub wayside: Vec<(usize, i32)>,
+    blocks: Vec<i32>,
     pub disable_time_acceleration: bool,
     pub sound: [i32; 256],
     pub calls: u64,
@@ -195,6 +197,8 @@ impl Safety {
             section: None,
             events: Vec::new(),
             panel: Vec::new(),
+            wayside: Vec::new(),
+            blocks: Vec::new(),
             disable_time_acceleration: false,
             sound: [0; 256],
             calls: 0,
@@ -204,6 +208,7 @@ impl Safety {
         })
     }
     pub fn initialize(&mut self) {
+        self.wayside.clear();
         self.interlock = Default::default();
         self.last = None;
         self.section = None;
@@ -237,6 +242,42 @@ impl Safety {
         c: Controls,
         time: f64,
     ) -> Result<Controls> {
+        if self.calls == 0 && !route.sections.is_empty() {
+            self.events.push(Event::Sections(
+                route
+                    .sections
+                    .iter()
+                    .map(|s| openbve_plugin_host::RouteSection {
+                        position: s.position.0,
+                        permissive: s.permissive,
+                        value_based: s.value_based,
+                        aspects: s
+                            .aspects
+                            .iter()
+                            .map(|n| {
+                                (
+                                    *n,
+                                    route
+                                        .settings
+                                        .signal_speeds
+                                        .get(n)
+                                        .copied()
+                                        .unwrap_or(f64::INFINITY),
+                                )
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+            ));
+        }
+        if signals
+            .iter()
+            .map(|s| s.block_aspect)
+            .ne(self.blocks.iter().copied())
+        {
+            self.blocks = signals.iter().map(|s| s.block_aspect).collect();
+            self.events.push(Event::SectionState(self.blocks.clone()));
+        }
         if self.calls == 0 && !route.stations.is_empty() {
             self.events.push(Event::Stations(stations(route, t)));
         }
@@ -333,6 +374,7 @@ impl Safety {
                 output.panel.len()
             );
         }
+        self.wayside = output.wayside;
         self.interlock = output.interlock;
         self.returned = output.handles;
         self.disable_time_acceleration = output.disable_time_acceleration;

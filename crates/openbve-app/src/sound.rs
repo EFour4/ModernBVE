@@ -663,6 +663,80 @@ mod tests {
     use super::*;
 
     #[test]
+    fn installed_powered_consist_motor_pcm() -> Result<()> {
+        use openbve_sim::{Controls, Driver, World};
+        let Some(root) = std::env::var_os("MBVE_MOTOR_TRAIN") else {
+            return Ok(());
+        };
+        for folder in std::env::split_paths(&root) {
+            let dat = openbve_formats::train::read_train_dat(&folder.join("train.dat"), None)?;
+            let consist = openbve_formats::train::read_extensions_cfg(
+                &folder.join("extensions.cfg"),
+                None,
+                &dat,
+            )?;
+            let route = crate::demo_route()?;
+            let mut world = World::new(&route);
+            let mut scene = Soundscape::new(Some(&folder))?;
+            scene.clips.retain(|key, _| matches!(key, Sound::Motor(_)));
+            scene.mixer.set_voice_limit(32);
+            let quiet = Clip::mono(48_000, vec![0.; 128])?;
+            for _ in 0..32 {
+                scene.mixer.play(
+                    quiet.clone(),
+                    Emitter {
+                        position: route.track.follow(TrackDistance(400.), false)?.position.0,
+                        radius: 100.,
+                        velocity: DVec3::ZERO,
+                    },
+                    Playback::default(),
+                    true,
+                );
+            }
+            eprintln!(
+                "{} motors={} clips={} rows={}",
+                folder.display(),
+                dat.car.motors,
+                scene.clips.len(),
+                dat.motor.p1.len()
+            );
+            let id = world.add(
+                Train::with_consist(dat, consist, 400., 10.)?,
+                Driver::Manual(Controls {
+                    power: 4,
+                    ..Controls::default()
+                }),
+            );
+            let mut peak = 0f32;
+            for k in 0..360 {
+                world.tick()?;
+                let train = world.train(id).context("train")?;
+                let eye = route
+                    .track
+                    .follow(TrackDistance(train.position()), false)?
+                    .position
+                    .0;
+                scene.tick(train, &route, eye)?;
+                if k % 120 == 119 {
+                    eprintln!(
+                        "speed={} a={:?} voices={} peak={}",
+                        train.speed(),
+                        train
+                            .cars()
+                            .iter()
+                            .map(|c| c.motor_acceleration)
+                            .collect::<Vec<_>>(),
+                        scene.mixer.voices(),
+                        scene.peak
+                    );
+                }
+                peak = peak.max(scene.peak);
+            }
+            assert!(peak > 0.001);
+        }
+        Ok(())
+    }
+    #[test]
     fn uncoupling_stops_removed_voices_and_fires_coupler_sounds_once() -> Result<()> {
         use openbve_sim::{Controls, CouplerEnd, Driver, World};
         let folder = tempfile::tempdir()?;

@@ -65,6 +65,33 @@ fn encode(bytes: &mut Vec<u8>, request: Request) -> Result<(), HostError> {
             ],
         ),
         Request::Event(event) => match event {
+            Event::Sections(sections) => {
+                bytes.push(15);
+                for s in sections {
+                    let count = s.aspects.len();
+                    if count == 0
+                        || count > MAX_BYTES / 12
+                        || bytes.len() + 16 + 12 * count > MAX_BYTES
+                    {
+                        return Err(HostError::Protocol("invalid route section size"));
+                    }
+                    bytes.extend(s.position.to_le_bytes());
+                    bytes.extend(
+                        (2 * i32::from(!s.value_based) + i32::from(s.permissive)).to_le_bytes(),
+                    );
+                    bytes.extend((count as u32).to_le_bytes());
+                    for (number, limit) in s.aspects {
+                        bytes.extend(number.to_le_bytes());
+                        bytes.extend(limit.to_le_bytes());
+                    }
+                }
+            }
+            Event::SectionState(values) => {
+                if values.len() > (MAX_BYTES - HEADER) / 4 {
+                    return Err(HostError::Protocol("too many section states"));
+                }
+                fields(bytes, 16, &values);
+            }
             Event::Stations(stations) => {
                 const RECORD: usize = 4 + 7 * 8 + 5 * 4;
                 if stations.len() > (MAX_BYTES - HEADER - 4) / RECORD {
@@ -202,12 +229,7 @@ fn decode_output(mut bytes: &[u8]) -> Result<Output, HostError> {
     let count = int(&mut bytes)? as usize;
     let mut sound = [0; 256];
     // Older workers end immediately after sound[255].
-    if count > MAX_BYTES / 4
-        || !matches!(
-            bytes.len().checked_sub((count + sound.len()) * 4),
-            Some(0..=2)
-        )
-    {
+    if count > MAX_BYTES / 4 || bytes.len() < (count + sound.len()) * 4 {
         return Err(HostError::Protocol("invalid panel size"));
     }
     let mut panel = Vec::with_capacity(count);
@@ -216,6 +238,23 @@ fn decode_output(mut bytes: &[u8]) -> Result<Output, HostError> {
     }
     for sample in &mut sound {
         *sample = int(&mut bytes)?;
+    }
+    let mut wayside = Vec::new();
+    if bytes.len() > 2 {
+        let (records, tail) = bytes[2..].as_chunks::<8>();
+        if !tail.is_empty() {
+            return Err(HostError::Protocol("truncated wayside update"));
+        }
+        for record in records {
+            let mut record = &record[..];
+            wayside.push((
+                int(&mut record)?
+                    .try_into()
+                    .map_err(|_| HostError::Protocol("negative section"))?,
+                int(&mut record)?,
+            ));
+        }
+        bytes = &bytes[..2];
     }
     use super::DoorInterlock;
     let interlock = if let [flag, state] = bytes {
@@ -232,6 +271,7 @@ fn decode_output(mut bytes: &[u8]) -> Result<Output, HostError> {
         DoorInterlock::Unlocked
     };
     Ok(Output {
+        wayside,
         interlock,
         disable_time_acceleration: match bytes {
             [] | [0] => false,
@@ -318,6 +358,16 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn aspect_changes_follow_the_interlock_and_reject_partial_records() -> Result<(), HostError> {
+        let mut bytes = vec![0; 28 + 256 * 4 + 2];
+        bytes.extend(7u32.to_le_bytes());
+        bytes.extend(4i32.to_le_bytes());
+        assert_eq!(decode_output(&bytes)?.wayside, [(7, 4)]);
+        bytes.pop();
+        assert!(decode_output(&bytes).is_err());
+        Ok(())
+    }
     #[test]
     fn reject_panel_count_before_allocating() {
         let mut bytes = vec![0; 24];

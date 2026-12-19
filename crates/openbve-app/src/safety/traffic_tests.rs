@@ -37,7 +37,13 @@ fn scripted_occupant_updates_beacon_and_blocks_unprotected_contact() -> Result<(
 
 #[test]
 fn installed_moving_block_replay() -> Result<()> {
+    replay_controller(false)?;
+    replay_controller(true)
+}
+
+fn replay_controller(restricted: bool) -> Result<()> {
     use crate::safety::replay::{Command, actions};
+    use openbve_sim::HZ;
     let (Some(path), Some(train)) = (
         env::var_os("MBVE_CBTC_ROUTE"),
         env::var_os("MBVE_CBTC_TRAIN"),
@@ -70,7 +76,17 @@ fn installed_moving_block_replay() -> Result<()> {
     let mut peak = 0f64;
     let mut stopped = false;
     let mut locked = false;
+    let mut blue = false;
+    let mut prior = None;
     for tick in 0..120 * 420 {
+        // Train.txt maps a guarded Insert (A1) press to forced RM.
+        if restricted {
+            match tick / u64::from(HZ) {
+                73 if tick.is_multiple_of(u64::from(HZ)) => plugin.events.push(Event::KeyDown(1)),
+                74 if tick.is_multiple_of(u64::from(HZ)) => plugin.events.push(Event::KeyUp(1)),
+                _ => {}
+            }
+        }
         for command in actions(false, tick) {
             match command {
                 Command::Key(key, down) => plugin.events.push(if down {
@@ -112,15 +128,39 @@ fn installed_moving_block_replay() -> Result<()> {
                 world.contacts()
             );
         }
+        let position = t.position();
+        let speed = t.speed();
+        let aspect = world.signals()[0].aspect;
+        if restricted && tick == 78 * u64::from(HZ) {
+            plugin.unload()?;
+            let signals = world.signals();
+            eprintln!(
+                "RM {now} Lo Wu={} next={}",
+                signals[0].aspect, signals[1].aspect
+            );
+            assert!(blue);
+            assert_eq!(signals[0].aspect, 0);
+            assert_eq!(signals[1].aspect, 3);
+            return Ok(());
+        }
+        if prior != Some(aspect) {
+            eprintln!(
+                "Lo Wu {now} player={} starter={aspect} overrides={}",
+                position,
+                plugin.wayside.len()
+            );
+            prior = Some(aspect);
+        }
+        blue |= aspect == 4 && position < 4628.;
         locked |= plugin.unlocked() == Side::None;
-        if t.speed().abs() < 0.05 && peak > 10. && gap < 300. && pre.speed_mps == 0. && occupied > 0
-        {
+        if speed.abs() < 0.05 && peak > 10. && gap < 300. && pre.speed_mps == 0. && occupied > 0 {
             stopped = true;
             break;
         }
         world.train_mut(id).context("player")?.doors.unlocked = plugin.unlocked();
         world.set_driver(id, Driver::Manual(c));
         world.tick_with(|_, _, _, _| controls)?;
+        world.apply_wayside(&plugin.wayside);
         for b in world.drain_beacons() {
             plugin.beacon(b);
         }
@@ -134,6 +174,7 @@ fn installed_moving_block_replay() -> Result<()> {
     );
     plugin.unload()?;
     assert_eq!(world.contacts(), 0);
+    assert!(blue);
     assert!(minimum > 0. && stopped && locked);
     let shs = route
         .stations
@@ -190,5 +231,30 @@ fn door_interlock_blocks_f5_and_f6_in_both_directions() -> Result<()> {
         }
         assert_eq!(t.doors.target(), target.map(|b| !b));
     }
+    Ok(())
+}
+
+#[test]
+fn authored_controller_aspects_expire_without_changing_occupancy() -> Result<()> {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("demo/route.csv");
+    let route = openbve_formats::route::parse_route(
+        &path,
+        "With Track\n0,.Pitch 0\n50,.Section 0;1;3;4\n500,.Pitch 0",
+        1,
+    )?;
+    let mut world = World::new(&route);
+    world.add(
+        Train::new(crate::demo_train()?, 100., 0.)?,
+        Driver::Manual(Controls::default()),
+    );
+    for aspect in [4, 0, 1, 3] {
+        world.apply_wayside(&[(0, aspect), (0, 2), (usize::MAX, 4)]);
+        let signal = world.signals()[0];
+        assert!(signal.occupied);
+        assert_eq!(signal.aspect, aspect);
+        assert_eq!(signal.block_aspect, 0);
+    }
+    world.tick()?;
+    assert_eq!(world.signals()[0].aspect, 0);
     Ok(())
 }

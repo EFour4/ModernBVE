@@ -198,6 +198,18 @@ internal sealed class Worker
                 break;
             case 12: Elapse(r, w); break;
             case 13: plugin.Unload(); break;
+            case 15:
+            case 16:
+#if ROUTE_SECTIONS
+                if (!(plugin is Native))
+                {
+                    if (op == 15) Wayside.Create(r);
+                    else Wayside.Refresh(r);
+                    break;
+                }
+#endif
+                r.BaseStream.Position = r.BaseStream.Length;
+                break;
             case 14:
                 int stationCount = r.ReadInt32();
                 if (stationCount < 0 || stationCount > Limit / 80)
@@ -237,6 +249,9 @@ internal sealed class Worker
             r.ReadInt32() != 0, r.ReadInt32() != 0);
         var data = new ElapseData(vehicle, preceding, handles, interlock, 0,
             total, elapsed, stations, CameraViewMode.NotDefined, "en-US", 0);
+#if ROUTE_SECTIONS
+        Wayside.Begin(total.Seconds);
+#endif
         plugin.Elapse(data);
         var h = data.Handles;
         w.Write(h.Reverser);
@@ -264,6 +279,9 @@ internal sealed class Worker
         }
         w.Write(data.DisableTimeAcceleration);
         w.Write((byte)data.DoorInterlockState);
+#if ROUTE_SECTIONS
+        Wayside.Finish(w);
+#endif
     }
 
     private SoundHandle Play(int index, double volume, double pitch, bool looped)

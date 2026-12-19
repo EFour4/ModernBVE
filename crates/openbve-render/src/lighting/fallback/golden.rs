@@ -135,7 +135,7 @@ fn warp_all_cascades_honor_cutout_and_clear() -> Result<(), RenderError> {
     const MAPS: usize = FRAME + 81;
     for size in [16usize, 1024] {
         let queue = MAPS + 4 * size * size;
-        let mut words = vec![0; queue + 4 * 65536];
+        let mut words = vec![0; queue + 4 * 262144];
         words[0] = FRAME as u32;
         words[FRAME + 79] = queue as u32;
         words[3] = 1;

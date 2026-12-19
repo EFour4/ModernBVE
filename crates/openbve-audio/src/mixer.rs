@@ -86,6 +86,7 @@ struct Voice {
     playback: Playback,
     looping: bool,
     cursor: f64,
+    motor_layer: Option<usize>,
 }
 
 impl Voice {
@@ -254,6 +255,17 @@ impl Mixer {
         playback: Playback,
         looping: bool,
     ) -> VoiceId {
+        self.start(clip, emitter, playback, looping, None)
+    }
+
+    pub(crate) fn start(
+        &mut self,
+        clip: Clip,
+        emitter: Emitter,
+        playback: Playback,
+        looping: bool,
+        motor_layer: Option<usize>,
+    ) -> VoiceId {
         let id = VoiceId(self.next);
         self.next = self.next.wrapping_add(1);
         self.voices.push(Voice {
@@ -263,6 +275,7 @@ impl Mixer {
             playback,
             looping,
             cursor: 0.,
+            motor_layer,
         });
         id
     }
@@ -285,8 +298,27 @@ impl Mixer {
                     .into_iter()
                     .sum::<f32>()
             };
-            self.voices
-                .select_nth_unstable_by(self.limit, |a, b| gain(b).total_cmp(&gain(a)));
+            // A trailer cab can be tens of metres ahead of the first motor.
+            // Keep one audible source for each BVE motor track when nearby
+            // run, platform and plugin loops would crowd out the entire train.
+            let mut reserved = 0;
+            for track in 0..2 {
+                if reserved == self.limit {
+                    break;
+                }
+                let candidate = self.voices[reserved..]
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, v)| v.motor_layer == Some(track) && gain(v) > 0.)
+                    .max_by(|(_, a), (_, b)| gain(a).total_cmp(&gain(b)))
+                    .map(|(i, _)| i);
+                if let Some(i) = candidate {
+                    self.voices.swap(reserved, reserved + i);
+                    reserved += 1;
+                }
+            }
+            self.voices[reserved..]
+                .select_nth_unstable_by(self.limit - reserved, |a, b| gain(b).total_cmp(&gain(a)));
         }
         for (i, voice) in self.voices.iter_mut().enumerate() {
             voice.render(listener, self.rate, out, i < self.limit);

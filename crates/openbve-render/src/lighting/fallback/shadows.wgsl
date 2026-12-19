@@ -114,12 +114,9 @@ fn shadows(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) 
     if id.y>=2u && id.x>=frame(78) && max(radius.x,radius.y)*2.*f32(res)<1. {return;}
     let base=light(7)+id.y*res*res;
     let scale=vec3f(f32(res),f32(res),1.);
-    // Distant small meshlets often have more triangles than covered
-    // samples. Give each lane its own triangle there, keeping the full
-    // wave on a single wall triangle for large projections.
-    let tiny=max(radius.x,radius.y)*f32(res)<12. && count>=12u;
-    let lanes=select(32u,1u,tiny);
-    for(var i=select(0u,lane*3u,tiny);i<count;i+=select(3u,96u,tiny)){
+    // Assign lanes to individual triangles. Queue projected walls and
+    // roofs once per triangle for cooperative rasterization.
+    for(var i=lane*3u;i<count;i+=96u){
         let va=vertices+9*load(indices+i);
         let vb=vertices+9*load(indices+i+1);
         let vc=vertices+9*load(indices+i+2);
@@ -133,12 +130,13 @@ fn shadows(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) 
         let hi=vec2u(clamp(ceil(max(a.xy,max(b.xy,c.xy))),vec2f(0.),scale.xy));
         let span=hi-lo;
         let pixels=span.x*span.y;
-        if !tiny && pixels>8192u && res>=1024u {
-            // Distribute a wall or roof across independent workgroups. A
-            // full list falls back to exact inline coverage for that strip.
-            for(var first=lane*1024u;first<pixels;first+=32768u){
-                let slot=atomicAdd(&words[load(0)+80],1u);
-                if slot<65536u {
+        if pixels>1024u && res>=1024u {
+            let jobs=(pixels+1023u)/1024u;
+            let start=atomicAdd(&words[load(0)+80],jobs);
+            for(var job=0u;job<jobs;job++){
+                let slot=start+job;
+                let first=job*1024u;
+                if slot<262144u {
                     let entry=frame(79)+4u*slot;
                     atomicStore(&words[entry],id.x);
                     atomicStore(&words[entry+1],id.y);
@@ -149,14 +147,14 @@ fn shadows(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) 
                 }
             }
         } else {
-            paint(record,material,surface,base,va,vb,vc,a,b,c,area,lo,span,lane%lanes,pixels,lanes);
+            paint(record,material,surface,base,va,vb,vc,a,b,c,area,lo,span,0u,pixels,1u);
         }
     }
 }
 
 @compute @workgroup_size(128)
 fn shadow_strips(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) lane:u32){
-    let count=min(frame(80),65536u);
+    let count=min(frame(80),262144u);
     for(var slot=group.x;slot<count;slot+=4096u) {
         let entry=frame(79)+4u*slot;
         let draw=load(entry);

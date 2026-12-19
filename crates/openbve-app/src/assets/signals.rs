@@ -454,12 +454,22 @@ mod tests {
             .context("Lo Wu signal 2510")?;
         assert_eq!(signal.section, 1);
         let mut first = Vec::new();
-        for position in [4543., 4670.] {
+        for (position, override_aspect, suffix) in [
+            (4543., None, "B"),
+            (4670., None, "R"),
+            (4543., Some(0), "R"),
+            (4543., Some(1), "Y"),
+            (4543., Some(3), "G"),
+            (4543., Some(4), "B"),
+        ] {
             let mut live = World::new(&route);
             live.add(
                 Train::new(crate::demo_train()?, position, 0.)?,
                 Driver::Manual(Controls::default()),
             );
+            if let Some(aspect) = override_aspect {
+                live.apply_wayside(&[(0, aspect)]);
+            }
             let mut draws = Vec::new();
             signal.append(
                 &Inputs {
@@ -492,11 +502,7 @@ mod tests {
                 objects.len(),
                 draws.len()
             );
-            assert!(name.ends_with(if position < 4628. {
-                "sig_2510_B.b3d"
-            } else {
-                "sig_2510_R.b3d"
-            }));
+            assert!(name.ends_with(&format!("sig_2510_{suffix}.b3d")));
             assert!(!head.model.states[state as usize].is_empty());
             first.push(
                 draws

@@ -1,5 +1,5 @@
 use crate::{Clip, Emitter, Mixer, Playback, VoiceId};
-use openbve_formats::train::{MotorEntry, MotorTables};
+use openbve_formats::train::MotorTables;
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -42,8 +42,8 @@ pub fn joint(speed: f64) -> Option<Playback> {
     })
 }
 
-/// BVE4 tables use one row per 0.2 km/h. Keep the reference's nearest
-/// sound index at transitions and interpolate only within a single clip.
+/// BVEMotorSound.Update selects one complete row per 0.2 km/h,
+/// including its pitch and volume. Math.Round uses ties to even.
 pub fn motors(
     tables: &MotorTables,
     wheel_speed: f64,
@@ -66,23 +66,15 @@ pub fn motors(
     pair.map(|table| {
         let last = table.len().checked_sub(1)?;
         let row = (wheel_speed.abs() * 18.).min(last as f64);
-        let a = table.get(row as usize)?;
-        let b = table.get(row.ceil() as usize)?;
         let chosen = table.get(row.round_ties_even() as usize)?;
         if chosen.index < 0 {
             return None;
         }
-        let interpolate = |field: fn(&MotorEntry) -> f32| {
-            if a.index != b.index {
-                return field(chosen) as f64;
-            }
-            field(a) as f64 + (field(b) as f64 - field(a) as f64) * row.fract()
-        };
         Some((
             chosen.index,
             Playback {
-                pitch: interpolate(|e| e.pitch),
-                gain: scale * interpolate(|e| e.gain),
+                pitch: f64::from(chosen.pitch),
+                gain: scale * f64::from(chosen.gain),
             },
         ))
     })
@@ -170,7 +162,8 @@ impl CarAudio {
             };
             let key = (sound, layer);
             let audible = if matches!(sound, Sound::Motor(_)) {
-                playback.gain > 0. && playback.pitch > 0.
+                // Keep the loop phase through authored zero-volume rows.
+                playback.pitch > 0.
             } else if old.contains_key(&key) {
                 let min = if matches!(sound, Sound::Run(_)) {
                     0.001
@@ -186,7 +179,8 @@ impl CarAudio {
                     mixer.update(id, state.emitter, playback);
                     id
                 } else {
-                    mixer.play(clip.clone(), state.emitter, playback, true)
+                    let track = matches!(sound, Sound::Motor(_)).then_some(layer);
+                    mixer.start(clip.clone(), state.emitter, playback, true, track)
                 };
                 active.insert(key, id);
             }

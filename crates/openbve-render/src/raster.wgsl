@@ -38,8 +38,18 @@ struct Sample {
     lod:f32,
     variance:f32,
 }
+struct Pane {
+    depth:f32,
+    order:u32,
+    color:vec4f,
+    light:vec3f,
+}
+fn before(a:Pane,b:Pane)->bool {
+    return a.depth<b.depth || (a.depth==b.depth && a.order<b.order);
+}
 fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
     let size=vec2f(f32(data[1]),f32(data[2]));
+    let native_cab=frame(18)>=2u;
     let scale=vec2f(2.,-2.)/size;
     let p=(pixel-0.5*size)*scale;
     let overflow=(data[bin]&0x80000000u)!=0;
@@ -65,7 +75,7 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
     // exhausted bins keep the full scan because they have multiple winners.
     var early_count=0u;
     var prior=0u;
-    if !depth_only && !overflow && frame(22)==1u {
+    if !depth_only && !overflow && !native_cab && frame(22)==1u {
         early_count=data[frame(7)+index];
         let packed=data[frame(4)+index];
         has_glass=(packed&0x80000000u)!=0u;
@@ -74,10 +84,10 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
     // First find the opaque winner, then accumulate all glass in front.
     for(var layer=0u; ;layer++){
         if layer>0u && (depth_only || !has_glass) {break;}
-        var next_depth=2.;
-        var next_order=0u;
-        var next_color=vec4f(0.);
-        var next_light=vec3f(0.);
+        // Keep a sorted batch of farthest fragments. Deep stacks (e.g.
+        // looking through every coach) resume after the last composite.
+        // Each sample keeps its own depth and authored tie-break order.
+        var panes:array<Pane,16>;
         var layers=0u;
         var node=data[bin+1];
         let skip=select(early_count,0u,layer>0u);
@@ -119,6 +129,7 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
             }
             let record=frame(2)+5*id;
             let cab=id>=frame(28);
+            if native_cab && !cab {continue;}
             let ordered=cab || id>=frame(78);
             if layer>1u && !ordered {continue;}
             let material=frame(17)+10*id;
@@ -219,15 +230,16 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                     // a neighbouring UV can cross the horizon at grazing angles.
                     let dx=(uv*wx-tc*dot(wx,vec3f(1.)))/total;
                     let dy=(uv*wy-tc*dot(wy,vec3f(1.)))/total;
-                    let footprint=select(bitcast<f32>(frame(49)),1.,cab);
+                    let ratio=select(vec2f(1.),size/max(vec2f(1.),vec2f(f32(frame(74)),f32(frame(75)))),native_cab);
+                    let footprint=select(vec2f(bitcast<f32>(frame(49))),ratio,cab);
                     if !depth_only && (frame(48)==4u || frame(51)==index) && (flags&128u)==0u {
                         let dims=resident_size(select(data[material],data[material+1],data[material]==0u));
-                        let ax=length(dx*dims)*footprint;
-                        let ay=length(dy*dims)*footprint;
+                        let ax=length(dx*dims)*footprint.x;
+                        let ay=length(dy*dims)*footprint.y;
                         let aniso=f32(max(frame(50),frame(52)>>8u));
                         lod=log2(max(1.,max(min(ax,ay),max(ax,ay)/max(1.,aniso))));
                     }
-                    let paint=sample_material(material,color,tc,dx*footprint,dy*footprint,surface==1u);
+                    let paint=sample_material(material,color,tc,dx*footprint.x,dy*footprint.y,surface==1u);
                     color=paint.diffuse;
                     emission=paint.emission;
                 } else if mip!=0 {
@@ -270,13 +282,16 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                         result.overlay_depth=depth;
                     }
                     if ordered {
+                        let pane=Pane(depth,order,select(color,vec4f(0.),(flags&8u)!=0u),emission*color.a);
+                        var pos=min(layers,16u);
                         layers+=1u;
-                        if depth<next_depth || (depth==next_depth && order<next_order) {
-                            next_depth=depth;
-                            next_order=order;
-                            next_color=select(color,vec4f(0.),(flags&8u)!=0u);
-                            next_light=emission*color.a;
+                        while pos>0u {
+                            let prev=panes[pos-1u];
+                            if !before(pane,prev) {break;}
+                            if pos<16u {panes[pos]=prev;}
+                            pos--;
                         }
+                        if pos<16u {panes[pos]=pane;}
                     } else if (flags&8u)!=0 {
                         let halo=data[material+7]>>24u;
                         let physical=frame(16)!=0u && data[frame(16)+34]!=0u;
@@ -353,12 +368,14 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
             }
         }
         if layer>0u {
-            if layers==0u {break;}
-            last_order=next_order;
-            last_depth=next_depth;
-            cab_over=vec4f(next_color.rgb,1.)*next_color.a+cab_over*(1.-next_color.a);
-            cab_light=next_light+cab_light*(1.-next_color.a);
-            if layers==1u {break;}
+            for(var j=0u;j<min(layers,16u);j++){
+                let pane=panes[j];
+                last_order=pane.order;
+                last_depth=pane.depth;
+                cab_over=vec4f(pane.color.rgb,1.)*pane.color.a+cab_over*(1.-pane.color.a);
+                cab_light=pane.light+cab_light*(1.-pane.color.a);
+            }
+            if layers<=16u {break;}
         }
     }
     if accum.a>0. {
@@ -374,9 +391,14 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
     return result;
 }
 fn pixel_main(xy:vec2u,depth_only:bool){
-    if xy.x>=data[1] || xy.y>=data[2] {return;}
-    let index=xy.y*data[1]+xy.x;
-    let bin=frame(3)+130*(xy.y/8*((data[1]+7)/8)+xy.x/8);
+    let native_cab=frame(18)>=2u;
+    let src=vec2u(data[1],data[2]);
+    let dst=select(src,vec2u(frame(74),frame(75)),native_cab);
+    if any(xy>=dst) {return;}
+    let ratio=vec2f(src)/vec2f(dst);
+    let coord=min(vec2u((vec2f(xy)+0.5)*ratio),src-1u);
+    let index=coord.y*src.x+coord.x;
+    let bin=frame(3)+130*(coord.y/8*((src.x+7)/8)+coord.x/8);
     // Standard sample locations in sixteenths of a pixel. Each pattern
     // starts at count - 1, preserving the original rotated 4x grid.
     let pattern=array<vec2f,15>(
@@ -385,18 +407,30 @@ fn pixel_main(xy:vec2u,depth_only:bool){
         vec2f(6,2),vec2f(14,6),vec2f(2,10),vec2f(10,14),
         vec2f(9,5),vec2f(7,11),vec2f(13,9),vec2f(5,3),
         vec2f(3,13),vec2f(1,7),vec2f(11,15),vec2f(15,1));
-    let count=frame(22);
+    let count=select(frame(22),1u,native_cab);
     let weight=1./f32(count);
     var depth=1.;
     var color=vec4f(0.);
     var emission=vec3f(0.);
     var nearest=Sample();
     for(var lane=0u;lane<count;lane++){
-        let value=raster(vec2f(xy)+pattern[count-1u+lane]/16.,bin,(f32(lane)+0.5)*weight,depth_only,index);
+        let value=raster((vec2f(xy)+pattern[count-1u+lane]/16.)*ratio,bin,(f32(lane)+0.5)*weight,depth_only,index);
         depth=min(depth,value.depth);
         color+=value.color*weight;
         emission+=value.emission*weight;
         if value.nearest>=nearest.nearest {nearest=value;}
+    }
+    if native_cab {
+        // Keep the reconstructed view through transparent windows. Only
+        // opaque instruments and their ordered overlays replace the output.
+        if depth>0. {
+            let axis=column(frame(16)+36).xyz;
+            let shade=saturate((178./255.)*(1.+saturate(dot(nearest.normal,axis))));
+            data[frame(76)+xy.y*dst.x+xy.x]=pack4x8unorm(vec4f(color.rgb*shade+emission,1.));
+        } else if frame(18)==3u {
+            data[frame(76)+xy.y*dst.x+xy.x]=0u;
+        }
+        return;
     }
     data[data[5]+index]=bitcast<u32>(depth);
     if depth_only {

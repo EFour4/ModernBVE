@@ -239,6 +239,8 @@ pub struct Frame<D: Device> {
     raw: u32,
     nearest: u32,
     reset_history: bool,
+    cab_plane: Option<u32>,
+    upscale_extent: Option<[u32; 2]>,
     pub(crate) lighting: Option<LightingHistory>,
     view: View,
 }
@@ -339,6 +341,19 @@ impl<D: Device> Frame<D> {
         let words = data
             .get(offset..offset.saturating_add(n))
             .ok_or(Invalid("capture buffer"))?;
+        if let Some(plane) = self.cab_plane
+            && offset == self.output as usize
+        {
+            let start = plane as usize;
+            let overlay = data
+                .get(start..start.saturating_add(n))
+                .ok_or(Invalid("cab image size"))?;
+            return Ok(words
+                .iter()
+                .zip(overlay)
+                .flat_map(|(&base, &cab)| if cab == 0 { base } else { cab }.to_le_bytes())
+                .collect());
+        }
         Ok(words.iter().flat_map(|v| v.to_le_bytes()).collect())
     }
 
@@ -389,7 +404,7 @@ pub struct Renderer<D: Device> {
     pub(crate) upscale_target: Option<([u32; 2], u8)>,
     pub(crate) vehicle_start: u32,
     coverage_samples: u32,
-    output_words: u32,
+    vendor_output: Option<[u32; 2]>,
     phase: u32,
     last: Option<Frame<D>>,
     history_valid: bool,
@@ -513,7 +528,7 @@ impl<D: Device> Renderer<D> {
             vehicle_start: u32::MAX,
             taa: compile(include_str!("taa.wgsl"), "resolve")?,
             coverage_samples: 4,
-            output_words: 0,
+            vendor_output: None,
             last: None,
             history_valid: false,
             spare: None,
@@ -533,8 +548,8 @@ impl<D: Device> Renderer<D> {
 
     /// Reserve space for a native resolution temporal resolve immediately
     /// before the UI atlas in the presentation tail.
-    pub fn set_output_words(&mut self, words: u32) {
-        self.output_words = words;
+    pub fn set_vendor_output(&mut self, extent: Option<[u32; 2]>) {
+        self.vendor_output = extent;
     }
 
     /// Page-local IDs and transforms changed, but the ping-pong storage
@@ -680,7 +695,7 @@ impl<D: Device> Renderer<D> {
         let mut data = job.input_words;
         let mut words = layout.words;
         let base = data.len();
-        const FRAME_WORDS: u32 = 81;
+        const FRAME_WORDS: u32 = 84;
         // Reserve the common case in one growth. Visibility produces a
         // tightly sized header, then draw records, two transforms per draw
         // and lighting data would otherwise repeatedly copy that header.
@@ -950,19 +965,51 @@ impl<D: Device> Renderer<D> {
                 ow.checked_mul(oh).ok_or(Invalid("upscaled image size"))?,
             )?;
             data[base + 74..base + 78].copy_from_slice(&[ow, oh, output, u32::from(sharpness)]);
+            // Accumulate subpixel information on the display grid. Copy only
+            // from a compatible frame with valid motion and depth history.
+            if data[base + 11] != 0
+                && [ow, oh] != [w, h]
+                && history.is_some_and(|last| last.upscale_extent == Some([ow, oh]))
+            {
+                data[base + 81] = allocate(&mut words, ow * oh)?;
+                data[base + 82..base + 84]
+                    .copy_from_slice(&view.jitter.to_array().map(f32::to_bits));
+            }
         }
+        // DX12 evaluates the vendor SDK during present. Keep a separate
+        // native plane immediately after its output for the HUD compositor.
+        let mut cab_plane = None;
         let tail = if self.presentation.is_empty() {
             0
         } else {
             let count = u32::try_from(self.presentation.len() + 1)
                 .map_err(|_| Invalid("presentation metadata"))?;
-            if self.output_words != 0 && self.upscale_target.is_none() {
-                output = allocate(&mut words, self.output_words)?;
+            if let Some([ow, oh]) = self.vendor_output
+                && self.upscale_target.is_none()
+            {
+                output = allocate(
+                    &mut words,
+                    ow.checked_mul(oh).ok_or(Invalid("vendor image size"))?,
+                )?;
+                if cab_start < draws.len() && debug.aov == Aov::Final && [ow, oh] != [w, h] {
+                    let offset = allocate(&mut words, ow * oh)?;
+                    cab_plane = Some(offset);
+                    data[base + 74..base + 77].copy_from_slice(&[ow, oh, offset]);
+                }
             }
             allocate(&mut words, count)?;
             allocate(&mut words, self.atlas.len_words())?;
             count
         };
+        // Bit 31 in the presentation offset indicates a second image.
+        // A u32 byte size limits storage word indices to the low 30 bits.
+        let display = [data[base + 74], data[base + 75]];
+        let cab_replay = (cab_start < draws.len()
+            && output != color
+            && debug.aov == Aov::Final
+            && !display.contains(&0)
+            && display != [w, h])
+        .then_some((layout.words + 18, display));
         // Ping-pong storage retains the previous image until all three
         // history copies finish. Upload only transforms and draw metadata.
         let buffer = match self.spare.take() {
@@ -990,7 +1037,8 @@ impl<D: Device> Renderer<D> {
         encoder.mark(Pass::Upload);
         let input = device.create_buffer(BufferKind::Storage, &data)?;
         if tail != 0 {
-            self.presentation.push(output);
+            self.presentation
+                .push(output | (u32::from(cab_plane.is_some()) << 31));
             let metadata = device.create_buffer(BufferKind::Storage, &self.presentation)?;
             self.presentation.clear();
             self.atlas.copy(
@@ -1029,6 +1077,15 @@ impl<D: Device> Renderer<D> {
             encoder.copy_words(src, 0, &buffer, dst, count)?;
         }
         if let Some(last) = history {
+            if data[base + 81] != 0 {
+                encoder.copy_words(
+                    &last.buffer,
+                    last.output,
+                    &buffer,
+                    data[base + 81],
+                    display[0] * display[1],
+                )?;
+            }
             for (src, dst) in [
                 (last.depth, layout.previous_depth),
                 (last.color, old_color),
@@ -1075,6 +1132,17 @@ impl<D: Device> Renderer<D> {
                 encoder.dispatch(kernel, &buffer, [ow.div_ceil(8), oh.div_ceil(8), 1])?;
             }
         }
+        if let Some((phase, [ow, oh])) = cab_replay {
+            // Phase two shares the original bins and material descriptors.
+            // No extra submission or CPU readback is needed.
+            let marker = device.create_buffer(
+                BufferKind::Storage,
+                &[if cab_plane.is_some() { 3 } else { 2 }],
+            )?;
+            encoder.mark(Pass::Ui);
+            encoder.copy_words(&marker, 0, &buffer, phase, 1)?;
+            encoder.dispatch(raster, &buffer, [ow.div_ceil(8), oh.div_ceil(8), 1])?;
+        }
         device.queue().submit(encoder)?;
         self.input_words = data;
         self.phase = (phase + 1) % 16;
@@ -1092,6 +1160,8 @@ impl<D: Device> Renderer<D> {
             motion,
             nearest,
             reset_history,
+            cab_plane,
+            upscale_extent: self.upscale_target.map(|x| x.0),
             pick,
             diagnostic_color,
             lighting: lit.as_ref().and_then(|l| l.history),

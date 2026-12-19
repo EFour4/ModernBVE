@@ -246,8 +246,8 @@ impl<D: AccelerationDevice> LitRenderer<D> {
     pub fn set_vehicle_start(&mut self, start: usize) {
         self.base.vehicle_start = u32::try_from(start).unwrap_or(u32::MAX);
     }
-    pub fn set_output_words(&mut self, words: u32) {
-        self.base.set_output_words(words);
+    pub fn set_vendor_output(&mut self, extent: Option<[u32; 2]>) {
+        self.base.set_vendor_output(extent);
     }
 
     /// Images are decoded and color-keyed by openbve-formats.
@@ -480,7 +480,7 @@ impl<D: Device> LightingPlan<'_, D> {
                 }
                 // The CPU upload clears frame word 80, the GPU strip counter.
                 if self.resolution >= 1024 && self.shadows.strength > 0. {
-                    data[base + 79] = allocate(words, 4 * 65536)?;
+                    data[base + 79] = allocate(words, 4 * 262144)?;
                 }
                 header[7] = allocate(
                     words,

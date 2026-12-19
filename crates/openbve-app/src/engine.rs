@@ -622,6 +622,7 @@ impl<'a> Engine<'a> {
             effective
         })?;
         if let Some(plugin) = &self.plugin {
+            self.world.apply_wayside(&plugin.wayside);
             let player = self
                 .world
                 .train_mut(self.id)

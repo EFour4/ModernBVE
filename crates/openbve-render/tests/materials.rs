@@ -325,6 +325,68 @@ fn physical<D: AccelerationDevice>(
             "cab {pixel:?} expected {expected:?}"
         );
     }
+    // More than one batch of ordered, coplanar panes. Only the final
+    // pane is red, so losing the tail or ignoring draw order is visible.
+    let mut panes = vec![rear; 140];
+    let mut door = MaterialState::new(&display, Some(door_id), None);
+    door.texture_shift = [0., 0.5];
+    panes.push(Draw {
+        material: Some(door),
+        ..rear
+    });
+    renderer.reset();
+    renderer.set_vehicle_start(0);
+    let frame = renderer.render(
+        &device,
+        camera,
+        &mut page,
+        Scene {
+            draws: &panes,
+            roughness: &[],
+            mips: &[],
+            runs: &[],
+            sun: Vec3::NEG_Z,
+            probes: &[],
+        },
+    )?;
+    let pixel = frame.read(&device)?.rgba[8 * 16 + 8];
+    assert!(
+        pixel[0].abs_diff(120) <= 1 && pixel[2].abs_diff(120) <= 1,
+        "glass {pixel:?}"
+    );
+
+    // A native cab needs real output pixels, including at odd display
+    // sizes. Exercise history reuse on the second frame.
+    renderer.reset();
+    renderer.set_environment(Environment {
+        background: 0..0,
+        cab_start: 0,
+        headlamp: eye,
+        wetness: 0.,
+        darkness: 0.,
+        seconds: 0.,
+    });
+    renderer.set_compute_upscale(Some(([31, 25], 50)));
+    for _ in 0..2 {
+        let frame = renderer.render(
+            &device,
+            camera,
+            &mut page,
+            Scene {
+                draws: &[Draw {
+                    material: Some(panel),
+                    ..rear
+                }],
+                roughness: &[],
+                mips: &[],
+                runs: &[],
+                sun: Vec3::NEG_Z,
+                probes: &[],
+            },
+        )?;
+        let output = frame.capture_color(&device, Some([31, 25]))?;
+        assert_eq!(&output[(12 * 31 + 15) * 4..][..4], &red);
+    }
     Ok(())
 }
 

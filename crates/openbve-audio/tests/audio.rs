@@ -252,7 +252,7 @@ fn axle_crossfades_flange_and_joint() {
 }
 
 #[test]
-fn motor_tables_select_track_interpolate_and_scale() {
+fn motor_tables_round_ties_to_even_and_scale() {
     let row = MotorEntry {
         index: 4,
         pitch: 0.5,
@@ -277,8 +277,8 @@ fn motor_tables_select_track_interpolate_and_scale() {
             Some((
                 4,
                 Playback {
-                    pitch: 1.,
-                    gain: 0.25
+                    pitch: 0.5,
+                    gain: 0.125
                 }
             )),
             None
@@ -371,5 +371,54 @@ fn live_voice_limit_keeps_loop_phase_and_expires_virtual_one_shots() -> Result<(
     mixer.set_voice_limit(2);
     mixer.render(Listener::default(), &mut out);
     assert!(out[0][0] > 0.1 && out[1][0] == 0.);
+    Ok(())
+}
+
+#[test]
+fn cab_mix_retains_both_motor_layers_under_voice_pressure() -> Result<(), AudioError> {
+    let mut mixer = Mixer::new(8000)?;
+    mixer.set_voice_limit(16);
+    let near = Emitter {
+        radius: 10.,
+        ..Emitter::default()
+    };
+    // Run and ATS loops have high nominal gain even during silent portions.
+    for _ in 0..32 {
+        mixer.play(Clip::mono(8000, vec![0.])?, near, Playback::default(), true);
+    }
+    let row = MotorEntry {
+        index: 0,
+        pitch: 1.,
+        gain: 1.,
+    };
+    let tables = MotorTables {
+        p1: vec![row],
+        p2: vec![MotorEntry { index: 1, ..row }],
+        b1: vec![],
+        b2: vec![],
+    };
+    let bank = SoundBank::from([
+        (Sound::Motor(0), Clip::mono(8000, vec![0.4, 0.])?),
+        (Sound::Motor(1), Clip::mono(8000, vec![0., 0.2])?),
+    ]);
+    let mut car = CarAudio::default();
+    let mut state = CarSoundState {
+        emitter: Emitter {
+            position: DVec3::Z * 38.,
+            ..near
+        },
+        acceleration: 1.,
+        max_acceleration: 1.,
+        wheel_speed: 10.,
+        ..CarSoundState::default()
+    };
+    let mut out = [[0.; 2]; 2];
+    car.update(&mut mixer, &bank, &tables, state, 1. / 120.);
+    mixer.render(Listener::default(), &mut out);
+    assert!(out.iter().all(|frame| frame[0] > 0.01));
+    state.acceleration = 0.;
+    car.update(&mut mixer, &bank, &tables, state, 1. / 120.);
+    mixer.render(Listener::default(), &mut out);
+    assert_eq!(out, [[0.; 2]; 2]);
     Ok(())
 }
