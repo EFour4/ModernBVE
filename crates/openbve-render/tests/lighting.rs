@@ -527,6 +527,12 @@ fn validate<D: AccelerationDevice>(device: &D) -> Result<()> {
         let (colored, _) = render(&mut renderer, &mut page, &[surface, door], &[], &[])?;
         assert_eq!(colored.current[center], [40, 64, 72, 255]);
         assert_eq!(colored.current[center + 24], [80, 96, 96, 255]);
+        renderer.set_route_fog(Some(openbve_formats::route::Fog {
+            range: Some((0., 1.)),
+            color: [32, 71, 126],
+        }));
+        let (fogged, _) = render(&mut renderer, &mut page, &[surface, door], &[], &[])?;
+        assert_eq!(fogged.current[center + 24], [32, 71, 126, 255]);
 
         // OpenBVE/Graphics/NewRenderer.cs:320-336 sets both terms to
         // LightGrey (178/255) for the cab, even under coloured route light.
@@ -542,6 +548,7 @@ fn validate<D: AccelerationDevice>(device: &D) -> Result<()> {
         renderer.set_environment(environment(0));
         let (protected, _) = render(&mut renderer, &mut page, &[surface, door], &[], &[])?;
         assert_eq!(protected.current[center], surface.color);
+        renderer.set_route_fog(None);
         let dim = renderer
             .render(
                 device,

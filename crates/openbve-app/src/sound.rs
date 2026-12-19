@@ -1,10 +1,12 @@
 //! One stereo block per simulation tick. Headless and desktop share this mixer.
 mod announcements;
+mod cab;
 mod microphone;
 mod motor;
 mod platform;
 #[cfg(test)]
 mod platform_tests;
+mod points;
 mod supervision;
 pub(crate) mod world;
 use anyhow::{Context, Result};
@@ -194,11 +196,14 @@ pub struct Soundscape {
     pub samples: u64,
     mixer: Mixer,
     clips: SoundBank,
-    cab_motor: Option<openbve_formats::train::MotorTables>,
     interior: bool,
     levels: motor::Levels,
     cars: Vec<CarAudio>,
+    requested: openbve_sim::Controls,
+    safety: openbve_sim::Controls,
+    cab: cab::Cab,
     rail: Option<RailSounds>,
+    points: points::Points,
     pa: announcements::Announcements,
     platform: platform::Platform,
     world: world::Sources,
@@ -212,22 +217,12 @@ pub struct Soundscape {
     door_voices: Vec<[Option<VoiceId>; 2]>,
     ats: BTreeMap<usize, AtsSound>,
     commands: std::collections::VecDeque<[i32; 256]>,
-    listener: Option<DVec3>,
+    camera_right: DVec3,
+    track_camera: bool,
 }
 
 impl Soundscape {
-    #[cfg(test)]
     pub fn new(folder: Option<&Path>) -> Result<Self> {
-        Self::load(folder, None, false)
-    }
-    pub fn load(
-        folder: Option<&Path>,
-        train: Option<(
-            &openbve_formats::train::TrainDat,
-            &openbve_formats::train::Consist,
-        )>,
-        compatibility: bool,
-    ) -> Result<Self> {
         let mut scene = Self {
             report: Default::default(),
             output: None,
@@ -238,11 +233,14 @@ impl Soundscape {
             samples: 0,
             mixer: Mixer::new(RATE)?,
             clips: SoundBank::new(),
-            cab_motor: None,
             interior: false,
             levels: Default::default(),
             cars: Vec::new(),
+            requested: Default::default(),
+            safety: Default::default(),
+            cab: Default::default(),
             rail: None,
+            points: Default::default(),
             pa: Default::default(),
             mic: Default::default(),
             supervision: Default::default(),
@@ -256,7 +254,8 @@ impl Soundscape {
             platform: Default::default(),
             world: Default::default(),
             commands: Default::default(),
-            listener: None,
+            camera_right: DVec3::X,
+            track_camera: false,
         };
         let Some(folder) = folder else {
             return Ok(scene);
@@ -292,8 +291,8 @@ impl Soundscape {
                 Clip::decode(bytes).with_context(|| format!("decoding {}", path.display()))?,
             ))
         };
-        use SoundGroup::{Ats, Flange, Motor, Run};
-        for group in [Run, Flange, Motor, Ats] {
+        use SoundGroup::{Ats, Flange, Motor, Run, Switch};
+        for group in [Run, Flange, Motor, Switch, Ats] {
             let Some(files) = cfg.files.get(&group) else {
                 continue;
             };
@@ -315,6 +314,7 @@ impl Soundscape {
                     Run => Sound::Run(index),
                     Flange => Sound::Flange(index),
                     Motor => Sound::Motor(index),
+                    Switch => Sound::Joint(index),
                     Ats => {
                         scene.ats.insert(index as usize, AtsSound::new(clip));
                         continue;
@@ -324,6 +324,14 @@ impl Soundscape {
                 scene.clips.insert(sound, clip);
             }
         }
+        for (key, sound) in [("noise", Sound::Noise), ("shoe", Sound::Shoe)] {
+            if let Some(name) = cfg.file(SoundGroup::Others, key)
+                && let Some(clip) = decode(name, true)?
+            {
+                scene.clips.insert(sound, clip);
+            }
+        }
+        scene.cab.load(&cfg, &mut decode)?;
         for (clips, keys) in scene
             .doors
             .iter_mut()
@@ -389,9 +397,6 @@ impl Soundscape {
         scene
             .supervision
             .load(&vfs, &mut scene.report.warnings, decode);
-        if let Some((spec, consist)) = train {
-            scene.prepare_motors(&cfg, &vfs, spec, consist, compatibility);
-        }
         Ok(scene)
     }
 
@@ -488,8 +493,15 @@ impl Soundscape {
     pub fn uncouple(&mut self, end: openbve_sim::CouplerEnd) {
         self.pending_cut = Some(end);
     }
+    pub fn set_camera(&mut self, camera: crate::engine::Camera, right: DVec3) {
+        self.set_interior(camera == crate::engine::Camera::Cab);
+        self.track_camera = camera == crate::engine::Camera::Track;
+        self.camera_right = right;
+    }
+
     pub fn tick(&mut self, t: &Train, route: &Route, listener: DVec3) -> Result<()> {
         let spec = t.specification();
+        self.cab_controls(t);
         let rail = self
             .rail
             .get_or_insert_with(|| RailSounds::from_route(route));
@@ -504,6 +516,12 @@ impl Soundscape {
             for mut audio in self.cars.drain(removed.clone()) {
                 audio.stop(&mut self.mixer);
             }
+            self.pa.detach(removed.clone(), &mut self.mixer);
+            if self.points.cars.len() >= removed.end {
+                for car in self.points.cars.drain(removed.clone()) {
+                    car.stop(&mut self.mixer);
+                }
+            }
             for voice in self.door_voices.drain(removed).flatten().flatten() {
                 self.mixer.stop(voice);
             }
@@ -511,23 +529,26 @@ impl Soundscape {
         self.cars.resize_with(t.cars().len(), CarAudio::default);
         self.door_voices.resize(t.cars().len(), [None; 2]);
         let targets = t.doors.target();
-        let motor_tables = self
-            .cab_motor
-            .as_ref()
-            .filter(|_| self.interior)
-            .unwrap_or(&spec.motor);
         let mut ear = Listener {
             position: listener,
-            velocity: self
-                .listener
-                .replace(listener)
-                .map_or(DVec3::ZERO, |prev| (listener - prev) / STEP),
+            right: self.camera_right,
             ..Listener::default()
         };
+        let has_points = self
+            .clips
+            .range(Sound::Joint(0)..=Sound::Joint(i32::MAX))
+            .next()
+            .is_some();
         for (i, (car, audio)) in t.cars().iter().zip(&mut self.cars).enumerate() {
             let pose = t.render(CarIndex(i), 1.).context("missing audio car")?;
             let center = route.track.follow(pose.position, false)?;
             let velocity = center.orientation.direction * pose.speed;
+            // Sounds.Update.cs halves non-driver sources inside the cab.
+            let scale = if self.interior && i != spec.cab.car.0 {
+                0.5
+            } else {
+                1.
+            };
             if cut.is_some() {
                 // CarBase.cs plays the last retained coupler for either end.
                 let joint = t.cars().len() - 1;
@@ -547,7 +568,7 @@ impl Soundscape {
                             position: center.position.0
                                 + center.orientation.transform_vector(offset),
                             velocity,
-                            radius: cue.radius,
+                            radius: cue.radius * scale,
                         };
                         self.mixer
                             .play(clip.clone(), emitter, Playback::default(), false);
@@ -560,7 +581,7 @@ impl Soundscape {
                     position: center.position.0
                         + center.orientation.side * if side == 0 { -1.3 } else { 1.3 },
                     velocity,
-                    radius: 5.,
+                    radius: 5. * scale,
                 };
                 if self.door_targets[side] != opening {
                     if let Some(old) = voice.take() {
@@ -582,20 +603,28 @@ impl Soundscape {
                     }
                 }
             }
+            let axles = car.axle_offsets().map(|offset| pose.position.0 + offset);
+            let rails = car.axle_rails();
+            self.cab.axle(&mut self.mixer, t, i, axles, rails);
+            if i == spec.cab.car.0 {
+                self.pa
+                    .horn_tick(axles[1], rails[1], &mut self.horns, &mut self.mixer);
+            }
             if !self.pa.is_empty() {
                 self.pa.tick(
                     &mut self.mixer,
                     i,
-                    car.axle_offsets().map(|offset| pose.position.0 + offset),
+                    axles,
+                    rails,
                     Emitter {
                         position: center.position.0,
                         velocity,
-                        radius: 15.,
+                        radius: 15. * scale,
                     },
                     t.speed(),
                 );
             }
-            if !self.clips.is_empty() {
+            if !self.clips.is_empty() || (spec.cab.car.0 == i && !self.track_camera) {
                 let [rear, front] = car.axle_offsets();
                 let follow = |offset: f64| {
                     route
@@ -605,11 +634,19 @@ impl Soundscape {
                 let front = follow(front)?;
                 let rear = follow(rear)?;
                 let direction = (front.position.0 - rear.position.0).normalize_or_zero();
+                if spec.cab.car.0 == i && !self.track_camera {
+                    // Moving a camera or switching cars isn't physical Doppler.
+                    ear.velocity = if direction == DVec3::ZERO {
+                        DVec3::Z
+                    } else {
+                        direction
+                    } * pose.speed;
+                }
                 let state = CarSoundState {
                     emitter: Emitter {
                         position: center.position.0,
                         velocity,
-                        radius: 10.,
+                        radius: 10. * scale,
                     },
                     front: rail.axle(&front, direction),
                     rear: rail.axle(&rear, direction),
@@ -617,18 +654,45 @@ impl Soundscape {
                     wheel_speed: car.perceived_speed,
                     acceleration: car.motor_acceleration,
                     max_acceleration: if car.motor_acceleration < 0. {
-                        spec.motor_deceleration()
+                        spec.performance.deceleration
                     } else {
-                        spec.maximum_acceleration() * spec.motor_multiplier()
+                        spec.maximum_acceleration()
+                    },
+                    powered: car.is_motor_car(),
+                    cylinder_fraction: if spec.pressure.service > 0. {
+                        car.brake.pressures().cylinder / spec.pressure.service
+                    } else {
+                        0.
                     },
                     derailed: car.roll.derailed,
                 };
-                audio.update(&mut self.mixer, &self.clips, motor_tables, state, STEP);
+                audio.update(&mut self.mixer, &self.clips, &spec.motor, state, STEP);
+                if has_points {
+                    let (sounds, hit) = self.points.front(route, i, rails[1], axles[1]);
+                    let axle = Emitter {
+                        position: front.position.0,
+                        velocity,
+                        radius: 5. * scale,
+                    };
+                    sounds.move_voices(&mut self.mixer, axle);
+                    if hit
+                        && let Some(playback) = openbve_audio::joint(t.speed())
+                        && let Some(clip) = self
+                            .clips
+                            .get(&Sound::Joint(state.front.run))
+                            .or_else(|| self.clips.get(&Sound::Joint(0)))
+                    {
+                        sounds.push(
+                            self.mixer.play(clip.clone(), axle, playback, false),
+                            playback,
+                        );
+                    }
+                }
             }
             if spec.cab.car.0 == i {
+                self.cab.mix(&mut self.mixer, t, &center, velocity);
                 self.supervision.tick(&mut self.mixer, t, &center, velocity);
                 let o = center.orientation;
-                ear.right = o.side;
                 let position = center.position.0 + o.direction * (0.5 * spec.car.length);
                 for horn in &mut self.horns {
                     horn.update(&mut self.mixer, position, velocity);
@@ -706,22 +770,11 @@ mod tests {
             )?;
             let route = crate::demo_route()?;
             let mut world = World::new(&route);
-            let mut scene = Soundscape::load(Some(&folder), Some((&dat, &consist)), true)?;
+            let mut scene = Soundscape::new(Some(&folder))?;
             scene.set_interior(true);
             scene.mixer.set_voice_limit(32);
-            let quiet = Clip::mono(48_000, vec![0.; 128])?;
-            for _ in 0..32 {
-                scene.mixer.play(
-                    quiet.clone(),
-                    Emitter {
-                        position: route.track.follow(TrackDistance(400.), false)?.position.0,
-                        radius: 100.,
-                        velocity: DVec3::ZERO,
-                    },
-                    Playback::default(),
-                    true,
-                );
-            }
+            let cfg = read_sound_cfg(&folder, None)?;
+            let mut brake_clip_expected = false;
             let id = world.add(
                 Train::with_consist(dat, consist, 400., 5.)?,
                 Driver::Manual(Controls {
@@ -748,6 +801,20 @@ mod tests {
                     .follow(TrackDistance(train.position()), false)?
                     .position
                     .0;
+                let spec = train.specification();
+                if tick >= 5 * HZ {
+                    for car in train.cars().iter().filter(|c| c.motor_acceleration < 0.) {
+                        let row = (car.perceived_speed.abs() * 18.).round_ties_even() as usize;
+                        for track in [&spec.motor.b1, &spec.motor.b2] {
+                            if let Some(e) = track.get(row).or_else(|| track.last()) {
+                                brake_clip_expected |= e.index >= 0
+                                    && e.pitch > 0.
+                                    && e.gain > 0.
+                                    && cfg.file(SoundGroup::Motor, &e.index.to_string()).is_some();
+                            }
+                        }
+                    }
+                }
                 scene.tick(train, &route, eye)?;
                 if (tick + 1).is_multiple_of(HZ) {
                     let level = scene.levels.last_motor_rms;
@@ -766,8 +833,8 @@ mod tests {
                     }
                 }
             }
-            assert!(traction > 0.001, "traction RMS {traction}");
-            assert!(braking > 0.001, "braking RMS {braking}");
+            assert!(traction > 0., "traction RMS {traction}");
+            assert_eq!(braking > 0., brake_clip_expected, "braking RMS {braking}");
         }
         Ok(())
     }

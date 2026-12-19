@@ -35,6 +35,7 @@ pub struct Route {
     pub settings: Settings,
     /// Block zero in this vector corresponds to config.first_block.
     pub blocks: Vec<Block>,
+    fog_keys: Vec<(TrackDistance, Fog)>,
     pub track: Track,
     pub secondary: Map<RailId, Vec<Track>>,
     pub stations: Vec<Station>,
@@ -45,7 +46,61 @@ pub struct Route {
     pub commands: Vec<Command>,
     pub warnings: Vec<DiagnosticWarning>,
 }
+// CsvRwRouteParser.ApplyRouteData. Store explicit changes once, including
+// the flat part before a legacy ramp. Seeking then needs no event replay.
+fn fog_keys(settings: &Settings, blocks: &[Block]) -> Vec<(TrackDistance, Fog)> {
+    let mut keys = Vec::new();
+    let step = settings.config.interval.0;
+    let mut previous = Fog {
+        range: None,
+        color: [128; 3],
+    };
+    for (i, block) in blocks.iter().enumerate().filter(|(_, b)| b.fog_defined) {
+        let Some(fog) = block.fog else { continue };
+        let start = (settings.config.first_block.0 + i) as f64 * step;
+        if start == 0. || settings.fog_transition {
+            if start > 0. && keys.is_empty() {
+                keys.push((TrackDistance(-step), previous));
+            }
+            keys.push((TrackDistance(start), fog));
+        } else {
+            if keys.last().is_none_or(|(at, _)| at.0 < start) {
+                keys.push((TrackDistance(start), previous));
+            }
+            keys.push((TrackDistance(start + step), fog));
+        }
+        previous = fog;
+    }
+    keys
+}
+
 impl Route {
+    /// NewRenderer.cs interpolates distance and RGB bytes in single precision.
+    pub fn fog_at(&self, camera: TrackDistance, viewing_distance: f64) -> Option<Fog> {
+        let keys = &self.fog_keys;
+        let i = keys.partition_point(|(at, _)| at.0 <= camera.0);
+        let &(a, from) = keys.get(i.saturating_sub(1))?;
+        let &(b, to) = keys.get(i).unwrap_or(&(a, from));
+        let t = if b.0 > a.0 {
+            ((camera.0 - a.0) / (b.0 - a.0)) as f32
+        } else {
+            0.
+        };
+        let mix = |x: f32, y: f32| x * (1. - t) + y * t;
+        let clear = (viewing_distance * 4. / 3.).max(800.);
+        let range = |fog: Fog| fog.range.unwrap_or((clear, clear * 2.));
+        let (x, y) = range(from);
+        let (u, v) = range(to);
+        let start = f64::from(mix(x as f32, u as f32));
+        let end = f64::from(mix(y as f32, v as f32));
+        (start < end && start < viewing_distance).then(|| Fog {
+            range: Some((start, end)),
+            color: std::array::from_fn(|i| {
+                mix(f32::from(from.color[i]), f32::from(to.color[i])) as u8
+            }),
+        })
+    }
+
     /// Route.CsvRw/CsvRwRouteParser.PreprocessOptions.cs overrides the
     /// user's compatibility setting only when the route supplies a mode.
     pub fn legacy_object_lighting(&self, default: bool) -> bool {
@@ -287,7 +342,9 @@ pub fn parse_with_objects(
     for point in &mut runtime.points {
         point.resolve(&blocks, settings.config);
     }
+    let fog_keys = fog_keys(&settings, &blocks);
     let mut route = Route {
+        fog_keys,
         settings,
         track,
         secondary,

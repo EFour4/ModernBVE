@@ -94,6 +94,7 @@ pub struct LitRenderer<D: AccelerationDevice> {
     environment: Option<Environment>,
     exposure: f32,
     light_distance: f32,
+    fog: Option<openbve_formats::route::Fog>,
     rr: bool,
     base: Renderer<D>,
     passes: Passes<D::Pipeline>,
@@ -140,6 +141,7 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             environment: None,
             exposure: 1.,
             light_distance: 400.,
+            fog: None,
             passes,
             base: Renderer::new(device)?,
             composite: compile(COMMON, "composite")?,
@@ -175,6 +177,9 @@ impl<D: AccelerationDevice> LitRenderer<D> {
         }
         self.classic = classic;
         Ok(())
+    }
+    pub fn set_route_fog(&mut self, fog: Option<openbve_formats::route::Fog>) {
+        self.fog = fog;
     }
     pub fn set_light_distance(&mut self, metres: f32) {
         self.light_distance = metres.max(400.);
@@ -342,6 +347,7 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             environment: self.environment.as_ref(),
             exposure: self.exposure,
             light_distance: self.light_distance,
+            fog: self.fog,
             draws: scene.draws,
             rr: self.rr,
             shadows: self.base.diagnostics.shadows.unwrap_or_default(),
@@ -383,6 +389,7 @@ pub(crate) struct LightingPlan<'a, D: Device> {
     pub(crate) environment: Option<&'a Environment>,
     exposure: f32,
     light_distance: f32,
+    fog: Option<openbve_formats::route::Fog>,
     draws: &'a [Draw<'a>],
     path_tracing: bool,
     passes: &'a Passes<D::Pipeline>,
@@ -418,7 +425,16 @@ impl<D: Device> LightingPlan<'_, D> {
     ) -> Result<Packed> {
         let n = data[1] * data[2];
         let input = data.len();
-        let mut header = [0u32; 40];
+        let mut header = [0u32; 44];
+        if let Some(fog) = self.fog
+            && let Some((start, end)) = fog.range
+            && (end as f32) > start as f32
+        {
+            let [r, g, b] = fog.color;
+            header[40] = (start as f32).to_bits();
+            header[41] = (end as f32).to_bits();
+            header[42] = u32::from_le_bytes([r, g, b, 255]);
+        }
         header[39] = self.light_distance.to_bits();
         // NewRenderer.cs:327-336 uses the light directly in view space
         // for the 3D cab. Bring that vector into the G-buffer's basis.

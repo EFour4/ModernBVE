@@ -147,11 +147,20 @@ fn modern_surface(i:u32,base:vec3f,irr:vec3f,reflection:vec3f,visible:f32)->vec3
     return pow(max(vec3f(0.),radiance*(mapped/max(peak,0.000001))),vec3f(1./2.2));
 }
 
+// default.frag linear fog. Cab faces are drawn without atmospheric fog.
+fn route_fog(i:u32,c:vec4f)->vec4f {
+    if light(42)==0u || finish(i)==7u || c.a==0. {return c;}
+    let start=bitcast<f32>(light(40));
+    let end=bitcast<f32>(light(41));
+    let visibility=saturate((end-length(position(i)))/(end-start));
+    return vec4f(mix(unpack4x8unorm(light(42)).rgb,c.rgb,visibility),c.a);
+}
+
 @compute @workgroup_size(8,8)
 fn composite(@builtin(global_invocation_id) id:vec3u){
     if id.x>=data[1] || id.y>=data[2] {return;}
     let i=id.y*data[1]+id.x;
     let lit=unpack4x8unorm(data[light(0)+i]);
     let emission=unpack4x8unorm(data[light(19)+i]);
-    data[frame(4)+i]=pack4x8unorm(lit+emission);
+    data[frame(4)+i]=pack4x8unorm(route_fog(i,lit+emission));
 }

@@ -40,18 +40,27 @@ impl Emitter {
     /// Inverse distance attenuation and equal-power panning, shared by
     /// recorded clips and the live Track.MicSound monitor.
     pub fn stereo_gain(self, listener: Listener, level: f64) -> [f32; 2] {
+        self.pan(
+            listener,
+            self.attenuate(self.position.distance(listener.position), level),
+        )
+    }
+
+    fn attenuate(self, distance: f64, level: f64) -> f64 {
         if self.radius <= 0. || !level.is_finite() {
-            return [0.; 2];
+            return 0.;
         }
-        let offset = self.position - listener.position;
-        let d = offset.length() / self.radius;
-        let gain = level
+        let d = distance / self.radius;
+        level
             * if d < 2. {
                 1. - d * d * (4. - d) / 16.
             } else {
                 1. / d
-            };
-        let pan = offset
+            }
+    }
+
+    fn pan(self, listener: Listener, gain: f64) -> [f32; 2] {
+        let pan = (self.position - listener.position)
             .normalize_or_zero()
             .dot(listener.right.normalize_or_zero())
             .clamp(-1., 1.);
@@ -87,10 +96,12 @@ struct Voice {
     looping: bool,
     cursor: f64,
     motor_layer: Option<usize>,
+    gain: f64,
+    distance_sq: f64,
 }
 
 impl Voice {
-    fn render(&mut self, listener: Listener, rate: u32, out: &mut [[f32; 2]], audible: bool) {
+    fn render(&mut self, listener: Listener, rate: u32, out: &mut [[f32; 2]], gain: f64) {
         let source = self.emitter;
         let offset = source.position - listener.position;
         let direction = offset.normalize_or_zero();
@@ -100,7 +111,7 @@ impl Voice {
         let step = self.playback.pitch * self.clip.rate() as f64 / rate as f64
             * radial(listener.velocity)
             / radial(source.velocity);
-        let [left, right] = source.stereo_gain(listener, self.playback.gain);
+        let [left, right] = source.pan(listener, gain);
         if !step.is_finite()
             || step <= 0.
             || !left.is_finite()
@@ -111,7 +122,7 @@ impl Voice {
             return;
         }
         let samples = self.clip.samples();
-        if !audible {
+        if gain <= 0. {
             self.cursor += step * out.len() as f64;
             if self.looping {
                 self.cursor %= samples.len() as f64;
@@ -195,6 +206,7 @@ impl Echo {
 /// Deterministic headless stereo mixer. Floating point output has headroom above unity.
 pub struct Mixer {
     limit: usize,
+    log_clamp: f64,
     rate: u32,
     voices: Vec<Voice>,
     next: u64,
@@ -210,6 +222,7 @@ impl Mixer {
             rate,
             voices: Vec::new(),
             limit: usize::MAX,
+            log_clamp: -15.,
             next: 0,
             echo: None,
         })
@@ -276,6 +289,8 @@ impl Mixer {
             looping,
             cursor: 0.,
             motor_layer,
+            gain: 0.,
+            distance_sq: 0.,
         });
         id
     }
@@ -305,35 +320,40 @@ impl Mixer {
     fn render_split(&mut self, listener: Listener, out: &mut [[f32; 2]], motor: &mut [[f32; 2]]) {
         out.fill([0.; 2]);
         motor.fill([0.; 2]);
-        // Virtualize quiet voices while preserving loop phase and one-shot lifetimes.
-        if self.voices.len() > self.limit {
-            let gain = |v: &Voice| {
-                v.emitter
-                    .stereo_gain(listener, v.playback.gain)
-                    .into_iter()
-                    .sum::<f32>()
-            };
-            // A trailer cab can be tens of metres ahead of the first motor.
-            // Keep one audible source for each BVE motor track when nearby
-            // run, platform and plugin loops would crowd out the entire train.
-            let mut reserved = 0;
-            for track in 0..2 {
-                if reserved == self.limit {
-                    break;
-                }
-                let candidate = self.voices[reserved..]
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, v)| v.motor_layer == Some(track) && gain(v) > 0.)
-                    .max_by(|(_, a), (_, b)| gain(a).total_cmp(&gain(b)))
-                    .map(|(i, _)| i);
-                if let Some(i) = candidate {
-                    self.voices.swap(reserved, reserved + i);
-                    reserved += 1;
+        // Sounds.Update.cs ranks scalar source gain, independent of stereo
+        // position. Adapt the distance penalty to the first excluded source.
+        for voice in &mut self.voices {
+            voice.distance_sq = voice.emitter.position.distance_squared(listener.position);
+            voice.gain = voice
+                .emitter
+                .attenuate(voice.distance_sq.sqrt(), voice.playback.gain);
+        }
+        let mut penalty = 0.;
+        if self.limit != usize::MAX {
+            let mut target = -20.;
+            if self.voices.len() > self.limit {
+                let factor = self.log_clamp.exp();
+                let score = |v: &Voice| {
+                    if v.gain > 0. {
+                        v.gain - factor * v.distance_sq
+                    } else {
+                        f64::NEG_INFINITY
+                    }
+                };
+                let (_, cutoff, _) = self.voices.select_nth_unstable_by(self.limit, |a, b| {
+                    score(b).total_cmp(&score(a)).then(a.id.0.cmp(&b.id.0))
+                });
+                if cutoff.gain > 0. {
+                    target = if cutoff.distance_sq > 0. {
+                        (cutoff.gain / cutoff.distance_sq).ln().clamp(-20., -1.)
+                    } else {
+                        -1.
+                    };
                 }
             }
-            self.voices[reserved..]
-                .select_nth_unstable_by(self.limit - reserved, |a, b| gain(b).total_cmp(&gain(a)));
+            let change = 3. * out.len() as f64 / f64::from(self.rate);
+            self.log_clamp += (target - self.log_clamp).clamp(-change, change);
+            penalty = self.log_clamp.exp();
         }
         for (i, voice) in self.voices.iter_mut().enumerate() {
             let dst = if voice.motor_layer.is_some() && !motor.is_empty() {
@@ -341,7 +361,12 @@ impl Mixer {
             } else {
                 &mut *out
             };
-            voice.render(listener, self.rate, dst, i < self.limit);
+            let gain = if i < self.limit {
+                (voice.gain - penalty * voice.distance_sq).max(0.)
+            } else {
+                0.
+            };
+            voice.render(listener, self.rate, dst, gain);
         }
         for (frame, m) in out.iter_mut().zip(motor) {
             frame[0] += m[0];

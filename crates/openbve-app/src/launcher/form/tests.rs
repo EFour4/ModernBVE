@@ -241,6 +241,12 @@ fn temporal_choices_keep_backend_and_clear_incompatible_modes() -> Result<()> {
 
 #[test]
 fn options_pages_round_trip_each_control_and_preserve_unrelated_scalars() -> Result<()> {
+    // Selecting GPU Adapter creates live DXGI and Vulkan devices. Serialize
+    // those probes with the Windows instrument and desktop renderer tests.
+    #[cfg(windows)]
+    let _gpu = crate::GPU_TEST
+        .lock()
+        .map_err(|_| anyhow::anyhow!("GPU test aborted"))?;
     let mut ui = Ui::new()?;
     let temp = tempfile::tempdir()?;
     let path = temp.path().join("options.cfg");

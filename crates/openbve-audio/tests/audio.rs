@@ -375,7 +375,7 @@ fn live_voice_limit_keeps_loop_phase_and_expires_virtual_one_shots() -> Result<(
 }
 
 #[test]
-fn cab_mix_retains_both_motor_layers_under_voice_pressure() -> Result<(), AudioError> {
+fn voice_pressure_ranks_motors_by_attenuated_gain_like_other_sources() -> Result<(), AudioError> {
     let mut mixer = Mixer::new(8000)?;
     mixer.set_voice_limit(16);
     let near = Emitter {
@@ -416,6 +416,10 @@ fn cab_mix_retains_both_motor_layers_under_voice_pressure() -> Result<(), AudioE
     car.update(&mut mixer, &bank, &tables, state, 1. / 120.);
     let mut motor = [[0.; 2]; 2];
     mixer.render_with_motors(Listener::default(), &mut out, &mut motor);
+    // Sounds.Update.cs ranks by distance-adjusted gain before panning.
+    assert_eq!(motor, [[0.; 2]; 2]);
+    mixer.set_voice_limit(34);
+    mixer.render_with_motors(Listener::default(), &mut out, &mut motor);
     assert_eq!(out, motor);
     assert!(out.iter().all(|frame| frame[0] > 0.01));
     state.acceleration = 0.;
@@ -423,5 +427,96 @@ fn cab_mix_retains_both_motor_layers_under_voice_pressure() -> Result<(), AudioE
     mixer.render_with_motors(Listener::default(), &mut out, &mut motor);
     assert_eq!(motor, [[0.; 2]; 2]);
     assert_eq!(out, [[0.; 2]; 2]);
+    Ok(())
+}
+
+#[test]
+fn bve4_power_to_brake_restarts_even_when_both_use_the_same_file() -> Result<(), AudioError> {
+    let mut mixer = Mixer::new(8000)?;
+    let entry = MotorEntry {
+        index: 0,
+        ..Default::default()
+    };
+    let tables = MotorTables {
+        p1: vec![entry],
+        b1: vec![entry],
+        p2: vec![],
+        b2: vec![],
+    };
+    let bank = SoundBank::from([(Sound::Motor(0), Clip::mono(8000, vec![1., 0., 0.])?)]);
+    let mut car = CarAudio::default();
+    let mut frame = [[0.; 2]];
+    for (acceleration, expected) in [(1., true), (0.5, false), (-1., true), (0., false)] {
+        car.update(
+            &mut mixer,
+            &bank,
+            &tables,
+            CarSoundState {
+                acceleration,
+                ..Default::default()
+            },
+            0.01,
+        );
+        mixer.render(Listener::default(), &mut frame);
+        assert_eq!(frame[0][0] > 0., expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn brake_shoe_follows_cylinder_pressure_speed_and_derailment() {
+    // BrakeSystem.cs UpdateBrakeSystem, including its low-speed polynomial.
+    for (speed, gain) in [(0., 0.), (-1., 0.404352), (5., 0.5), (22.5, 0.5 / 11.)] {
+        let state = CarSoundState {
+            speed,
+            cylinder_fraction: 0.5,
+            ..Default::default()
+        };
+        assert!((state.shoe().gain - gain).abs() < 1e-9);
+        assert_eq!(state.shoe().pitch, 1. + 1. / (speed.abs() + 1.));
+        assert_eq!(
+            CarSoundState {
+                derailed: true,
+                ..state
+            }
+            .shoe()
+            .gain,
+            0.
+        );
+    }
+}
+
+#[test]
+fn equipment_loop_only_runs_on_powered_cars_even_at_rest() -> Result<(), AudioError> {
+    let mut mixer = Mixer::new(8000)?;
+    let bank = SoundBank::from([(Sound::Noise, Clip::mono(8000, vec![0.25, 0.5])?)]);
+    let tables = MotorTables {
+        p1: vec![],
+        p2: vec![],
+        b1: vec![],
+        b2: vec![],
+    };
+    let mut car = CarAudio::default();
+    for (powered, level) in [
+        (false, 0.),
+        (true, 0.25),
+        (true, 0.5),
+        (true, 0.25),
+        (false, 0.),
+    ] {
+        car.update(
+            &mut mixer,
+            &bank,
+            &tables,
+            CarSoundState {
+                powered,
+                ..Default::default()
+            },
+            0.01,
+        );
+        let mut frame = [[0.; 2]];
+        mixer.render(Listener::default(), &mut frame);
+        assert!((frame[0][0] * 2f32.sqrt() - level).abs() < 1e-6);
+    }
     Ok(())
 }

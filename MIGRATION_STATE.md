@@ -631,3 +631,10 @@ All four checks and release build passed with 518 tests. All 108,369 LegacyConte
 - Measured the full TMLDN F1 departure with both SP1900 editions. Quiet clips now receive a fixed, peak-limited lift in unpowered cabs. The first four seconds of movement gained 12.0 dB on the original and 9.6 dB on ver2022. The R-Train launch level was unchanged.
 - Legacy compatibility now resolves omitted motor slots from matching numbered files beside the declared bank. This restores the original SP1900’s brake clips 5–7 and preserves explicit silence above about 55 km/h under power. Debug logs separate motor and full-mix RMS.
 - Verified powered and electric braking PCM on all three trains with 32 competing loops. WASAPI accepted 120/120 nonzero launch blocks. Release and all four gates passed with 560 tests. All 108,369 original content files matched. Local listening comparison is in `target/runtime/vvvf-comparison.html`.
+
+## OpenBVE parity audit · audio, controls and fog
+
+- Supersedes the D4 gain boost and guessed motor filenames. Follow explicit BVE4 motor slots, use the reference acceleration limits and mix the powered-car equipment loop, brake rub, switches, branch announcements, automatic horns, cab controls, pilot lamp and pass alarm.
+- Compared 12,135 motor states from both SP1900 editions and the R-Train against compiled C# code. All matched. Release departures produced nonzero traction PCM on TMLDN and EAL2024. The older SP1900 has silent high-speed rows and no explicit electric-brake slots. Endpoint loudness was not measured.
+- Connected absolute power, brake and reverser bindings, panel-free interior view and both CSV/RW linear fog timelines. Verified cab fog exclusion on DX11, DX12 and Vulkan and replayed Lo Wu CBTC and RM signal changes.
+- Release built and all four workspace checks passed with 575 tests. All 108,369 original files matched the manifest. See the [comparison and remaining differences](docs/OPENBVE_PARITY.md) and run `python scripts/compare-reference.py`.

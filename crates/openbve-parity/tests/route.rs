@@ -615,3 +615,36 @@ fn jump_change_ends_and_missing_section_arguments() -> Result<(), FormatError> {
     assert!(!r.warnings.is_empty());
     Ok(())
 }
+
+#[test]
+fn fog_follows_camera_in_both_directions_and_clears_to_view_distance() -> Result<(), FormatError> {
+    use openbve_math::TrackDistance;
+    let src = "With Track\n0,.Fog 50;200;1;2;3\n50,.Fog 10;100;4;6;8\n100,.Fog 0;0\n150";
+    let legacy = csv(src)?;
+    let modern = csv(&format!("Options.FogBehavior 1\n{src}"))?;
+    let first = Some(Fog {
+        range: Some((50., 200.)),
+        color: [1, 2, 3],
+    });
+    let half = Some(Fog {
+        range: Some((30., 150.)),
+        color: [2, 4, 5],
+    });
+    assert_eq!(legacy.fog_at(TrackDistance(50.), 600.), first);
+    assert_eq!(legacy.fog_at(TrackDistance(62.5), 600.), half);
+    assert_eq!(modern.fog_at(TrackDistance(25.), 600.), half);
+    assert_eq!(
+        modern
+            .fog_at(TrackDistance(75.), 600.)
+            .and_then(|f| f.range),
+        Some((405., 850.))
+    );
+    assert_eq!(modern.fog_at(TrackDistance(100.), 600.), None);
+    assert_eq!(legacy.fog_at(TrackDistance(129.), 600.), None);
+    assert_eq!(modern.fog_at(TrackDistance(0.), 600.), first);
+    assert_eq!(
+        csv("With Track\n0\n100")?.fog_at(TrackDistance(25.), 600.),
+        None
+    );
+    Ok(())
+}

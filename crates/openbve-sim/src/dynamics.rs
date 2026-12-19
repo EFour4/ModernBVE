@@ -303,6 +303,15 @@ pub struct Car {
     limiter: Limiter,
 }
 impl Car {
+    /// Current tracks in the same rear/front order as axle_offsets().
+    pub fn axle_rails(&self) -> [openbve_formats::route::RailId; 2] {
+        [self.followers[1].rail, self.followers[0].rail]
+    }
+
+    pub fn is_motor_car(&self) -> bool {
+        self.spec.motor
+    }
+
     /// Original extensions.cfg slot, stable across consist splits.
     pub fn source_index(&self) -> openbve_formats::train::CarIndex {
         self.source_index

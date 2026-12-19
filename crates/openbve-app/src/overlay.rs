@@ -76,6 +76,7 @@ pub struct State {
     pub load_log: std::sync::OnceLock<Vec<String>>,
     pub notice: Option<(f64, String)>,
     pub boarding_complete: Option<(usize, f64)>,
+    pub hide_cab: bool,
     pub show_events: bool,
     pub clock: bool,
     pub show_fps: bool,
@@ -139,6 +140,20 @@ impl State {
             }
             lines
         });
+    }
+    // ProcessControls.Digital.cs keeps the interior viewpoint and hides
+    // all player car sections. Other trains and plugin values stay live.
+    pub fn resolve_panel(&mut self, action: crate::Action) -> crate::Action {
+        use crate::Action;
+        match action {
+            Action::CabNoPanel => {
+                self.hide_cab = true;
+                return Action::Camera(crate::Camera::Cab);
+            }
+            Action::Camera(_) | Action::HeadOut(_) => self.hide_cab = false,
+            _ => {}
+        }
+        action
     }
     pub fn from_settings(settings: &crate::Config) -> Self {
         Self {
@@ -353,6 +368,7 @@ impl Overlay {
         }
         let mut embedded = false;
         if view.mode == crate::Camera::Cab
+            && !state.hide_cab
             && t.has_driver_cab()
             && let Some(folder) = &sources.train
         {

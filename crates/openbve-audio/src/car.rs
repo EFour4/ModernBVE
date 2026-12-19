@@ -8,6 +8,8 @@ pub enum Sound {
     Flange(i32),
     Motor(i32),
     Joint(i32),
+    Noise,
+    Shoe,
 }
 pub type SoundBank = BTreeMap<Sound, Clip>;
 
@@ -31,6 +33,29 @@ pub struct CarSoundState {
     pub acceleration: f64,
     pub max_acceleration: f64,
     pub derailed: bool,
+    /// TractionModel.ProvidesPower, independent of the current power notch.
+    pub powered: bool,
+    pub cylinder_fraction: f64,
+}
+
+impl CarSoundState {
+    /// Train/BrakeSystem.cs. A stopped car has no shoe friction sound.
+    pub fn shoe(self) -> Playback {
+        let speed = self.speed.abs();
+        let fade = if self.derailed {
+            0.
+        } else if speed < 5. / 3.6 {
+            speed * speed * (1.5552 - 0.746496 * speed)
+        } else if speed > 12.5 {
+            1. / (1. + 0.1 * (speed - 12.5).powi(2))
+        } else {
+            1.
+        };
+        Playback {
+            pitch: 1. + 1. / (speed + 1.),
+            gain: self.cylinder_fraction * fade,
+        }
+    }
 }
 
 /// TrainBase.Physics.cs point/joint transient.
@@ -165,7 +190,7 @@ impl CarAudio {
                 // Keep the loop phase through authored zero-volume rows.
                 playback.pitch > 0.
             } else if old.contains_key(&key) {
-                let min = if matches!(sound, Sound::Run(_)) {
+                let min = if matches!(sound, Sound::Run(_) | Sound::Shoe) {
                     0.001
                 } else {
                     0.0001
@@ -185,6 +210,10 @@ impl CarAudio {
                 active.insert(key, id);
             }
         };
+        if state.powered {
+            request(Sound::Noise, 0, Playback::default());
+        }
+        request(Sound::Shoe, 0, state.shoe());
         for &sound in self.levels.keys() {
             match sound {
                 Sound::Run(i) => request(sound, 0, self.run(i)),
@@ -202,7 +231,12 @@ impl CarAudio {
         .enumerate()
         {
             if let Some((i, p)) = motor {
-                request(Sound::Motor(i), layer, p);
+                // BVEMotorSound keeps separate sources for P1/P2 and B1/B2.
+                request(
+                    Sound::Motor(i),
+                    layer + 2 * usize::from(state.acceleration < 0.),
+                    p,
+                );
             }
         }
         for id in old.into_values() {

@@ -579,6 +579,8 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         draws.extend(resident.assets.background(view.eye));
         let sky_end = draws.len();
         self.renderer.set_route_lighting(inputs.light);
+        self.renderer
+            .set_route_fog(r.fog_at(TrackDistance(z), self.sources.viewing.metres()));
         openbve_rhi::profile::switch(openbve_rhi::profile::Pass::Ui);
         let mut cars = Vec::new();
         let mut panel_inputs = inputs;
@@ -673,6 +675,9 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             .chain(std::iter::once((t, inputs, true)));
         for (t, inputs, player) in stock {
             let interior = !exterior && player;
+            if interior && view.ui.hide_cab {
+                continue;
+            }
             for i in 0..t.cars().len() {
                 if interior && (i != t.specification().cab.car.0 || !t.has_driver_cab()) {
                     continue;

@@ -34,6 +34,20 @@ const SECURITY: [&str; 20] = [
     "O", "P",
 ];
 
+fn bound(
+    binding: &openbve_formats::interface::Binding,
+    single: bool,
+    repeat: bool,
+) -> Option<Command> {
+    let action = match binding.command.as_str() {
+        "POWER_ANY_NOTCH" => Action::PowerNotch(binding.option),
+        "BRAKE_ANY_NOTCH" => Action::BrakeNotch(binding.option),
+        "REVERSER_ANY_POSITION" => Action::ReverserPosition(binding.option),
+        name => return digital(name, single, repeat),
+    };
+    (!repeat).then_some(Drive(action))
+}
+
 fn digital(name: &str, single: bool, repeat: bool) -> Option<Command> {
     Some(match name {
         "POWER_INCREASE" if !single => Drive(Action::PowerUp),
@@ -83,6 +97,7 @@ fn digital(name: &str, single: bool, repeat: bool) -> Option<Command> {
         "MISC_CPUMODE" => Command::CpuMode,
         "SHOW_EVENTS" => Drive(Action::ShowEvents),
         "CAMERA_INTERIOR" => Drive(Action::Camera(Camera::Cab)),
+        "CAMERA_INTERIOR_NOPANEL" => Drive(Action::CabNoPanel),
         "CAMERA_EXTERIOR" => Drive(Action::Camera(Camera::Exterior)),
         "CAMERA_TRACK" => Drive(Action::Camera(Camera::Track)),
         "CAMERA_FLYBY" => Drive(Action::FlyBy),
@@ -319,7 +334,7 @@ impl Bindings {
                 let v = directed.signum()
                     * ((directed.abs() - threshold) / (1. - threshold)).clamp(0., 1.);
                 let scaler = |x: f32| (x * 32767.).round_ties_even() as i16;
-                if let Some(Drive(action)) = digital(&binding.command, self.single, false)
+                if let Some(Drive(action)) = bound(binding, self.single, false)
                     && self.camera_pad.include(action, f64::from(v.max(0.)))
                 {
                     continue;
@@ -367,7 +382,7 @@ impl Bindings {
             }
             active.push(row);
             if self.mode == Mode::Driving
-                && let Some(Drive(action)) = digital(&binding.command, self.single, false)
+                && let Some(Drive(action)) = bound(binding, self.single, false)
                 && self.camera_pad.include(action, 1.)
             {
                 continue;
@@ -375,7 +390,7 @@ impl Bindings {
             if let Some(k) = latch(&binding.command) {
                 keys |= 1 << k;
             } else if !self.active.contains(&row)
-                && let Some(cmd) = digital(&binding.command, self.single, false)
+                && let Some(cmd) = bound(binding, self.single, false)
                 && self.mode.allows(cmd)
             {
                 events.push(cmd);
@@ -479,7 +494,7 @@ impl Bindings {
                 self.held.insert(code, index);
                 return (prev != self.security()).then_some(virtual_down(index));
             }
-            if let Some(cmd) = digital(&b.command, self.single, repeat)
+            if let Some(cmd) = bound(b, self.single, repeat)
                 && self.mode.allows(cmd)
             {
                 if let Some(power) = supervision_handle(&b.command) {
@@ -611,6 +626,52 @@ fn supervision_handle(name: &str) -> Option<bool> {
 mod tests {
     use super::*;
     use KeyCode::*;
+
+    #[test]
+    fn no_panel_hides_player_cab_until_another_view_is_selected() -> anyhow::Result<()> {
+        let mut input = Bindings {
+            config: Some(openbve_formats::interface::Controls::parse(
+                "CAMERA_INTERIOR_NOPANEL, keyboard, F3, 0\nCAMERA_INTERIOR, keyboard, F1, 0",
+            )?),
+            ..Default::default()
+        };
+        let mut ui = crate::overlay::State::default();
+        for (code, hidden) in [(F3, true), (F1, false)] {
+            let Some(Drive(action)) = input.keyboard(code, true, false) else {
+                anyhow::bail!("missing cab binding")
+            };
+            assert_eq!(ui.resolve_panel(action), Action::Camera(Camera::Cab));
+            assert_eq!(ui.hide_cab, hidden);
+            ui.resolve_panel(Action::BrakeUp);
+            assert_eq!(ui.hide_cab, hidden);
+        }
+        Ok(())
+    }
+    #[test]
+    fn absolute_handles_keep_signed_binding_options_and_ignore_repeats() -> anyhow::Result<()> {
+        let mut input = Bindings {
+            config: Some(openbve_formats::interface::Controls::parse(
+                "REVERSER_ANY_POSITION, keyboard, F3, 0, -1\nPOWER_ANY_NOTCH, keyboard, F4, 0, 4\nBRAKE_ANY_NOTCH, joystick, 0, button, 0, 5",
+            )?),
+            ..Default::default()
+        };
+        assert_eq!(
+            input.keyboard(F3, true, false),
+            Some(Drive(Action::ReverserPosition(-1)))
+        );
+        assert_eq!(input.keyboard(F3, true, true), None);
+        assert_eq!(
+            input.keyboard(F4, true, false),
+            Some(Drive(Action::PowerNotch(4)))
+        );
+        assert_eq!(
+            input.sample(super::super::PAD_BUTTONS[0], [0.; 6], Camera::Cab),
+            [Drive(Action::BrakeNotch(5))]
+        );
+        input.mode = Mode::Paused;
+        assert_eq!(input.keyboard(F4, true, false), None);
+        Ok(())
+    }
 
     #[test]
     fn injected_combined_axis_obeys_deadzone_and_unplug() -> anyhow::Result<()> {

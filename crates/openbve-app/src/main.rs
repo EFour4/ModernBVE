@@ -425,11 +425,7 @@ Settings
     let compatibility = !config
         .get("simulation", "enablebvetshacks")
         .is_some_and(|v| v.eq_ignore_ascii_case("false"));
-    let mut sound = sound::Soundscape::load(
-        opts.train.as_deref(),
-        consist.as_ref().map(|c| (train.specification(), c)),
-        compatibility,
-    )?;
+    let mut sound = sound::Soundscape::new(opts.train.as_deref())?;
     if let Some(path) = &opts.route {
         sound.load_announcements(&route, path)?;
     }

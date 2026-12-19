@@ -418,7 +418,12 @@ impl Form {
                         }
                     }
                     OptionStep(n) if has_option(&b.command) => {
-                        b.option = b.option.saturating_add(n).clamp(0, 100)
+                        let limits = if b.command == "REVERSER_ANY_POSITION" {
+                            (-1, 1)
+                        } else {
+                            (0, 100)
+                        };
+                        b.option = b.option.saturating_add(n).clamp(limits.0, limits.1)
                     }
                     _ => {}
                 }

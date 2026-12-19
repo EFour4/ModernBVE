@@ -13,6 +13,53 @@ use openbve_formats::route::{Route, Side};
 use openbve_plugin_host::Event;
 use openbve_sim::{Controls, Direction, Driver, HZ, StationState, Train, TrainId, World};
 
+use openbve_formats::train::{BrakeSystem, HandleType};
+
+// CabHandles.cs dispatches absolute options through the individual driver
+// handles. Twin levers can coexist. The two interlocks have different roles.
+struct DriverHandles {
+    kind: HandleType,
+    air: bool,
+    power: u32,
+    brake: u32,
+    reverse: bool,
+}
+impl DriverHandles {
+    fn power(&self, c: &mut Controls, option: i32) {
+        if self.kind == HandleType::Single {
+            c.emergency = false;
+            c.brake = 0;
+        }
+        c.power = if self.kind != HandleType::Twin && c.brake != 0 {
+            0
+        } else {
+            (option.max(0) as u32).min(self.power)
+        };
+    }
+    fn brake(&self, c: &mut Controls, option: i32) {
+        c.emergency = false;
+        c.hold = false;
+        c.brake = (option.max(0) as u32).min(if self.air { 2 } else { self.brake });
+        if !self.air
+            && self.kind != HandleType::Twin
+            && (self.kind == HandleType::Single || c.brake != 0)
+        {
+            c.power = 0;
+        }
+    }
+    fn reverser(&self, c: &mut Controls, option: i32) {
+        if self.kind == HandleType::InterlockedReverser && c.power != 0 {
+            return;
+        }
+        let value = option.signum();
+        c.direction = match if self.reverse { -value } else { value } {
+            -1 => Direction::Reverse,
+            1 => Direction::Forward,
+            _ => Direction::Neutral,
+        };
+    }
+}
+
 // TrainManager/Handles/CabHandles.cs. Cross neutral one notch at a time.
 // The driver handle is independent of any restriction applied by ATS.
 pub(crate) fn step_single(
@@ -61,7 +108,11 @@ pub enum Camera {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Action {
     Camera(Camera),
+    CabNoPanel,
     PowerUp,
+    PowerNotch(i32),
+    BrakeNotch(i32),
+    ReverserPosition(i32),
     PowerAxis(i16),
     BrakeAxis(i16),
     SingleAxis(i16),
@@ -313,6 +364,7 @@ impl<'a> Engine<'a> {
     }
     pub fn input(&mut self, action: Action) -> Result<()> {
         use Action::*;
+        let action = self.ui.resolve_panel(action);
         let dat = self.train()?.specification();
         let single = self.is_single();
         let has_hold = dat.devices.hold_brake;
@@ -320,6 +372,13 @@ impl<'a> Engine<'a> {
             dat.handles.driver_power.min(dat.handles.power),
             brake_limit(dat).min(dat.handles.driver_brake),
         );
+        let handles = DriverHandles {
+            kind: dat.handles.kind,
+            air: dat.brake.system == BrakeSystem::AutomaticAir,
+            power,
+            brake,
+            reverse: self.route.track.direction == openbve_math::TrackDirection::Reverse,
+        };
         if !single && matches!(action, PowerUp | PowerDown | BrakeUp | BrakeDown) {
             self.world
                 .train_mut(self.id)
@@ -329,15 +388,7 @@ impl<'a> Engine<'a> {
         let c = &mut self.controls;
         match action {
             PowerAxis(_) | BrakeAxis(_) | SingleAxis(_) | ReverserAxis(_) if self.automatic => {}
-            ReverserAxis(v) => {
-                if c.power == 0 {
-                    c.direction = match v {
-                        1 => Direction::Forward,
-                        -1 => Direction::Reverse,
-                        _ => Direction::Neutral,
-                    }
-                }
-            }
+            ReverserAxis(v) => handles.reverser(c, i32::from(v)),
             PowerAxis(v) => {
                 c.power = (f64::from(v) * f64::from(power) / 32767.).round_ties_even() as u32
             }
@@ -535,19 +586,16 @@ impl<'a> Engine<'a> {
                             c.power = prior;
                         }
                     }
-                    Forward if c.power == 0 => {
-                        c.direction = if c.direction == Direction::Reverse {
-                            Direction::Neutral
-                        } else {
-                            Direction::Forward
-                        }
-                    }
-                    Backward if c.power == 0 => {
-                        c.direction = if c.direction == Direction::Forward {
-                            Direction::Neutral
-                        } else {
-                            Direction::Reverse
-                        }
+                    PowerNotch(n) => handles.power(c, n),
+                    BrakeNotch(n) => handles.brake(c, n),
+                    ReverserPosition(n) => handles.reverser(c, n),
+                    Forward | Backward => {
+                        let current = match c.direction {
+                            Direction::Reverse => -1,
+                            Direction::Neutral => 0,
+                            Direction::Forward => 1,
+                        };
+                        handles.reverser(c, current + if action == Forward { 1 } else { -1 });
                     }
                     _ => {}
                 }
@@ -671,7 +719,8 @@ impl<'a> Engine<'a> {
                 eye,
             )?;
         }
-        self.audio.set_interior(self.camera == Camera::Cab);
+        self.audio.handles(self.controls, self.actual);
+        self.audio.set_camera(self.camera, eye.orientation.side);
         self.audio.platform_tick(t, time, eye.position.0);
         if let Some(page) = self.display.speakers() {
             let host = crate::assets::Inputs::for_sound(
@@ -1107,6 +1156,7 @@ impl Engine<'_> {
         self.fly_by = false;
         self.fly_zoom = false;
         self.lookahead = false;
+        self.ui.hide_cab = false;
         self.ui.legacy_rain = None;
         self.ui.boarding_complete = None;
         self.ui.notice = None;
@@ -1601,5 +1651,56 @@ impl Engine<'_> {
             .context("plugin unavailable at shutdown")?
             .unload()?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod notch_tests {
+    use super::*;
+    use openbve_formats::train::HandleType::*;
+
+    #[test]
+    fn absolute_notches_respect_driver_limits_and_interlocks() {
+        let mut c = Controls {
+            brake: 8,
+            emergency: true,
+            ..Default::default()
+        };
+        let mut h = DriverHandles {
+            kind: Single,
+            air: false,
+            power: 4,
+            brake: 7,
+            reverse: false,
+        };
+        h.power(&mut c, 9);
+        assert_eq!((c.brake, c.power, c.emergency), (0, 4, false));
+        h.brake(&mut c, 10);
+        assert_eq!((c.brake, c.power), (7, 0));
+        h.kind = Twin;
+        h.power(&mut c, 3);
+        assert_eq!((c.brake, c.power), (7, 3));
+        h.kind = InterlockedTwin;
+        h.power(&mut c, 4);
+        assert_eq!(c.power, 0);
+        h.air = true;
+        c.hold = true;
+        c.emergency = true;
+        h.brake(&mut c, 9);
+        assert_eq!((c.brake, c.hold, c.emergency), (2, false, false));
+        h.brake(&mut c, 1);
+        assert_eq!(c.brake, 1);
+        h.brake(&mut c, -2);
+        assert_eq!(c.brake, 0);
+        h.power(&mut c, 3);
+        h.reverser(&mut c, -2);
+        assert_eq!(c.direction, Direction::Reverse);
+        h.kind = InterlockedReverser;
+        h.reverser(&mut c, 1);
+        assert_eq!(c.direction, Direction::Reverse);
+        h.power(&mut c, 0);
+        h.reverse = true;
+        h.reverser(&mut c, -1);
+        assert_eq!(c.direction, Direction::Forward);
     }
 }

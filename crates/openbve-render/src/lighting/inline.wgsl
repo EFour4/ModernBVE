@@ -95,7 +95,7 @@ fn noisy(@builtin(global_invocation_id) id:vec3u) {
     let dst=light(18)+4*i;
     let base=albedo(i);
     let lit=shade_surface(i,base.rgb,irradiance(i))+unpack4x8unorm(data[light(19)+i]).rgb;
-    var c=select(vec3f(148.,197.,237.)/255.,lit,base.a>0.);
+    var c=select(vec3f(148.,197.,237.)/255.,route_fog(i,vec4f(lit,base.a)).rgb,base.a>0.);
     if frame(57)!=0u {c=unpack4x8unorm(data[frame(56)+i]).rgb;}
     if frame(67)!=0u {data[frame(4)+i]=pack4x8unorm(vec4f(c,base.a));}
     let linear=select(pow((c+0.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(0.04045));
@@ -229,5 +229,5 @@ fn wavelet_two(@builtin(global_invocation_id) id:vec3u){
     // boundary for the final additive emission composite.
     let shaded=unpack4x8unorm(pack4x8unorm(vec4f(lit,base.a)));
     let emission=unpack4x8unorm(data[light(19)+i]);
-    data[frame(4)+i]=pack4x8unorm(shaded+emission);
+    data[frame(4)+i]=pack4x8unorm(route_fog(i,shaded+emission));
 }
