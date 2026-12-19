@@ -9,17 +9,23 @@ ModernBVE is an independent 64-bit Rust train simulator for OpenBVE routes and t
 > [!WARNING]
 > **Public Beta Notice**
 >
-> ModernBVE v1.14.1.4rs beta 4 is beta software. Expect bugs, add-on edge cases and driver differences. Please report problems only to [ModernBVE issues](https://github.com/EFour4/ModernBVE/issues). Never file ModernBVE reports with upstream OpenBVE.
+> ModernBVE v1.14.1.4rs beta 4 Hotfix 1 is beta software. Expect bugs, add-on edge cases and driver differences. Please report problems only to [ModernBVE issues](https://github.com/EFour4/ModernBVE/issues). Never file ModernBVE reports with upstream OpenBVE.
 >
 > ModernBVE treats installed `LegacyContent` and `UserData` as strictly read-only. Install it outside those folders. The x86 ATS worker uses isolated temporary train copies. Plugins still have your account permissions. Only run trusted plugins, or start with `--no-plugins`.
 
-**Windows x64** · [Download beta 4](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.4/ModernBVE-v1.14.1.4rs-beta4-win64.zip) · [SHA-256](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.4/ModernBVE-v1.14.1.4rs-beta4-win64.zip.sha256) · [Release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
+**Windows x64** · [Download Beta 4 Hotfix 1](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.4.hotfix.1/ModernBVE-v1.14.1.4rs-beta4-hotfix1-win64.zip) · [SHA-256](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.4.hotfix.1/ModernBVE-v1.14.1.4rs-beta4-hotfix1-win64.zip.sha256) · [Release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
 
 ## Report a problem
 
 1. Copy the MBVE error code and any OS or driver error. Save `logs/crash-*.log` or copy `logs/latest.log` before relaunching.
 2. Record the build, route, train, location, settings and steps. Check the same scene in OpenBVE 1.14.1.4 if possible.
 3. Remove private details and attach the reviewed evidence to a [ModernBVE issue](https://github.com/EFour4/ModernBVE/issues/new/choose). See the [error code guide](docs/REPORTING_ISSUES.md).
+
+## Beta 4 Hotfix 1
+
+Hotfix 1 restores XML cabs, train models and sound assignments, improves camera limits and keeps audio playing through brief stalls. It also fixes slow 512-pixel shadows with ray tracing off. On GPUs with 8 GiB or less of dedicated memory or available local budget, compute rasterization uses one coverage sample per pixel. This can reduce edge smoothing while preserving texture filtering and output resolution.
+
+See the [runtime audit](https://github.com/EFour4/ModernBVE/blob/v1.14.1.4rs-beta.4.hotfix.1/docs/RUNTIME_AUDIT.md) for the 28 checks, performance measurements and remaining limitations.
 
 ## What changed in beta 4
 
@@ -29,11 +35,11 @@ ModernBVE is an independent 64-bit Rust train simulator for OpenBVE routes and t
 - **Launcher and driving.** Four localized options pages include hardware-aware presets and live settings. Station jumps wait for destination scenery. Custom controls now support absolute notches, reverse selection and a panel-free interior view.
 - **Diagnostics.** Press F9 for load messages or F10 for timing. The ZIP includes an optional developer console and a local MCP adapter. See the [compatibility audit](docs/OPENBVE_PARITY.md) for test results and remaining differences.
 
-The [beta 4 release](https://github.com/EFour4/ModernBVE/releases/tag/v1.14.1.4rs-beta.4) packages Windows x64. [Experimental macOS and Linux ports](#experimental-macos-and-linux-ports) have separate build instructions. Gameplay on those ports remains untested.
+The [Beta 4 Hotfix 1 release](https://github.com/EFour4/ModernBVE/releases/tag/v1.14.1.4rs-beta.4.hotfix.1) packages Windows x64. [Experimental macOS and Linux ports](#experimental-macos-and-linux-ports) have separate build instructions. Gameplay on those ports remains untested.
 
 ## Start driving on Windows
 
-1. Download `ModernBVE-v1.14.1.4rs-beta4-win64.zip` and its `.sha256` file. Compare the checksum with `Get-FileHash .\ModernBVE-v1.14.1.4rs-beta4-win64.zip -Algorithm SHA256`. Extract the whole ZIP into a new writable folder outside your content tree. Keep the included worker and executable together when upgrading. Keep the DLLs, `worker` and `assets` beside `ModernBVE.exe`.
+1. Download `ModernBVE-v1.14.1.4rs-beta4-hotfix1-win64.zip` and its `.sha256` file. Compare the checksum with `Get-FileHash .\ModernBVE-v1.14.1.4rs-beta4-hotfix1-win64.zip -Algorithm SHA256`. Extract the whole ZIP into a new writable folder outside your content tree. Keep the included worker and executable together when upgrading. Keep the DLLs, `worker` and `assets` beside `ModernBVE.exe`.
 2. Use your own add-ons. ModernBVE looks for `Railway\Route`, `Railway\Object`, `Railway\Sound` and `Train` under `%APPDATA%\openBVE\LegacyContent`, then under `LegacyContent` beside the executable. To use another location, run the following in PowerShell from the extracted folder. Replace the example path with your existing content root.
 
    ```powershell
@@ -215,8 +221,8 @@ bash scripts/package-macos.sh
 ```sh
 sudo apt install libsdl2-dev libvulkan1 fontconfig fonts-dejavu-core fonts-noto-cjk
 bash scripts/package-linux.sh
-tar -xzf "dist/ModernBVE-v1.14.1.4rs-beta4-linux-$(uname -m).tar.gz" -C dist
-"./dist/ModernBVE-v1.14.1.4rs-beta4-linux-$(uname -m)/ModernBVE" --backend vulkan --rt off
+tar -xzf "dist/ModernBVE-v1.14.1.4rs-beta4-hotfix1-linux-$(uname -m).tar.gz" -C dist
+"./dist/ModernBVE-v1.14.1.4rs-beta4-hotfix1-linux-$(uname -m)/ModernBVE" --backend vulkan --rt off
 ```
 
 Both ports use SDL2 audio and gamepads. Start with a train that works without plugins. The Windows x86 worker, managed ATS plugins and DirectX backends are unavailable. A train that depends on a Windows plugin can lose its cab displays, train protection or automatic driving. Check F9 for warnings.

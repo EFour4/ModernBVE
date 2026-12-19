@@ -7,7 +7,7 @@ compile_error!("The ModernBVE desktop application requires a 64-bit target.");
 // debug devices on the same Windows adapter. Keep their lifetimes disjoint.
 #[cfg(all(test, windows))]
 static GPU_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
-const MODERNBVE_VERSION_DISPLAY: &str = "ModernBVE v1.14.1.4rs beta 4";
+const MODERNBVE_VERSION_DISPLAY: &str = "ModernBVE v1.14.1.4rs beta 4 Hotfix 1";
 mod assets;
 mod launcher;
 mod overlay;

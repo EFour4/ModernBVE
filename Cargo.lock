@@ -1277,7 +1277,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "openbve-app"
-version = "1.14.1-rs.4.beta.4"
+version = "1.14.1-rs.4.beta.4.hotfix.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -1300,7 +1300,7 @@ dependencies = [
 
 [[package]]
 name = "openbve-audio"
-version = "1.14.1-rs.4.beta.4"
+version = "1.14.1-rs.4.beta.4.hotfix.1"
 dependencies = [
  "glam",
  "openbve-formats",
@@ -1310,7 +1310,7 @@ dependencies = [
 
 [[package]]
 name = "openbve-formats"
-version = "1.14.1-rs.4.beta.4"
+version = "1.14.1-rs.4.beta.4.hotfix.1"
 dependencies = [
  "chardetng",
  "encoding_rs",
@@ -1324,7 +1324,7 @@ dependencies = [
 
 [[package]]
 name = "openbve-math"
-version = "1.14.1-rs.4.beta.4"
+version = "1.14.1-rs.4.beta.4.hotfix.1"
 dependencies = [
  "glam",
  "thiserror 2.0.21",
@@ -1332,7 +1332,7 @@ dependencies = [
 
 [[package]]
 name = "openbve-mcp"
-version = "1.14.1-rs.4.beta.4"
+version = "1.14.1-rs.4.beta.4.hotfix.1"
 dependencies = [
  "anyhow",
  "serde_json",
@@ -1340,7 +1340,7 @@ dependencies = [
 
 [[package]]
 name = "openbve-parity"
-version = "1.14.1-rs.4.beta.4"
+version = "1.14.1-rs.4.beta.4.hotfix.1"
 dependencies = [
  "encoding_rs",
  "flate2",
@@ -1353,14 +1353,14 @@ dependencies = [
 
 [[package]]
 name = "openbve-plugin-host"
-version = "1.14.1-rs.4.beta.4"
+version = "1.14.1-rs.4.beta.4.hotfix.1"
 dependencies = [
  "thiserror 2.0.21",
 ]
 
 [[package]]
 name = "openbve-render"
-version = "1.14.1-rs.4.beta.4"
+version = "1.14.1-rs.4.beta.4.hotfix.1"
 dependencies = [
  "anyhow",
  "glam",
@@ -1373,7 +1373,7 @@ dependencies = [
 
 [[package]]
 name = "openbve-rhi"
-version = "1.14.1-rs.4.beta.4"
+version = "1.14.1-rs.4.beta.4.hotfix.1"
 dependencies = [
  "ash",
  "gpu-allocator",
@@ -1390,7 +1390,7 @@ dependencies = [
 
 [[package]]
 name = "openbve-sim"
-version = "1.14.1-rs.4.beta.4"
+version = "1.14.1-rs.4.beta.4.hotfix.1"
 dependencies = [
  "openbve-formats",
  "openbve-math",

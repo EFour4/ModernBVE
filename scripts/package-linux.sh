@@ -4,7 +4,7 @@ set -euo pipefail
 [[ $(uname -s) == Linux ]] || { echo 'Run on a Linux host.' >&2; exit 1; }
 cd "$(dirname "$0")/.."
 root=$PWD
-name="ModernBVE-v1.14.1.4rs-beta4-linux-$(uname -m)"
+name="ModernBVE-v1.14.1.4rs-beta4-hotfix1-linux-$(uname -m)"
 mkdir -p dist
 tmp=$(mktemp -d "$root/dist/.linux-XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT

@@ -664,3 +664,8 @@ All four checks and release build passed with 518 tests. All 108,369 LegacyConte
 - Added cab selection and movement bounds, route startup and jump handling, request stops, side-level door retries, kiosk and motion blur handling, and playback recovery for stalls up to one second. Independent door leaves and untested XML gauges remain outside the verified cases.
 - Parallelized 512-pixel shadow maps and limited compute coverage to 1× on ≤8 GiB budgets without changing saved preferences. DX12 Enhanced Lo Wu at 1440p, 1500 m, RT and plugins off improved from 25.37 to 116.68 FPS on an RTX 5070 Ti with the 8 GiB policy. The tester’s actual RTX 3070 slowdown and exact train remain unverified.
 - Release build and all four gates passed with 591 tests. All 108,369 original manifest entries and 134 additional JR files matched their pre-test checks.
+
+## Beta 4 Hotfix 1 · Windows x64
+
+- Packaged runtime `966d5a1` as `v1.14.1.4rs-beta.4.hotfix.1`. The [prerelease](https://github.com/EFour4/ModernBVE/releases/tag/v1.14.1.4rs-beta.4.hotfix.1) includes a portable ZIP and SHA-256 file. Beta 4 remains available separately.
+- All four workspace gates passed with 591 tests and no warnings. The 25 reference-derived checks and three DX12 view comparisons passed. The extracted ZIP reported Hotfix 1 and rendered via DX12 outside the checkout with SDK fallback disabled. All 108,369 manifest entries and 134 additional JR files matched.

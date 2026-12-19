@@ -1,7 +1,7 @@
 //! formMain.Designer.cs panelInfo and formAbout.cs, drawn in the launcher.
 use super::*;
 
-const VERSION: &str = "v1.14.1.4rs-b4 64-bit";
+const VERSION: &str = "v1.14.1.4rs-b4 HF1 64-bit";
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Link {

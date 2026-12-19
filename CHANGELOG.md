@@ -1,5 +1,14 @@
 # Changelog
 
+## ModernBVE v1.14.1.4rs beta 4 Hotfix 1
+
+Git tag `v1.14.1.4rs-beta.4.hotfix.1`, Cargo version `1.14.1-rs.4.beta.4.hotfix.1`. Windows x64 prerelease based on runtime commit `966d5a1`.
+
+- **Cab and exterior views.** Restored animated cab includes from both XML panel filenames, car-specific interiors, bogies and couplers. Corrected train file priority, camera movement limits and the fallback for a missing exterior. Use **Copy details** or **Ctrl+C** in the launcher to identify your train.
+- **Audio.** Corrected XML motor, running and ATS sound selection. Active sounds can continue through frame stalls of up to one second on Windows.
+- **Driving.** Fixed scheduled station jumps, changes of ends and track-end events. Improved request stops, door reopening, startup modes and XML safety plugin loading.
+- **Graphics.** Spread large shadow triangles across the GPU at the 512-pixel setting. When dedicated memory or the available local budget is 8 GiB or less, the renderer limits compute coverage to 1×. Edges may look less smooth. Output resolution, texture filtering and saved settings are preserved.
+
 ## ModernBVE v1.14.1.4rs beta 4
 
 Git tag `v1.14.1.4rs-beta.4`, Cargo version `1.14.1-rs.4.beta.4`. Windows x64 prerelease based on runtime commit `99c6ffe`.
