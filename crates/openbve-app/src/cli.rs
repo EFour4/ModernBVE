@@ -415,17 +415,21 @@ impl Options {
         self.budget.get_or_insert(graphics.vram_mib);
         // A saved DX12 preference must not block screenshots, probes,
         // another backend, or opening the launcher to change the setting.
-        if cfg!(windows)
-            && self.frames.is_none()
+        let portable = self.backend != Some(Backend::Dx11)
+            && config.get("quality", "upscaler") == Some("fsr3");
+        if (portable || cfg!(windows) && matches!(self.backend, None | Some(Backend::Dx12)))
+            && (self.frames.is_none() || portable)
             && !self.probe
             && (self.route.is_some() || self.train.is_some())
-            && matches!(self.backend, None | Some(Backend::Dx12))
             && self.upscale.is_none()
             && self.rr.is_none()
             && self.generation.is_none()
         {
             self.upscale = config.get("quality", "upscaler").map(str::to_owned);
             self.generation = config.get("quality", "frameGeneration").map(str::to_owned);
+            if !cfg!(windows) || self.backend == Some(Backend::Vulkan) {
+                self.generation = None;
+            }
             let quality = |key| config.get("quality", key).unwrap_or_default();
             self.tuning = openbve_rhi::TemporalTuning {
                 profile: match quality("profile") {
@@ -496,7 +500,11 @@ impl Options {
                 "Ray Reconstruction requires --rt on or --rt path"
             );
         }
-        if temporal.enabled() {
+        ensure!(
+            !temporal.compute_upscale() || self.backend != Some(Backend::Dx11),
+            "FSR requires Vulkan or DirectX 12"
+        );
+        if temporal.vendor() {
             ensure!(
                 cfg!(windows) && matches!(self.backend, None | Some(Backend::Dx12)),
                 "temporal SDKs require Windows DX12"
@@ -525,7 +533,9 @@ impl Options {
                 self.upscale = None;
                 self.rr = None;
             }
-            Some("fsr3" | "fsr3-native") if !sdk.fsr => self.upscale = None,
+            Some("fsr3" | "fsr3-native") if self.backend == Some(Backend::Dx11) => {
+                self.upscale = None
+            }
             _ => {}
         }
         if matches!(self.generation.as_deref(),Some("dlss") if !sdk.fg)

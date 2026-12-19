@@ -248,7 +248,7 @@ fn prepare<D: AccelerationDevice>(
         assets.load_cab(&mut atlas, path, sources.live_panel)?;
     }
     assets.load_timetables(&route, sources.train.as_deref())?;
-    let pinned = assets.pinned_images();
+    let pinned = assets.pinned_images(request.center);
     let detail = assets.detail_images(&route, request.center);
     let models = Models::build(&mut atlas, &train)?;
     let mut keys = Vec::new();

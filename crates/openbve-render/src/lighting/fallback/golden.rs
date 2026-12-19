@@ -125,45 +125,58 @@ fn warp_all_cascades_honor_cutout_and_clear() -> Result<(), RenderError> {
     let device = Dx11Device::new(AdapterPreference::Warp)?;
     let clear = device.create_compute_pipeline(Shader::new(SHADOWS, "clear_shadows"))?;
     let shadows = device.create_compute_pipeline(Shader::new(SHADOWS, "shadows"))?;
+    let strips = device.create_compute_pipeline(Shader::new(SHADOWS, "shadow_strips"))?;
     // One cutout triangle from the unculled candidate list. Leave
     // both camera-visible lists empty. Exercise the BC7 alpha selector
     // by changing only the P-bit and alpha bits of the first endpoint.
     let metadata = surface()?;
-    let mut words = vec![0; 320 + 4 * 16 * 16];
-    words[0] = 65;
-    words[3] = 1;
-    words[48..54].copy_from_slice(&[-1., -1., 0.7, 1., 1., 0.7].map(f32::to_bits));
-    words[60..65].copy_from_slice(&[3, 1, 0, 0, 0]);
-    words[65..68].copy_from_slice(&[112, 144, 152]);
-    words[65 + 16] = 96;
-    words[96 + 6..96 + 9].copy_from_slice(&[224, 320, 16]);
-    for (i, xy) in [[-1., -1.], [1., -1.], [0., 1.]].into_iter().enumerate() {
-        let v = 112 + i * 9;
-        words[v..v + 3].copy_from_slice(&[xy[0], xy[1], 0.7].map(f32::to_bits));
-        words[v + 8] = u32::MAX;
-    }
-    words[144..147].copy_from_slice(&[0, 1, 2]);
-    words[152..157].copy_from_slice(&[160, 0, 1, u32::MAX, 176]);
-    words[160..176].copy_from_slice(&Mat4::IDENTITY.to_cols_array().map(f32::to_bits));
-    words[176..183].copy_from_slice(&[1, 1, 7, 0x40, 0, 0, 0]);
-    words[224..300].copy_from_slice(&metadata[112..188]);
-    words[320..].fill(u32::MAX);
-    for (endpoint, covered) in [(0, false), (0x80fe_0000, true)] {
-        words[180] = endpoint;
-        let buffer = device.create_buffer(BufferKind::Storage, &words)?;
-        let mut encoder = device.create_encoder();
-        encoder.dispatch(&clear, &buffer, [2, 2, 4])?;
-        encoder.dispatch(&shadows, &buffer, [1, 4, 1])?;
-        device.queue().submit(encoder)?;
-        let image = device.queue().read_buffer(&buffer)?;
-        for cascade in image[320..].as_chunks::<256>().0 {
-            assert_eq!(cascade[0], 0);
-            assert_eq!(cascade[8 * 16 + 8] != 0, covered);
-            assert!(
-                cascade
-                    .iter()
-                    .all(|z| (0.0..=1.).contains(&f32::from_bits(*z)))
-            );
+    // Compare the inline path with the strip queue on large triangles.
+    const FRAME: usize = 320;
+    const MAPS: usize = FRAME + 81;
+    for size in [16usize, 1024] {
+        let queue = MAPS + 4 * size * size;
+        let mut words = vec![0; queue + 4 * 65536];
+        words[0] = FRAME as u32;
+        words[FRAME + 79] = queue as u32;
+        words[3] = 1;
+        words[48..54].copy_from_slice(&[-1., -1., 0.7, 1., 1., 0.7].map(f32::to_bits));
+        words[60..65].copy_from_slice(&[3, 1, 0, 0, 0]);
+        words[FRAME..FRAME + 3].copy_from_slice(&[112, 144, 152]);
+        words[FRAME + 16] = 96;
+        words[96 + 6..96 + 9].copy_from_slice(&[224, MAPS as u32, size as u32]);
+        for (i, xy) in [[-1., -1.], [1., -1.], [0., 1.]].into_iter().enumerate() {
+            let v = 112 + i * 9;
+            words[v..v + 3].copy_from_slice(&[xy[0], xy[1], 0.7].map(f32::to_bits));
+            words[v + 8] = u32::MAX;
+        }
+        words[144..147].copy_from_slice(&[0, 1, 2]);
+        words[152..157].copy_from_slice(&[160, 0, 1, u32::MAX, 176]);
+        words[160..176].copy_from_slice(&Mat4::IDENTITY.to_cols_array().map(f32::to_bits));
+        words[176..183].copy_from_slice(&[1, 1, 7, 0x40, 0, 0, 0]);
+        words[224..300].copy_from_slice(&metadata[112..188]);
+        words[MAPS..queue].fill(u32::MAX);
+        for (endpoint, covered) in [(0, false), (0x80fe_0000, true)] {
+            words[180] = endpoint;
+            let buffer = device.create_buffer(BufferKind::Storage, &words)?;
+            let mut encoder = device.create_encoder();
+            let groups = size as u32 / 8;
+            encoder.dispatch(&clear, &buffer, [groups, groups, 4])?;
+            encoder.dispatch(&shadows, &buffer, [1, 4, 1])?;
+            if size >= 1024 {
+                encoder.dispatch(&strips, &buffer, [4096, 1, 1])?;
+            }
+            device.queue().submit(encoder)?;
+            let image = device.queue().read_buffer(&buffer)?;
+            assert_eq!(image[FRAME + 80] > 0, size >= 1024);
+            for cascade in image[MAPS..queue].chunks_exact(size * size) {
+                assert_eq!(cascade[0], 0);
+                assert_eq!(cascade[size / 2 * size + size / 2] != 0, covered);
+                assert!(
+                    cascade
+                        .iter()
+                        .all(|z| (0.0..=1.).contains(&f32::from_bits(*z)))
+                );
+            }
         }
     }
     Ok(())

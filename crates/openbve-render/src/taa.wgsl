@@ -31,6 +31,14 @@ fn resolve_pixel(xy:vec2u,i:u32)->vec4f {
         history+=unpack4x8unorm(data[frame(8)+index])*(f.x*f.y);
         total+=f.x*f.y;
     }
+    // At a static silhouette the jitter can alternate between foreground
+    // and background depth. Retain bounded history for this subpixel case
+    // only. Moving disocclusions still reject the previous sample.
+    let edge=total<=0.00001 && dot(motion,motion)<0.0625;
+    if edge {
+        history=unpack4x8unorm(data[frame(8)+i]);
+        total=1.;
+    }
     if total<=0.00001 {return color;}
     var lo=ycocg(color.rgb);
     var hi=lo;
@@ -51,7 +59,8 @@ fn resolve_pixel(xy:vec2u,i:u32)->vec4f {
     let old=ycocg(history.rgb/total);
     let bounded=clamp(old,max(lo,mean-radius),min(hi,mean+radius));
     let confidence=1.-smoothstep(0.08,0.35,abs(old.x-bounded.x));
-    return vec4f(mix(color.rgb,rgb(bounded),0.94*total*confidence),color.a);
+    let weight=select(0.94*total*confidence,0.85,edge);
+    return vec4f(mix(color.rgb,rgb(bounded),weight),color.a);
 }
 @compute @workgroup_size(8,8)
 fn resolve(@builtin(global_invocation_id) id:vec3u){

@@ -345,9 +345,12 @@ impl Form {
             o.set("quality", "multiplier", "2")?;
         }
         match k {
+            "GPU Adapter" => crate::hardware::cache_choices(o, None),
             "Graphics Backend" if val != "DirectX 12" => {
                 clear_rr(o)?;
-                o.set("quality", "upscaler", "native")?;
+                if val == "DirectX 11" || o.get("quality", "upscaler") != Some("fsr3") {
+                    o.set("quality", "upscaler", "native")?;
+                }
                 o.set("quality", "frameGeneration", "off")?;
                 if val == "DirectX 11" {
                     o.set("quality", "Ray Tracing", "Off")?;
@@ -355,9 +358,6 @@ impl Form {
                 }
             }
             "upscaler" | "frameGeneration" => {
-                if matches!(val, "dlss4" | "dlss" | "fsr3") {
-                    o.set("display", "Graphics Backend", "DirectX 12")?;
-                }
                 let up = o.get("quality", "upscaler").unwrap_or("native");
                 let fg = o.get("quality", "frameGeneration").unwrap_or("off");
                 if openbve_rhi::TemporalOptions::parse(up, fg).is_err() {
@@ -802,8 +802,12 @@ impl Form {
     pub(super) fn choose(&mut self, n: usize) -> Result<()> {
         match self.popup.take() {
             Some(Hit::Signals) => {
-                if let Some((title, _)) = crate::ui::signal_sets().get(n) {
-                    self.options.set("route", "Default Signals", title)?;
+                if let Some(path) = self.panes[0].selected.as_deref() {
+                    let pack = std::iter::once("")
+                        .chain(crate::ui::signal_sets().iter().map(|v| v.0.as_str()))
+                        .nth(n)
+                        .context("unknown signal set")?;
+                    self.options.set_signals(path, pack)?;
                 }
             }
             Some(Hit::History(i)) => {

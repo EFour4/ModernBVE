@@ -620,7 +620,7 @@ impl Assets {
     pub fn take_images(&mut self) -> Vec<RawImageRgba8> {
         std::mem::take(&mut self.textures.images)
     }
-    pub fn pinned_images(&self) -> Vec<ImageId> {
+    pub fn pinned_images(&self, center: f64) -> Vec<ImageId> {
         // Walk every cab state, including those currently invisible. An ATS
         // panel change must not require a new upload to display a sharp sign.
         let mut pinned: Vec<_> = self
@@ -640,6 +640,21 @@ impl Assets {
             .flatten()
             .chain(self.timetables.values().flatten().flatten().copied())
             .collect();
+        // Pin every state of an animated platform display before upload.
+        // Include the camera travel until the following page takes over.
+        for ((_, _, path), [lo, hi]) in self.scenery.iter().zip(&self.spans) {
+            if (lo - center).max(center - hi) > 120. + page_reserve(self.viewing.metres()) {
+                continue;
+            }
+            if let Some(models) = self.models.get(path) {
+                for model in models.iter().filter(|m| m.declaration.is_some()) {
+                    for part in model.states.iter().flatten() {
+                        let m = part.material;
+                        pinned.extend([m.day, m.night, m.texture_override].into_iter().flatten());
+                    }
+                }
+            }
+        }
         pinned.sort_unstable_by_key(|id| id.0);
         pinned.dedup();
         pinned

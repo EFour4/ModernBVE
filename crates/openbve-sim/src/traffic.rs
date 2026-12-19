@@ -248,6 +248,34 @@ impl Timetable {
             ..Default::default()
         }
     }
+    pub fn clear_arrival(
+        &mut self,
+        route: &openbve_formats::route::Route,
+        player: &crate::Train,
+        arrival: f64,
+        departure: f64,
+    ) -> f64 {
+        if self.lengths.is_empty() || departure <= arrival {
+            return arrival;
+        }
+        let rear = player.position() - player.length();
+        // Bound work even on malformed or multi-hour schedules.
+        for elapsed in 0..=(departure - arrival).min(300.) as usize {
+            let time = arrival + elapsed as f64;
+            self.relocate();
+            self.update(route, time, Some(player));
+            if !self.vehicles.iter().any(|v| {
+                v.rail == player.front_rail() && v.rear < player.position() && v.front > rear
+            }) {
+                if elapsed > 0 {
+                    eprintln!("Station jump deferred {elapsed}s for platform clearance");
+                }
+                return time;
+            }
+        }
+        eprintln!("No free platform within the jump window at {arrival}");
+        arrival
+    }
     pub fn relocate(&mut self) {
         self.starts.fill(None);
     }

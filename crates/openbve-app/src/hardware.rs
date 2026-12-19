@@ -39,7 +39,8 @@ pub fn native(mut hw: Hw, backend: Backend) -> Hw {
     hw.rr = hw.dlss && sdk.rr;
     hw.fg = hw.dlss && sdk.fg;
     hw.mfg = hw.fg && sdk.advanced && hw.architecture == "Blackwell";
-    hw.fsr = backend == Backend::Dx12 && sdk.fsr;
+    hw.fsr = backend != Backend::Dx11;
+    hw.fsr_fg = backend == Backend::Dx12 && sdk.fsr;
     hw
 }
 pub fn restrict(mut hw: Hw, backend: Backend) -> Hw {
@@ -48,6 +49,7 @@ pub fn restrict(mut hw: Hw, backend: Backend) -> Hw {
         hw.fsr = false;
     }
     if backend != Backend::Dx12 {
+        hw.fsr_fg = false;
         hw.dlss = false;
         hw.rr = false;
         hw.fg = false;
@@ -102,7 +104,7 @@ fn apply_limits(
         }
     }
     if matches!(get("frameGeneration"),"dlss" if !h.fg || get("upscaler").starts_with("fsr"))
-        || matches!(get("frameGeneration"),"fsr3" if !h.fsr || dlss)
+        || matches!(get("frameGeneration"),"fsr3" if !h.fsr_fg || dlss)
     {
         change("frameGeneration", "off")?;
     }
@@ -241,10 +243,7 @@ pub fn preset(c: &mut Config, h: Hw, index: usize) -> anyhow::Result<()> {
             "viewingDistance",
             ["400", "800", "1400", "2000", "2400"][index],
         ),
-        (
-            "anisotropicFilteringLevel",
-            ["4", "8", "16", "16", "16"][index],
-        ),
+        ("anisotropicFilteringLevel", "16"),
         ("interpolation", "AnisotropicFiltering"),
         ("antiAliasingLevel", "0"),
         ("transparencyMode", "1"),
@@ -287,10 +286,13 @@ pub fn visible(h: Hw, k: &str, v: &str) -> bool {
         "denoiser" => h.hardware_rt && (v != "rr" || h.rr),
         "dlssPreset" => h.dlss && v != "cnn",
         "upscaler" if v == "dlss4" => h.dlss,
-        "upscaler" | "frameGeneration" if v == "fsr3" => h.fsr,
+        "upscaler" if v == "fsr3" => h.fsr,
+        "frameGeneration" if v == "fsr3" => h.fsr_fg,
         "profile" | "sharpness" => h.fsr || h.dlss,
         "frameGeneration" if v == "dlss" => h.fg,
-        "frameGeneration" | "multiplier" => (h.fg || h.fsr) && (!matches!(v, "3" | "4") || h.mfg),
+        "frameGeneration" | "multiplier" => {
+            (h.fg || h.fsr_fg) && (!matches!(v, "3" | "4") || h.mfg)
+        }
         "reflex" => h.fg,
         "rrPreset" | "rayReconstruction" => h.rr,
         "Graphics Backend" if v.starts_with("DirectX") => cfg!(windows),
@@ -332,4 +334,84 @@ fn capability_visibility_and_presets() -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+// The last device used for driving may be a fallback. Never project its
+// capabilities onto another API, even for the same adapter ordinal.
+type Entry = (Backend, Option<u32>, Hw);
+static CHOICES: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
+fn cached(key: Backend, adapter: Option<u32>) -> Option<Hw> {
+    CHOICES
+        .lock()
+        .ok()?
+        .iter()
+        .find(|(b, a, _)| (*b, *a) == (key, adapter))
+        .map(|t| t.2)
+}
+pub fn selected(c: &Config, fallback: Hw) -> Hw {
+    let backend = match c.get("display", "Graphics Backend") {
+        Some("DirectX 11") => Backend::Dx11,
+        Some("Vulkan 1.3") => Backend::Vulkan,
+        _ if cfg!(windows) => Backend::Dx12,
+        _ => Backend::Vulkan,
+    };
+    let adapter = c.get("display", "GPU Adapter").and_then(|v| v.parse().ok());
+    restrict(cached(backend, adapter).unwrap_or(fallback), backend)
+}
+pub fn cache_choices(c: &Config, simulated: Option<Hw>) {
+    use openbve_rhi::{AdapterPreference, Device};
+    let adapter = c.get("display", "GPU Adapter").and_then(|v| v.parse().ok());
+    let pref = adapter.map_or(
+        AdapterPreference::Hardware,
+        AdapterPreference::HardwareIndex,
+    );
+    let settings = crate::device_settings(c);
+    for api in [Backend::Dx12, Backend::Vulkan, Backend::Dx11] {
+        if cached(api, adapter).is_some() {
+            continue;
+        }
+        let caps = if let Some(hw) = simulated {
+            restrict(hw, api)
+        } else {
+            let probe = match api {
+                Backend::Vulkan => {
+                    openbve_rhi::vulkan::VulkanDevice::new_with_settings(pref, false, settings)
+                        .map(|d| d.adapter_info())
+                }
+                #[cfg(windows)]
+                Backend::Dx12 => {
+                    openbve_rhi::dx12::Dx12Device::new_with_settings(pref, false, settings)
+                        .map(|d| d.adapter_info())
+                }
+                #[cfg(windows)]
+                Backend::Dx11 => {
+                    openbve_rhi::dx11::Dx11Device::new_with_settings(pref, false, settings)
+                        .map(|d| d.adapter_info())
+                }
+                #[cfg(not(windows))]
+                _ => continue,
+            };
+            match probe {
+                Ok(info) => native(info.hardware, api),
+                Err(e) => {
+                    debug::log(
+                        debug::Level::Warn,
+                        "rhi",
+                        format!("{api:?} adapter {adapter:?} unavailable: {e}"),
+                    );
+                    Hw::default()
+                }
+            }
+        };
+        debug::info(
+            "rhi",
+            format!(
+                "Options {api:?} adapter {adapter:?} RT={} DLSS={} FSR={} FG={}",
+                caps.hardware_rt, caps.dlss, caps.fsr, caps.fg
+            ),
+        );
+        if let Ok(mut cache) = CHOICES.lock() {
+            cache.push((api, adapter, caps));
+        }
+    }
 }

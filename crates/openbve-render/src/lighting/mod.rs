@@ -77,6 +77,7 @@ enum Passes<P> {
     Raster {
         clear: P,
         shadows: P,
+        wide: P,
         light: P,
     },
     Inline {
@@ -128,6 +129,7 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             LightingPath::Raster => Passes::Raster {
                 clear: compile(fallback::SHADOWS, "clear_shadows")?,
                 shadows: compile(fallback::SHADOWS, "shadows")?,
+                wide: compile(fallback::SHADOWS, "shadow_strips")?,
                 light: compile(&[COMMON, fallback::WGSL].join("\n"), "fallback")?,
             },
         };
@@ -236,6 +238,13 @@ impl<D: AccelerationDevice> LitRenderer<D> {
     /// of the next frame buffer, ready for the swapchain fragment shader.
     pub fn set_presentation_metadata(&mut self, words: Vec<u32>) {
         self.base.presentation = words;
+    }
+    pub fn set_compute_upscale(&mut self, target: Option<([u32; 2], u8)>) {
+        self.base.upscale_target = target;
+    }
+    /// The train draw suffix uses per-pixel sorted glass instead of weighted blending.
+    pub fn set_vehicle_start(&mut self, start: usize) {
+        self.base.vehicle_start = u32::try_from(start).unwrap_or(u32::MAX);
     }
     pub fn set_output_words(&mut self, words: u32) {
         self.base.set_output_words(words);
@@ -465,6 +474,14 @@ impl<D: Device> LightingPlan<'_, D> {
                     data.extend(pos.extend(p.radius).to_array().map(f32::to_bits));
                     data.extend(p.irradiance.extend(0.).to_array().map(f32::to_bits));
                 }
+                // Keep all CPU lighting input (header through probes) contiguous.
+                if (*words - data[base + 16]) as usize != data.len() - input {
+                    return Err(Invalid("non-contiguous lighting upload"));
+                }
+                // The CPU upload clears frame word 80, the GPU strip counter.
+                if self.resolution >= 1024 && self.shadows.strength > 0. {
+                    data[base + 79] = allocate(words, 4 * 65536)?;
+                }
                 header[7] = allocate(
                     words,
                     u32::from(self.shadows.count.clamp(1, 4)) * self.resolution * self.resolution,
@@ -528,6 +545,7 @@ impl<D: Device> LightingPlan<'_, D> {
             Passes::Raster {
                 clear,
                 shadows,
+                wide,
                 light,
             } => {
                 let size = self.resolution.div_ceil(8);
@@ -541,6 +559,9 @@ impl<D: Device> LightingPlan<'_, D> {
                         buffer,
                         [draws.min(65535), count, draws.div_ceil(65535)],
                     )?;
+                    if self.resolution >= 1024 {
+                        encoder.dispatch(wide, buffer, [4096, 1, 1])?;
+                    }
                 }
                 encoder.dispatch(light, buffer, groups)?;
                 encoder.dispatch(self.composite, buffer, groups)?;

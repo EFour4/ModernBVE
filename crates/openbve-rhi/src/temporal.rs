@@ -80,6 +80,15 @@ impl TemporalOptions {
             tuning: TemporalTuning::default(),
         })
     }
+    pub fn compute_upscale(self) -> bool {
+        matches!(
+            self.reconstruction,
+            Reconstruction::Fsr3 | Reconstruction::FsrNative
+        ) && self.generation == Generation::Off
+    }
+    pub fn vendor(self) -> bool {
+        self.enabled() && !self.compute_upscale()
+    }
     pub fn enabled(self) -> bool {
         self.reconstruction != Reconstruction::Native || self.generation != Generation::Off
     }

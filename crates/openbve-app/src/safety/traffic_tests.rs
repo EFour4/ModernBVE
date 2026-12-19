@@ -135,6 +135,16 @@ fn installed_moving_block_replay() -> Result<()> {
     plugin.unload()?;
     assert_eq!(world.contacts(), 0);
     assert!(minimum > 0. && stopped && locked);
+    let shs = route
+        .stations
+        .iter()
+        .position(|s| s.name == "SHS")
+        .context("SHS")?;
+    world.jump(id, shs)?;
+    let gap = world.preceding(id).context("departing service")?.rear
+        - world.train(id).context("player")?.position();
+    eprintln!("SHS jump time={} gap={gap:.3}", world.time());
+    assert!(gap >= 0.);
     Ok(())
 }
 

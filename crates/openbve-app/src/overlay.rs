@@ -33,8 +33,42 @@ pub enum Menu {
     Quit,
     Errors,
 }
+#[derive(Clone, Copy)]
+struct MenuRows {
+    menu: Menu,
+    scale: crate::ui::Scale,
+    rect: [i32; 4],
+    start: usize,
+    step: i32,
+}
+impl MenuRows {
+    fn hit(self, position: [f64; 2]) -> Option<usize> {
+        let [x, y] = self.scale.pointer(position);
+        let [left, top, width, height] = self.rect;
+        ((left..left + width).contains(&x) && (top..top + height).contains(&y))
+            .then(|| self.start + ((y - top) / self.step) as usize)
+    }
+}
+impl State {
+    pub fn point_menu(&mut self, position: [f64; 2]) -> bool {
+        let Some(rows) = self
+            .menu_rows
+            .get()
+            .filter(|r| r.menu == self.menu && self.menu != Menu::Assign)
+        else {
+            return false;
+        };
+        if let Some(row) = rows.hit(position) {
+            self.selected = row;
+            return true;
+        }
+        false
+    }
+}
+
 #[derive(Default)]
 pub struct State {
+    menu_rows: std::cell::Cell<Option<MenuRows>>,
     pub options: Option<std::cell::RefCell<crate::launcher::Form>>,
     pub console: crate::debug::Console,
     pub audio_error: Option<String>,
@@ -817,7 +851,14 @@ fn menu(ui: &mut Ui, skin: &Skin, s: &State, r: &Route, t: &Train, [w, h]: [i32;
     };
     let step = if s.menu == Menu::Errors { 23 } else { 32 };
     let rows = labels.len().min(((h - 64) / step).max(1) as usize);
-    let start = s.selected.saturating_sub(rows / 2).min(labels.len() - rows);
+    // Retain the visible range on hover. Recentring under a stationary
+    // pointer would select another station on the following click.
+    let start = s
+        .menu_rows
+        .get()
+        .filter(|old| old.menu == s.menu && (old.start..old.start + rows).contains(&s.selected))
+        .map_or_else(|| s.selected.saturating_sub(rows / 2), |old| old.start)
+        .min(labels.len() - rows);
     let width = (labels
         .iter()
         .map(|l| ui.width(l, step - 10, false))
@@ -827,6 +868,13 @@ fn menu(ui: &mut Ui, skin: &Skin, s: &State, r: &Route, t: &Train, [w, h]: [i32;
         .min(w - 24);
     let x = (w - width) / 2;
     let y = (h - rows as i32 * step) / 2;
+    s.menu_rows.set(Some(MenuRows {
+        menu: s.menu,
+        rect: [x, y, width, step * rows as i32],
+        step,
+        start,
+        scale: ui.scale,
+    }));
     ui.fill([0, 0, w, h], 0, 105);
     if s.menu == Menu::Quit {
         let text = tr("quit_question", "Do you really want to quit?");
@@ -851,4 +899,25 @@ fn menu(ui: &mut Ui, skin: &Skin, s: &State, r: &Route, t: &Train, [w, h]: [i32;
         );
     }
     ui.pop();
+}
+
+#[test]
+fn menu_mouse_uses_drawn_dpi_and_visible_station_range() {
+    let mut s = State {
+        menu: Menu::Jump,
+        ..Default::default()
+    };
+    let scale = crate::ui::ScaleChoice::Windows.resolve(1.5);
+    s.menu_rows.set(Some(MenuRows {
+        menu: Menu::Jump,
+        rect: [100, 100, 200, 128],
+        start: 9,
+        step: 32,
+        scale,
+    }));
+    assert!(s.point_menu([160., 200.]));
+    assert_eq!(s.selected, 10);
+    assert!(!s.point_menu([450., 200.]));
+    s.menu = Menu::Main;
+    assert!(!s.point_menu([160., 200.]));
 }

@@ -374,7 +374,6 @@ impl Form {
         self.preview(route, train, false)?;
         self.panes[0].detail_tab = 4;
         self.panes[1].detail_tab = 4;
-        self.options.set("route", "Default Signals", "KCR")?;
         self.popup = match kind {
             "start-history" => Some(Hit::History(0)),
             "start-signals" => Some(Hit::Signals),

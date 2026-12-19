@@ -385,6 +385,9 @@ pub struct Renderer<D: Device> {
     bin_wide: D::Pipeline,
     pub(crate) materials: Materials<D>,
     taa: D::Pipeline,
+    upscale: Option<D::Pipeline>,
+    pub(crate) upscale_target: Option<([u32; 2], u8)>,
+    pub(crate) vehicle_start: u32,
     coverage_samples: u32,
     output_words: u32,
     phase: u32,
@@ -505,6 +508,9 @@ impl<D: Device> Renderer<D> {
             bin_late: compile(bins, "late")?,
             bin_wide: compile(bins, "wide")?,
             materials: Materials::empty(),
+            upscale: None,
+            upscale_target: None,
+            vehicle_start: u32::MAX,
             taa: compile(include_str!("taa.wgsl"), "resolve")?,
             coverage_samples: 4,
             output_words: 0,
@@ -602,13 +608,15 @@ impl<D: Device> Renderer<D> {
             .last
             .as_ref()
             .filter(|h| self.history_valid && h.view.extent == camera.extent);
-        let view = camera.view(if self.diagnostics.disable_taa {
-            u32::MAX
-        } else if history.is_some() {
-            self.phase
-        } else {
-            0
-        })?;
+        let view = camera.view(
+            if self.diagnostics.disable_taa || self.diagnostics.aov != Aov::Final {
+                u32::MAX
+            } else if history.is_some() {
+                self.phase
+            } else {
+                0
+            },
+        )?;
         Ok(VisibilityJob {
             view,
             previous: history.map_or(view, |h| h.view),
@@ -672,7 +680,7 @@ impl<D: Device> Renderer<D> {
         let mut data = job.input_words;
         let mut words = layout.words;
         let base = data.len();
-        const FRAME_WORDS: u32 = 74;
+        const FRAME_WORDS: u32 = 81;
         // Reserve the common case in one growth. Visibility produces a
         // tightly sized header, then draw records, two transforms per draw
         // and lighting data would otherwise repeatedly copy that header.
@@ -928,13 +936,27 @@ impl<D: Device> Renderer<D> {
         // Reserve the tail of the actual allocation, even when reusing
         // a larger spare. A fullscreen fragment shader can address this
         // metadata and the resolved image without copying the image.
+        data[base + 78] = self.vehicle_start;
         let mut output = color;
+        if let Some(([ow, oh], sharpness)) = self.upscale_target {
+            if self.upscale.is_none() {
+                self.upscale = Some(device.create_compute_pipeline(Shader::new(
+                    include_str!("upscale.wgsl"),
+                    "upscale",
+                ))?);
+            }
+            output = allocate(
+                &mut words,
+                ow.checked_mul(oh).ok_or(Invalid("upscaled image size"))?,
+            )?;
+            data[base + 74..base + 78].copy_from_slice(&[ow, oh, output, u32::from(sharpness)]);
+        }
         let tail = if self.presentation.is_empty() {
             0
         } else {
             let count = u32::try_from(self.presentation.len() + 1)
                 .map_err(|_| Invalid("presentation metadata"))?;
-            if self.output_words != 0 {
+            if self.output_words != 0 && self.upscale_target.is_none() {
                 output = allocate(&mut words, self.output_words)?;
             }
             allocate(&mut words, count)?;
@@ -1049,6 +1071,9 @@ impl<D: Device> Renderer<D> {
         encoder.mark(Pass::Resolve);
         if !rr {
             encoder.dispatch(&self.taa, &buffer, groups)?;
+            if let (Some(kernel), Some(([ow, oh], _))) = (&self.upscale, self.upscale_target) {
+                encoder.dispatch(kernel, &buffer, [ow.div_ceil(8), oh.div_ceil(8), 1])?;
+            }
         }
         device.queue().submit(encoder)?;
         self.input_words = data;

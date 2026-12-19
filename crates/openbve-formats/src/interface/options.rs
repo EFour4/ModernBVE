@@ -70,6 +70,50 @@ impl Options {
         } else {
             "routeEncodings"
         };
+        let page = encoding.map(|enc| {
+            match enc {
+                TextEncoding::Utf8 => 65001,
+                TextEncoding::Utf16Le => 1200,
+                TextEncoding::Utf16Be => 1201,
+                TextEncoding::ShiftJis => 932,
+                TextEncoding::Big5 => 950,
+                TextEncoding::Gb18030 => 54936,
+                TextEncoding::EucKr => 949,
+                TextEncoding::Windows1252 => 1252,
+            }
+            .to_string()
+        });
+
+        self.set_path_value(section, name, page.as_deref())
+    }
+    /// Keep repeated pack names just like the repeated code pages above.
+    pub fn signals_for(&self, path: &Path) -> Option<&str> {
+        let mut active = false;
+        let wanted = path.to_str()?;
+        for raw in self.text.lines() {
+            let line = content(raw);
+            if let Some(header) = line.strip_prefix('[').and_then(|x| x.strip_suffix(']')) {
+                active = header.eq_ignore_ascii_case("routeSignals");
+            } else if active
+                && let Some((pack, key)) = line.split_once('=')
+                && key.trim().eq_ignore_ascii_case(wanted)
+            {
+                return Some(pack.trim());
+            }
+        }
+        None
+    }
+    pub fn set_signals(&mut self, path: &Path, pack: &str) -> Result<()> {
+        let name = path
+            .to_str()
+            .filter(|n| !n.contains(['\r', '\n', ';']))
+            .ok_or_else(|| invalid("invalid route path"))?;
+        if pack.contains(['=', '\r', '\n', ';', '[', ']']) {
+            return Err(invalid("invalid signal pack"));
+        }
+        self.set_path_value("routeSignals", name, (!pack.is_empty()).then_some(pack))
+    }
+    fn set_path_value(&mut self, section: &str, name: &str, value: Option<&str>) -> Result<()> {
         let mut active = false;
         let mut next = String::new();
         let mut insertion = None;
@@ -89,17 +133,7 @@ impl Options {
                 insertion = Some(next.len());
             }
         }
-        if let Some(enc) = encoding {
-            let page = match enc {
-                TextEncoding::Utf8 => 65001,
-                TextEncoding::Utf16Le => 1200,
-                TextEncoding::Utf16Be => 1201,
-                TextEncoding::ShiftJis => 932,
-                TextEncoding::Big5 => 950,
-                TextEncoding::Gb18030 => 54936,
-                TextEncoding::EucKr => 949,
-                TextEncoding::Windows1252 => 1252,
-            };
+        if let Some(page) = value {
             let eol = if next.contains('\n') && !next.contains("\r\n") {
                 "\n"
             } else {

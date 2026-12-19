@@ -298,7 +298,14 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         };
         if self.sources.temporal != temporal {
             self.presenter = None;
-            if let Err(error) = self.device.switch_temporal(temporal) {
+            let bridge = if temporal.vendor() {
+                temporal
+            } else {
+                Default::default()
+            };
+            if (self.sources.temporal.vendor() || temporal.vendor())
+                && let Err(error) = self.device.switch_temporal(bridge)
+            {
                 next.warning = Some(crate::temporal_warning(&error));
                 temporal = Default::default();
                 next.settings.render.disable_taa = false;
@@ -359,7 +366,11 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
                 "hardware ray queries unavailable"
             );
             renderer.set_classic(settings.mode == "classic")?;
-            renderer.set_coverage_samples(self.inspector.samples)?;
+            renderer.set_coverage_samples(if settings.mode == "classic" {
+                1
+            } else {
+                self.inspector.samples
+            })?;
             renderer.set_shadow_resolution(self.inspector.resolution)?;
             self.renderer = renderer;
         }
@@ -492,7 +503,7 @@ impl<D: AccelerationDevice> Snapshot<'_, D> {
                 )?;
                 writer.flush()?;
                 Ok(
-                    json!({"path":std::path::absolute(path)?,"width":w,"height":h,"aov":format!("{mode:?}").to_ascii_lowercase(),"stage":"scene before HUD","vendor_reconstructed":reconstructed}),
+                    json!({"path":std::path::absolute(path)?,"width":w,"height":h,"aov":format!("{mode:?}").to_ascii_lowercase(),"stage":"scene before HUD","vendor_reconstructed":reconstructed && !self.sources.temporal.compute_upscale(),"compute_upscaled":reconstructed && self.sources.temporal.compute_upscale()}),
                 )
             }
         }

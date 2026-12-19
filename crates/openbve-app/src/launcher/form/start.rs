@@ -154,7 +154,10 @@ impl Form {
                 let [x, y, width, _] = self.details[0];
                 let left = x + width / 3;
                 let sets = crate::ui::signal_sets();
-                for (n, (name, _)) in sets.iter().enumerate() {
+                for (n, name) in std::iter::once("")
+                    .chain(sets.iter().map(|v| v.0.as_str()))
+                    .enumerate()
+                {
                     let row = [left, y + 25 + 17 * n as i32, width - width / 3 - 5, 17];
                     let over = contains(row, self.widgets.pointer);
                     ui.rect(row, if over { SELECT } else { 0xffffff });
@@ -162,7 +165,12 @@ impl Form {
                     self.widgets.hit(row, Hit::Choice(n));
                 }
                 ui.border(
-                    [left, y + 25, width - width / 3 - 5, sets.len() as i32 * 17],
+                    [
+                        left,
+                        y + 25,
+                        width - width / 3 - 5,
+                        (1 + sets.len() as i32) * 17,
+                    ],
                     SELECT,
                 );
             }
@@ -400,10 +408,11 @@ impl Form {
                     false,
                     INK,
                 );
-                let title = self
-                    .options
-                    .get("route", "Default Signals")
-                    .unwrap_or("Japanese");
+                let title = p
+                    .selected
+                    .as_deref()
+                    .and_then(|path| self.options.signals_for(path))
+                    .unwrap_or_default();
                 self.widgets.button(
                     ui,
                     [left, ay + 3, width, 22],

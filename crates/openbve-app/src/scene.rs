@@ -573,6 +573,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             .set_light_distance(self.sources.viewing.metres() as f32);
         let volume = self.renderer.ray_volume(camera, sun);
         let mut draws = resident.assets.scenery_in(&inputs, volume.as_ref(), z)?;
+        self.renderer.set_vehicle_start(draws.len());
         resident.assets.append_traffic(r, &inputs, z, &mut draws)?;
         let scenery_end = draws.len();
         draws.extend(resident.assets.background(view.eye));
@@ -793,7 +794,12 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 0xff24170c,
             ));
         }
-        self.renderer.set_output_words(if temporal.enabled() {
+        self.renderer.set_compute_upscale(
+            temporal
+                .compute_upscale()
+                .then_some((self.extent, temporal.tuning.sharpness)),
+        );
+        self.renderer.set_output_words(if temporal.vendor() {
             self.extent[0] * self.extent[1]
         } else {
             0
@@ -816,7 +822,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         let window = matches!(&output, Output::Window { .. } | Output::Debug);
         if let Output::Window { handle, extent, .. } = output {
             if self.presenter.is_none() {
-                self.presenter = Some(if temporal.enabled() {
+                self.presenter = Some(if temporal.vendor() {
                     self.device
                         .create_temporal_chain(handle, crate::desktop::FRAGMENT, temporal)?
                 } else {
@@ -824,7 +830,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                         .create_swapchain(handle, crate::desktop::FRAGMENT)?
                 });
             }
-            if temporal.enabled() {
+            if temporal.vendor() {
                 let (color, depth, jitter) = frame.temporal_input();
                 let params = openbve_rhi::TemporalFrame {
                     input: render_extent,
@@ -880,7 +886,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 eprintln!("Capture {:?}", frame.tile_stats(self.device)?);
             }
             return Ok(
-                crate::ui::capture(self.device, &frame.buffer, self.extent, frame.color)?
+                crate::ui::capture(self.device, &frame.buffer, self.extent, frame.output)?
                     .into_iter()
                     .map(|p| {
                         let [r, g, b, _] = p.to_le_bytes();
@@ -888,6 +894,15 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                     })
                     .collect(),
             );
+        }
+        if temporal.compute_upscale() {
+            return Ok(frame
+                .capture_color(self.device, Some(self.extent))?
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|p| u32::from_be_bytes([0, p[0], p[1], p[2]]))
+                .collect());
         }
         let buf = frame.read(self.device)?;
         Ok(buf

@@ -111,7 +111,9 @@ fn scene_settings(
         .unwrap_or_default();
     // Coverage lanes repeat the entire compute raster and bypass early Z.
     // DLAA and other vendor reconstructions already supply temporal AA.
-    if reconstruction != openbve_rhi::Reconstruction::Native {
+    if config.get("quality", "Graphics Mode") == Some("Classic")
+        || reconstruction != openbve_rhi::Reconstruction::Native
+    {
         return (viewing, 1);
     }
     let samples = match config
@@ -170,6 +172,12 @@ fn vendor_aa_avoids_stacking_full_raster_passes() {
         assert_eq!((distance.metres(), lanes), (3200., 1));
     }
     assert_eq!(scene_settings(&config, Native).1, 8);
+    for n in [10, 16] {
+        let classic = Config::parse(&format!(
+            "[quality]\nGraphics Mode = Classic\nantiAliasingLevel = {n}"
+        ));
+        assert_eq!(scene_settings(&classic, Native).1, 1);
+    }
 }
 
 fn run<D: AccelerationDevice + desktop::DesktopDevice>(
@@ -195,7 +203,7 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
         opts.apply_preferences(&config)?;
         #[cfg(windows)]
         if !opts.explicit_temporal
-            && opts.temporal()?.enabled()
+            && opts.temporal()?.vendor()
             && let Err(e) = device.switch_temporal(opts.temporal()?)
         {
             debug::log(
@@ -252,6 +260,7 @@ Settings
         return Ok(Next::Exit);
     }
     if !opts.probe && opts.route.is_none() && opts.train.is_none() && opts.frames.is_none() {
+        hardware::cache_choices(&config, opts.hw);
         return Ok(
             match launcher::run(&device, backend, events(events_slot)?, customize)? {
                 launcher::Action::Close => Next::Exit,
@@ -277,6 +286,9 @@ Settings
             info.name, info.driver, info.validation, capabilities.ray_tracing, info.vram_bytes
         ),
     );
+    if opts.graphics == Some(cli::Graphics::Classic) {
+        opts.rt = openbve_render::lighting::RtMode::Off;
+    }
     let mut renderer = LitRenderer::new(&device, opts.rt).context("initializing lighting graph")?;
     debug::info(
         "rhi",
@@ -308,6 +320,7 @@ Settings
     }
     let temporal = opts.temporal()?;
     let (viewing, samples) = scene_settings(&config, temporal.reconstruction);
+    let samples = if classic { 1 } else { samples };
     renderer.set_coverage_samples(samples)?;
     eprintln!(
         "Viewing distance {} m, coverage samples {samples}",
@@ -340,10 +353,13 @@ Settings
             .with_context(|| format!("loading route {}", path.display()))?,
         None => demo_route()?,
     };
-    route.settings.compatibility_signals = config
-        .get("route", "Default Signals")
-        .unwrap_or("Japanese")
-        .to_owned();
+    if let Some(pack) = opts
+        .route
+        .as_deref()
+        .and_then(|path| config.signals_for(path))
+    {
+        route.settings.compatibility_signals = pack.to_owned();
+    }
     let route = std::sync::Arc::new(route);
     let mut plugin_warning = None;
     let (train, plugin, consist) = if let Some(folder) = &opts.train {
@@ -754,7 +770,7 @@ fn launch(
     #[cfg(windows)]
     let mut opts = opts;
     #[cfg(windows)]
-    if !opts.explicit_temporal && opts.temporal()?.enabled() {
+    if !opts.explicit_temporal && opts.temporal()?.vendor() {
         let mut cfg = config.clone();
         if let Ok(info) = open_device(pref, saved, openbve_rhi::dx12::Dx12Device::identify) {
             let mut hw = info.hardware;
@@ -798,7 +814,7 @@ fn launch(
         #[cfg(windows)]
         Some(Backend::Dx12) | None => match dx12() {
             Ok(device) => {
-                if temporal.enabled()
+                if temporal.vendor()
                     && let Err(e) = openbve_rhi::PresentDevice::switch_temporal(&device, temporal)
                 {
                     opts.temporal_warning = Some(temporal_warning(&e));
@@ -813,7 +829,7 @@ fn launch(
                     format!("DX12 unavailable ({error}), trying Vulkan then DX11"),
                 );
                 opts.clear_temporal();
-                if temporal.enabled()
+                if temporal.vendor()
                     && let Ok(device) = open_device(pref, saved, |p| {
                         openbve_rhi::dx12::Dx12Device::new_with_settings(p, validate, settings)
                     })

@@ -119,7 +119,8 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
             }
             let record=frame(2)+5*id;
             let cab=id>=frame(28);
-            if layer>1u && !cab {continue;}
+            let ordered=cab || id>=frame(78);
+            if layer>1u && !ordered {continue;}
             let material=frame(17)+10*id;
             let draw=data[6]+id*5;
             // A tile scans the full visible list only after exhausting
@@ -169,9 +170,9 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                 // Reverse-Z ties go to the later object/face declaration.
                 if cab {
                     depth=bitcast<f32>((bitcast<u32>(depth)+8u)&0xfffffff0u);
-                    if layer>0u && (depth<last_depth || (depth==last_depth && order<=last_order)) {continue;}
                     if depth==result.depth && order<winner {continue;}
                 }
+                if ordered && layer>0u && (depth<last_depth || (depth==last_depth && order<=last_order)) {continue;}
                 if depth<result.depth || (layer==0 && depth==result.depth && order<winner) {continue;}
                 let surface=data[record+2];
                 let flags=data[material+2];
@@ -268,7 +269,7 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                         result.overlay=id+1u;
                         result.overlay_depth=depth;
                     }
-                    if cab {
+                    if ordered {
                         layers+=1u;
                         if depth<next_depth || (depth==next_depth && order<next_order) {
                             next_depth=depth;
@@ -288,6 +289,9 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                         reveal*=1.-color.a;
                     }
                 }
+                // Peel vehicle glass in reverse-Z order. A tinted partition
+                // cannot own the backing door's G-buffer, depth or motion.
+                if ordered && layer>0u && result.depth>0. {continue;}
                 // A halo has no physical surface. Ordinary additive sprites
                 // still participate in picking and motion over empty sky.
                 if layer>0u && (flags&8u)!=0u && (data[material+7]>>24u)!=0u {continue;}
@@ -364,7 +368,7 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
     result.emission+=additive;
     result.color=cab_over+result.color*(1.-cab_over.a);
     result.emission=cab_light+result.emission*(1.-cab_over.a);
-    if cab_over.a>0. || any(cab_light>vec3f(0.)) {result.expected=-1.;}
+    if result.draw_id>=frame(28) && (cab_over.a>0. || any(cab_light>vec3f(0.))) {result.expected=-1.;}
     if has_glass {result.early_key|=0x80000000u;}
     if any(additive>vec3f(0.)) {result.color.a=1.;}
     return result;

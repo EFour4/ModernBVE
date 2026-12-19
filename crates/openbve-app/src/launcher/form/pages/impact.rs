@@ -55,12 +55,7 @@ pub(crate) fn apply_mode(key: &str) -> &'static str {
 }
 impl Form {
     pub(in super::super) fn capabilities(&self) -> HardwareCapabilities {
-        let mut h = self.hw;
-        match self.options.get("display", "Graphics Backend") {
-            Some("DirectX 11") => h = hardware::restrict(h, crate::Backend::Dx11),
-            Some("Vulkan 1.3") => h = hardware::restrict(h, crate::Backend::Vulkan),
-            _ => {}
-        }
+        let mut h = hardware::selected(&self.options, self.hw);
         if self.options.get("quality", "frameGeneration") == Some("fsr3") {
             h.mfg = false;
         }

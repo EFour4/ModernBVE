@@ -298,7 +298,21 @@ impl<'a> World<'a> {
                 .arrival
                 .or_else(|| target.departure.map(|d| d - target.dwell))
         {
-            self.start_time = time - self.ticks as f64 * STEP;
+            // A scripted departure may still occupy the same platform at
+            // the authored arrival (e.g. a moving-block following route).
+            // Seek within this stop's scheduled dwell only, without changing
+            // any service's start time or advancing live physics.
+            let arrival = if id.0 == 0 {
+                self.schedule.clear_arrival(
+                    self.route,
+                    &t.train,
+                    time,
+                    target.departure.unwrap_or(time),
+                )
+            } else {
+                time
+            };
+            self.start_time = arrival - self.ticks as f64 * STEP;
         }
         self.schedule.relocate();
         let receiver = t.receiver;

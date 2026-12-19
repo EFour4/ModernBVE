@@ -178,7 +178,7 @@ fn scaled_display_menu_accepts_physical_clicks_and_keeps_legacy_factor() -> Resu
 
 #[cfg(windows)]
 #[test]
-fn temporal_choices_select_dx12_and_clear_incompatible_modes() -> Result<()> {
+fn temporal_choices_keep_backend_and_clear_incompatible_modes() -> Result<()> {
     let mut form = Form::new(Options::default(), Controls::default())?;
     let choose = |form: &mut Form, key: &str, choice| -> Result<()> {
         let index = form
@@ -189,6 +189,22 @@ fn temporal_choices_select_dx12_and_clear_incompatible_modes() -> Result<()> {
         form.popup = Some(Hit::Setting(index));
         form.choose(choice)
     };
+    form.hw = openbve_rhi::HardwareCapabilities::simulated("rtx5070ti_16g").context("profile")?;
+    choose(&mut form, "Graphics Backend", 2)?;
+    assert!(!form.capabilities().hardware_rt);
+    choose(&mut form, "Graphics Backend", 0)?;
+    choose(&mut form, "upscaler", 2)?;
+    assert_eq!(form.options.graphics().backend, "Vulkan 1.3");
+    assert!(
+        form.capabilities().fsr && form.capabilities().hardware_rt && !form.capabilities().dlss
+    );
+    let options = crate::cli::Options::live(&form.options)?;
+    assert_eq!(options.backend, Some(crate::Backend::Vulkan));
+    assert!(options.temporal()?.compute_upscale());
+    choose(&mut form, "Graphics Backend", 1)?;
+    if cfg!(windows) {
+        assert!(form.capabilities().dlss);
+    }
     choose(&mut form, "Graphics Mode", 1)?;
     assert_eq!(form.options.get("quality", "Ray Tracing"), Some("Off"));
     choose(&mut form, "Graphics Mode", 3)?;
@@ -598,6 +614,70 @@ fn dx11_form_to_driving() -> Result<()> {
     );
     assert!(matches!(
         crate::launch(opts, &cfg, &mut events, false)?,
+        crate::Next::Exit
+    ));
+    Ok(())
+}
+
+#[test]
+fn optional_signals_are_local_to_a_route() -> Result<()> {
+    let mut form = Form::new(
+        Options::parse("[route]\nDefault Signals = Japanese"),
+        Controls::default(),
+    )?;
+    let a = Path::new("old route=1.csv");
+    let b = Path::new("old route=2.csv");
+    assert_eq!(form.options.signals_for(a), None);
+    form.panes[0].selected = Some(a.into());
+    form.popup = Some(Hit::Signals);
+    form.choose(
+        1 + crate::ui::signal_sets()
+            .iter()
+            .position(|p| p.0 == "KCR")
+            .context("KCR assets")?,
+    )?;
+    let cfg = Options::parse(form.options.as_str());
+    assert_eq!(cfg.signals_for(a), Some("KCR"));
+    assert_eq!(cfg.signals_for(b), None);
+    form.options.set_signals(b, "KCR")?;
+    form.popup = Some(Hit::Signals);
+    form.choose(0)?;
+    assert_eq!(form.options.signals_for(a), None);
+    assert_eq!(form.options.signals_for(b), Some("KCR"));
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn reversed_start_uses_checked_train_page_and_front_cab() -> Result<()> {
+    let Some(route) = std::env::var_os("MBVE_REVERSE_ROUTE") else {
+        return Ok(());
+    };
+    let train = std::env::var_os("MBVE_REVERSE_TRAIN").context("train")?;
+    let cfg = crate::ui::options()?;
+    let mut form = Form::new(cfg.clone(), Controls::default())?;
+    form.preview_settings("start-settings", Path::new(&route), Path::new(&train))?;
+    assert!(!form.reverse_consist);
+    let mut ui = Ui::new()?;
+    ui.begin([1100, 800]);
+    form.draw(&mut ui, 1100, 800)?;
+    click_control(&mut form, Hit::Reverse)?;
+    click_control(&mut form, Hit::Start)?;
+    let Some(Action::Start(route, train, true)) = form.action else {
+        anyhow::bail!("reversal missing")
+    };
+    let mut opts = crate::cli::Options::parse(vec!["--no-plugins".into()])?;
+    opts.route = Some(route);
+    opts.train = Some(train);
+    opts.reverse_consist = true;
+    opts.frames = Some(2);
+    opts.explicit_start = true;
+    opts.start_position = 4543.;
+    opts.dump_frame = Some(std::env::current_exe()?.with_extension("png"));
+    opts.capture_size = Some([2560, 1440]);
+    opts.apply_preferences(&cfg)?;
+    assert!(matches!(
+        crate::launch(opts, &cfg, &mut None, false)?,
         crate::Next::Exit
     ));
     Ok(())

@@ -38,6 +38,7 @@ pub struct HardwareCapabilities {
     pub fg: bool,
     pub mfg: bool,
     pub fsr: bool,
+    pub fsr_fg: bool,
 }
 pub const PROFILES: [&str; 11] = [
     "intel_uhd_2g",
@@ -218,6 +219,7 @@ impl HardwareCapabilities {
             fg: i >= 9,
             mfg: i == 10,
             fsr: true,
+            fsr_fg: true,
         })
     }
 }

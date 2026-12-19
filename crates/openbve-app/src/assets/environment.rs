@@ -473,6 +473,17 @@ fn animated_door_target_changes_before_the_leaf_reaches_its_stop() -> Result<()>
             f64::from(opening)
         );
         assert_eq!(host.query(Variable::RightDoorsTarget, None), 0.);
+        let mut reversed = Inputs {
+            reversed_body: true,
+            doors: [0., 0.25],
+            ..host
+        };
+        assert_eq!(
+            reversed.query(Variable::RightDoorsTarget, None),
+            f64::from(opening)
+        );
+        assert_eq!(reversed.query(Variable::LeftDoorsTarget, None), 0.);
+        assert_eq!(reversed.query(Variable::RightDoors, None), 0.25);
         assert_eq!(
             host.query(Variable::LeftDoorButton, None),
             f64::from(!opening)

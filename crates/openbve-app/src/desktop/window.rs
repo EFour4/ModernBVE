@@ -84,6 +84,7 @@ struct Simulator<'a> {
     error: Option<anyhow::Error>,
     input: Bindings,
     camera: Camera,
+    menu_pointer: Option<[f64; 2]>,
     mouse_grab: bool,
     ui_scale: crate::ui::ScaleChoice,
     mouse_delta: [f64; 2],
@@ -145,6 +146,9 @@ impl Simulator<'_> {
                     event_loop.exit();
                 } else if jumping {
                     self.loaded = false;
+                }
+                if self.engine.ui.menu != Menu::Hidden {
+                    self.grab(false);
                 }
             }
             Command::Fullscreen => {
@@ -228,15 +232,20 @@ impl Simulator<'_> {
                 // context while the simulation clock is still stopped.
                 let start = Instant::now();
                 self.engine.advance(0.)?;
-                window.pre_present_notify();
-                self.engine
-                    .view(super::Output::Window {
-                        handle: WindowHandle::new(window.clone())?,
-                        dpi: window.scale_factor(),
-                        extent: [size.width, size.height],
-                        fps: None,
-                    })
-                    .context("warming the driving view")?;
+                // Both ping-pong buffers and the history-reading pipelines
+                // must be ready before movement. The first Vulkan history
+                // frame can otherwise block simulation for hundreds of ms.
+                for _ in 0..2 {
+                    window.pre_present_notify();
+                    self.engine
+                        .view(super::Output::Window {
+                            handle: WindowHandle::new(window.clone())?,
+                            dpi: window.scale_factor(),
+                            extent: [size.width, size.height],
+                            fps: None,
+                        })
+                        .context("warming the driving view")?;
+                }
                 if self.engine.profile_log.is_some() {
                     eprintln!(
                         "Driving view warmup {:.3} ms",
@@ -505,6 +514,28 @@ impl Simulator<'_> {
                     self.execute(event_loop, command)?;
                 }
             }
+            WindowEvent::CursorMoved { position, .. }
+                if self.engine.ui.menu != crate::overlay::Menu::Hidden
+                    && !self.engine.ui.console.open =>
+            {
+                let cursor = [position.x, position.y];
+                self.menu_pointer = Some(cursor);
+                self.engine.ui.point_menu(cursor);
+            }
+            WindowEvent::CursorLeft { .. } => self.menu_pointer = None,
+            WindowEvent::MouseInput {
+                button: winit::event::MouseButton::Left,
+                state: winit::event::ElementState::Pressed,
+                ..
+            } if self.engine.ui.menu != crate::overlay::Menu::Hidden
+                && !self.engine.ui.console.open =>
+            {
+                if let Some(cursor) = self.menu_pointer
+                    && self.engine.ui.point_menu(cursor)
+                {
+                    self.execute(event_loop, Command::Menu(winit::keyboard::KeyCode::Enter))?;
+                }
+            }
             WindowEvent::CursorMoved { position, .. } if self.engine.ui.switch_map.is_some() => {
                 if let (Some(window), Some(map)) = (&self.window, &mut self.engine.ui.switch_map) {
                     let scale = self
@@ -755,6 +786,7 @@ pub(super) fn run(
         loaded: false,
         next: crate::Next::Exit,
         camera: Camera::Cab,
+        menu_pointer: None,
         mouse_grab: false,
         mouse_delta: [0.; 2],
         last_frame: Instant::now(),
