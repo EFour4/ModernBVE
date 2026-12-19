@@ -61,7 +61,7 @@ struct Nvidia final : Vendor {
         prefs.featuresToLoad = features;
         prefs.numFeaturesToLoad = featureCount;
         prefs.engine = sl::EngineType::eCustom;
-        prefs.engineVersion = "1.14.1-rs.4.beta.3";
+        prefs.engineVersion = "1.14.1-rs.4.beta.4";
         prefs.projectId = "ddfec630-c70b-408a-b67a-66f9f5060ce1";
         prefs.renderAPI = sl::RenderAPI::eD3D12;
         prefs.flags = sl::PreferenceFlags::eUseManualHooking |

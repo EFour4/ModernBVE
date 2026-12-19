@@ -9,11 +9,11 @@ ModernBVE is an independent 64-bit Rust train simulator for OpenBVE routes and t
 > [!WARNING]
 > **Public Beta Notice**
 >
-> ModernBVE v1.14.1.4rs beta 3 is beta software. Expect bugs, add-on edge cases and driver differences. Please report problems only to [ModernBVE issues](https://github.com/EFour4/ModernBVE/issues). Never file ModernBVE reports with upstream OpenBVE.
+> ModernBVE v1.14.1.4rs beta 4 is beta software. Expect bugs, add-on edge cases and driver differences. Please report problems only to [ModernBVE issues](https://github.com/EFour4/ModernBVE/issues). Never file ModernBVE reports with upstream OpenBVE.
 >
 > ModernBVE treats installed `LegacyContent` and `UserData` as strictly read-only. Install it outside those folders. The x86 ATS worker uses isolated temporary train copies. Plugins still have your account permissions. Only run trusted plugins, or start with `--no-plugins`.
 
-**Windows x64** · [Download beta 3](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.3/ModernBVE-v1.14.1.4rs-beta3-win64.zip) · [SHA-256](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.3/ModernBVE-v1.14.1.4rs-beta3-win64.zip.sha256) · [Release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
+**Windows x64** · [Download beta 4](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.4/ModernBVE-v1.14.1.4rs-beta4-win64.zip) · [SHA-256](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.4/ModernBVE-v1.14.1.4rs-beta4-win64.zip.sha256) · [Release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
 
 ## Report a problem
 
@@ -21,19 +21,19 @@ ModernBVE is an independent 64-bit Rust train simulator for OpenBVE routes and t
 2. Record the build, route, train, location, settings and steps. Check the same scene in OpenBVE 1.14.1.4 if possible.
 3. Remove private details and attach the reviewed evidence to a [ModernBVE issue](https://github.com/EFour4/ModernBVE/issues/new/choose). See the [error code guide](docs/REPORTING_ISSUES.md).
 
-## What changed in beta 3
+## What changed in beta 4
 
-- **Graphics and streaming.** Choose Classic with four cascaded shadow maps, Enhanced or Ray Traced. DX12 overlaps two frames in flight and prefetches scenery farther ahead as speed rises. Use **F10** and `--profile-log drive.csv` for CPU and DX12 GPU timings.
-- **Light and shadow.** Enhanced and Ray Traced distribute lamps across a clustered light grid tested in a 250 m tunnel. Cutout tests cover 48 overlapping foliage layers. Geometric face normals guide shadow bias, two-sided `AddFace2` sheets cast from either direction, and a 150 m reserve keeps nearby casters active across scenery page changes.
-- **Cab and route detail.** HMI and TMS panels use uncompressed RGBA8 at mip 0 to keep fine lettering legible. Paired day/night CSV and B3D textures retain their baked brightness. Animated dynamic route maps (DRM) respond to train state. `.SigF` signals follow section aspects, including built-in compatibility signals.
-- **Station sound.** `Track.Sta` and `Station.xml` arrival and departure clips follow boarding and departure times, including initial stops and station jumps. Scalar XML departure sounds have their own slot. `Track.Doppler` and animated speakers play in world space. The mixer preserves one-tick ATS commands at 120 Hz. Shared-mode WASAPI handles sample-rate conversion for USB DACs and retries after endpoint failures.
-- **Driving and controls.** The F1 view uses `DriverBody` motion and `Track.Accuracy` for cab sway. The classic four-column `formMain` Controls editor covers all 114 default keyboard assignments. The lower-left panel includes **About** and **Report Problem**. See [driving shortcuts](#driving-shortcuts) for switches, uncoupling, supervision, cylinder cocks, microphone monitoring and the hold brake.
+- **Train sound.** Powered cars play their equipment loops. Motor pitch, gain and sample selection follow OpenBVE’s BVE4 code. Hear brake rub, switch crossings, automatic horns and cab indicators where the train or route defines them.
+- **Traffic and signals.** Scheduled TFO trains use their assigned rails. Moving-block controllers can drive signal aspects independently of track occupancy. Use the included x86 plugin worker with this build.
+- **Rendering.** Cab instruments render at output resolution. Nearby signs and carriage artwork get priority in texture memory. The renderer handles overlapping windows, fluorescent strips and route fog, and spreads the work of rendering large shadows across the GPU.
+- **Launcher and driving.** Four localized options pages include hardware-aware presets and live settings. Station jumps wait for destination scenery. Custom controls now support absolute notches, reverse selection and a panel-free interior view.
+- **Diagnostics.** Press F9 for load messages or F10 for timing. The ZIP includes an optional developer console and a local MCP adapter. See the [compatibility audit](docs/OPENBVE_PARITY.md) for test results and remaining differences.
 
-The [beta 3 release](https://github.com/EFour4/ModernBVE/releases/tag/v1.14.1.4rs-beta.3) packages Windows x64. [Experimental macOS and Linux ports](#experimental-macos-and-linux-ports) have separate build instructions. Gameplay on those ports remains untested.
+The [beta 4 release](https://github.com/EFour4/ModernBVE/releases/tag/v1.14.1.4rs-beta.4) packages Windows x64. [Experimental macOS and Linux ports](#experimental-macos-and-linux-ports) have separate build instructions. Gameplay on those ports remains untested.
 
 ## Start driving on Windows
 
-1. Download `ModernBVE-v1.14.1.4rs-beta3-win64.zip` and its `.sha256` file. Compare the checksum with `Get-FileHash .\ModernBVE-v1.14.1.4rs-beta3-win64.zip -Algorithm SHA256`. Extract the whole ZIP into a writable folder. Keep the DLLs, `worker` and `assets` beside `ModernBVE.exe`.
+1. Download `ModernBVE-v1.14.1.4rs-beta4-win64.zip` and its `.sha256` file. Compare the checksum with `Get-FileHash .\ModernBVE-v1.14.1.4rs-beta4-win64.zip -Algorithm SHA256`. Extract the whole ZIP into a new writable folder outside your content tree. Keep the included worker and executable together when upgrading. Keep the DLLs, `worker` and `assets` beside `ModernBVE.exe`.
 2. Use your own add-ons. ModernBVE looks for `Railway\Route`, `Railway\Object`, `Railway\Sound` and `Train` under `%APPDATA%\openBVE\LegacyContent`, then under `LegacyContent` beside the executable. To use another location, run the following in PowerShell from the extracted folder. Replace the example path with your existing content root.
 
    ```powershell
@@ -88,12 +88,12 @@ Quote the complete route and train arguments, including paths with spaces. Suppl
 ```
 
 - Select `--backend vulkan|dx12|dx11` and `--rt auto|on|off|path`. Use `auto` for hardware detection. DX11 always uses raster lighting. The last example uses the built-in Harbour test scene.
-- **Source builds after beta 3** include a [developer console and local MCP tools](docs/DEBUGGING_MCP.md) for inspecting pixels, lighting and frame timings.
+- **Windows Beta 4** includes a [developer console and local MCP tools](docs/DEBUGGING_MCP.md) for inspecting pixels, lighting and frame timings.
 - Use `--require-hardware-gpu` to reject software adapters and `--gpu-validation` to request installed debug layers. Set `$env:OPENBVE_LOAD_LOG='1'` to echo F9 messages to stderr. Redact personal paths before sharing logs.
 
-## Options in source builds after beta 3
+## Options
 
-The first three pages cover display and controls, image quality and shadows, and package paths and input devices. The fourth page, **Modern graphics, upscaling and RT**, brings together the backend, adapter, memory budget, temporal reconstruction, lighting and debugging. English, Traditional Chinese (Hong Kong and Taiwan) and Japanese are supported. The packaged beta 3 keeps its original menu.
+The first three pages cover display and controls, image quality and shadows, and package paths and input devices. The fourth page, **Modern graphics, upscaling and RT**, brings together the backend, adapter, memory budget, temporal reconstruction, lighting and debugging. English, Traditional Chinese (Hong Kong and Taiwan) and Japanese are supported.
 
 - **Start new game** keeps the two Details panes visible. Select a file or train to preview it. Double-click a folder or press Enter to enter it. Use Backspace in the list to go up, Ctrl+L to edit a path, or the arrow beside a path to open folder history. Under Route → Settings choose a default signal pack for routes without custom models. The Train → Settings page can reverse the consist at spawn. Both pages have independent encoding previews.
 - **Auto-detect** picks a preset on the first launch. Switch between Low, Medium, High, Ultra or Custom at any time. Overdrive also appears on hardware RT adapters with at least 12 GB of dedicated memory. Manual edits select Custom. Hover a field for its relative GPU, CPU and memory cost and when the change takes effect. Costs are estimates.
@@ -107,9 +107,9 @@ The first three pages cover display and controls, image quality and shadows, and
 - **Scripted traffic** loads rolling stock from `Route.TfoXML` for scheduled stops and passing points. These trains use their assigned rails, exteriors and door animations. Platform screen doors keep their route-authored timing. Only the player train starts an ATS worker.
 - **Input devices** lists DLLs in `InputDevicePlugins`. Config runs the selected plugin in a separate x86 worker built with the full OpenBveApi distribution. Only configure plugins you trust. The checkbox saves the enabled list. Live driving callbacks for these device plugins are pending. RailDriver calibration opens the Windows controller panel.
 
-## Beta 3 graphics modes
+## Beta 4 graphics modes
 
-In the beta 3 ZIP, select **Options → Quality → Graphics mode**. In newer source builds, use **Modern graphics, upscaling and RT → Lighting pipeline**. These switches are also available when launching a route.
+Select **Options → Modern graphics, upscaling and RT → Lighting pipeline**. These switches are also available when launching a route.
 
 | Mode | Command | Effect |
 | --- | --- | --- |
@@ -157,7 +157,7 @@ The fetch script verifies pinned SHA-256 hashes. The build script puts the optio
 | `--ray-reconstruction` | `on` with native/DLAA or DLSS, or `off` |
 | `--frame-generation` | `off`, `dlss`, `fsr3` |
 
-Select DX12 reconstruction and frame generation in **Quality and shadows** in the beta 3 ZIP or **Modern graphics, upscaling and RT** in newer builds. Quality modes render the scene at about two-thirds of the output width and height. DLAA and FSR native AA keep the original resolution. The HUD is composited at display resolution. Frame generation defaults to 2× and requires a compatible GPU and driver. Rebuild the temporal bridge for model and quality presets, sharpness, Reflex and 3× or 4× DLSS generation on supported RTX 50-series hardware. Streamline checks the device limit. The current SDK leaves the legacy CNN family unavailable. Use the same vendor for both options, or pair generation with native rendering. Settings are stored as `upscaler` and `frameGeneration` under `[quality]` in `Settings/options.cfg`. An explicit reconstruction or generation switch overrides the saved pair.
+Select DX12 reconstruction and frame generation in **Modern graphics, upscaling and RT**. Quality modes render the scene at about two-thirds of the output width and height. DLAA and FSR native AA keep the original resolution. The HUD is composited at display resolution. Frame generation defaults to 2× and requires a compatible GPU and driver. The included temporal bridge supports model and quality presets, sharpness, Reflex and 3× or 4× DLSS generation on compatible RTX 50-series hardware with the optional vendor runtimes. Streamline checks the device limit. The current SDK leaves the legacy CNN family unavailable. Use the same vendor for both options, or pair generation with native rendering. Settings are stored as `upscaler` and `frameGeneration` under `[quality]` in `Settings/options.cfg`. An explicit reconstruction or generation switch overrides the saved pair.
 
 For a log in the settings folder, enable `frameLog = true` under `[quality]` and `maximized = true` under `[display]`. F10 and `Settings/frames.csv` measure application frames. Additional generated frames do not advance train physics. The CSV records client pixels, frame intervals, track position, speed and scenery waits. The `vendor_presents` column reports DLSS-G's present count per frame, or zero when unavailable. Save a copy before starting another drive.
 
@@ -215,8 +215,8 @@ bash scripts/package-macos.sh
 ```sh
 sudo apt install libsdl2-dev libvulkan1 fontconfig fonts-dejavu-core fonts-noto-cjk
 bash scripts/package-linux.sh
-tar -xzf "dist/ModernBVE-v1.14.1.4rs-beta3-linux-$(uname -m).tar.gz" -C dist
-"./dist/ModernBVE-v1.14.1.4rs-beta3-linux-$(uname -m)/ModernBVE" --backend vulkan --rt off
+tar -xzf "dist/ModernBVE-v1.14.1.4rs-beta4-linux-$(uname -m).tar.gz" -C dist
+"./dist/ModernBVE-v1.14.1.4rs-beta4-linux-$(uname -m)/ModernBVE" --backend vulkan --rt off
 ```
 
 Both ports use SDL2 audio and gamepads. Start with a train that works without plugins. The Windows x86 worker, managed ATS plugins and DirectX backends are unavailable. A train that depends on a Windows plugin can lose its cab displays, train protection or automatic driving. Check F9 for warnings.
@@ -245,7 +245,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
 
-## Planned Roadmap (Beta 4+)
+## Planned roadmap after Beta 4
 
 - Precompile shaders offline and cache pipeline state objects (PSOs) locally for the active GPU driver.
 - Cache derived assets and levels of detail (LODs) outside the content tree, keeping the originals read-only.

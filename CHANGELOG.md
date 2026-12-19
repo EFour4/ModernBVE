@@ -1,5 +1,24 @@
 # Changelog
 
+## ModernBVE v1.14.1.4rs beta 4
+
+Git tag `v1.14.1.4rs-beta.4`, Cargo version `1.14.1-rs.4.beta.4`. Windows x64 prerelease based on runtime commit `99c6ffe`.
+
+### Simulation and sound
+
+- Restored scheduled TFO traffic, rail and door animations, and moving-block controller input. Updated the x86 worker to relay authored signal aspects independently of occupancy.
+- Restored BVE4 motor levels and table selection, powered-car loops, brake rub, point sounds, rail-specific announcements, automatic horns, breaker and handle sounds, pilot lamps and station pass alarms. Trains with explicit motor banks use their configured slots.
+- Added absolute power, brake and reverser controls and a panel-free cab command. Fixed consist reversal and added a loading screen while station jumps prepare destination scenery.
+
+### Graphics, launcher and diagnostics
+
+- Improved texture residency for nearby scenery, platform displays and train artwork. Rendered cab instruments at output resolution and corrected ordering of layered glass. Added both linear route fog timelines and improved fluorescent strip lighting.
+- Spread large shadow casters across GPU workgroups. Reduced redundant raster samples during reconstruction and improved fallback when optional graphics features fail.
+- Added hardware presets, memory budgets, localized options pages, in-drive edits, folder history and route-specific compatibility signals.
+- Added structured logs, crash diagnostics, a console and optional local MCP tools. The Windows ZIP includes the adapter and debugging guides.
+
+Read the [OpenBVE comparison](docs/OPENBVE_PARITY.md) for the tested cases and known gaps.
+
 ## ModernBVE v1.14.1.4rs beta 3
 
 Git tag `v1.14.1.4rs-beta.3`, Cargo version `1.14.1-rs.4.beta.3`. Windows x64 release based on runtime commit `2797f41`.

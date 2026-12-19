@@ -6,7 +6,7 @@ set -euo pipefail
 [[ $(uname -s) == Darwin ]] || { echo 'Run on a Mac.' >&2; exit 1; }
 cd "$(dirname "$0")/.."
 root=$PWD
-name="ModernBVE-v1.14.1.4rs-beta3-macos-$(uname -m)"
+name="ModernBVE-v1.14.1.4rs-beta4-macos-$(uname -m)"
 sdl="$(brew --prefix sdl2)/lib"
 mvk="$(brew --prefix molten-vk)/lib"
 if [[ ! -f "$sdl/libSDL2.dylib" || ! -f "$mvk/libMoltenVK.dylib" ]]; then
@@ -59,7 +59,7 @@ cat > "$app/Contents/Info.plist" <<'PLIST'
     <key>CFBundleName</key><string>ModernBVE</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>1.14.1</string>
-    <key>CFBundleVersion</key><string>4b3</string>
+    <key>CFBundleVersion</key><string>4b4</string>
     <key>NSHighResolutionCapable</key><true/>
 </dict>
 </plist>

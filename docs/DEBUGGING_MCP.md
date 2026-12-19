@@ -1,10 +1,12 @@
 # ModernBVE developer console and local MCP
 
-Stage A is available in source builds after the Windows beta 3 tag. The simulator and the stdio adapter are two separate executables. A client can discover tools before the train loads. Calls that need the simulation are serviced in a driving session.
+The Windows Beta 4 ZIP includes both ModernBVE.exe and modernbve-mcp.exe. The simulator and the stdio adapter are two separate executables. A client can discover tools before the train loads. Calls that need the simulation are serviced in a driving session.
 
 ## Start a session
 
-From the workspace root on Windows, build both targets. For real ATS trains, use the same worker and managed assemblies as a normal development launch.
+From the extracted Windows folder, run `.\ModernBVE.exe --console --mcp-bridge`. Point your MCP client at the adjacent `modernbve-mcp.exe`. Keep the local endpoint token private.
+
+For a source build, run the following from the workspace root on Windows. For real ATS trains, use the same worker and managed assemblies as a normal development launch.
 
 ~~~powershell
 cargo build --release -p openbve-app -p openbve-mcp
@@ -21,7 +23,7 @@ Choose a route and train. For an unattended demo with no content or window, run 
 
 ## Connect Codex
 
-Add a project entry to the local `.codex/config.toml` in a trusted checkout. Use the absolute path for this checkout. This configuration is intentionally ignored by Git. See the [Codex MCP configuration guide](https://developers.openai.com/codex/mcp/).
+Add a project entry to the local `.codex/config.toml` in a trusted checkout. Use the absolute path of the packaged or locally built adapter. This configuration is intentionally ignored by Git. See the [Codex MCP configuration guide](https://developers.openai.com/codex/mcp/).
 
 ~~~toml
 [mcp_servers.modernbve]

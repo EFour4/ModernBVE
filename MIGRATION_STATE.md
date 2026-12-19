@@ -638,3 +638,9 @@ All four checks and release build passed with 518 tests. All 108,369 LegacyConte
 - Compared 12,135 motor states from both SP1900 editions and the R-Train against compiled C# code. All matched. Release departures produced nonzero traction PCM on TMLDN and EAL2024. The older SP1900 has silent high-speed rows and no explicit electric-brake slots. Endpoint loudness was not measured.
 - Connected absolute power, brake and reverser bindings, panel-free interior view and both CSV/RW linear fog timelines. Verified cab fog exclusion on DX11, DX12 and Vulkan and replayed Lo Wu CBTC and RM signal changes.
 - Release built and all four workspace checks passed with 575 tests. All 108,369 original files matched the manifest. See the [comparison and remaining differences](docs/OPENBVE_PARITY.md) and run `python scripts/compare-reference.py`.
+
+## ModernBVE v1.14.1.4rs beta 4 · Windows x64 prerelease
+
+- Prepared tag `v1.14.1.4rs-beta.4` from runtime `99c6ffe`. Updated version strings, launcher branding, release notes and packaging. Included the x86 ATS worker, MCP adapter and three offline guides.
+- All four workspace checks passed with 575 tests. Verified 947 ZIP entries and all six MCP tools. The extracted build reported Beta 4 and rendered the DX12 Harbour smoke frame on the RTX 5070 Ti with SDK fallback disabled. All 108,369 original content files matched the manifest.
+- `ModernBVE-v1.14.1.4rs-beta4-win64.zip` SHA-256 `0b70c72c076be1ad0e9217e4eba90b3b1009d832a0236ee72446e8939e688073`. See the [release notes](RELEASE_NOTES.md) and [compatibility audit](docs/OPENBVE_PARITY.md).

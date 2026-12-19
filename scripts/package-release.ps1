@@ -7,8 +7,8 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$base = 'ModernBVE-v1.14.1.4rs-beta3-win64'
-$display = 'ModernBVE v1.14.1.4rs beta 3'
+$base = 'ModernBVE-v1.14.1.4rs-beta4-win64'
+$display = 'ModernBVE v1.14.1.4rs beta 4'
 $ref = (Resolve-Path -LiteralPath "$root\..\reference\OpenBVE-master").Path
 if (!$Api) { throw 'Supply -Api with the path to the full OpenBVE 1.14.1.4 OpenBveApi.dll.' }
 $Api = (Resolve-Path -LiteralPath $Api).Path
@@ -60,13 +60,23 @@ function Test-PortableRelease {
         throw 'Set TEMP to a directory outside the checkout to verify portability.'
     }
     New-ReleaseDirectory $temp
-    $exe = "$stage\ModernBVE.exe"
+    # Exercise the actual ZIP outside the checkout. Running a staged build
+    # directly would include its freshly written logs in the archive.
+    $unpacked = Join-Path $temp $base
+    $exe = Join-Path $unpacked 'ModernBVE.exe'
     $saved = @{}
     foreach ($key in 'DXC','PATH','OPENBVE_PLUGIN_WORKER','MODERNBVE_CONTENT') {
         $saved[$key] = [Environment]::GetEnvironmentVariable($key, 'Process')
     }
     Push-Location -LiteralPath $temp
     try {
+        [IO.Compression.ZipFile]::ExtractToDirectory($zip,$temp)
+        foreach ($item in 'Settings','logs','LegacyContent','UserData','Railway','Train') {
+            if (Test-Path -LiteralPath "$unpacked\$item") { throw "Unexpected $item in ZIP" }
+        }
+        foreach ($file in 'modernbve-mcp.exe','worker\openbve-plugin-worker.exe','dxcompiler.dll','dxil.dll','temporal\ModernBVETemporal.dll','install-temporal.ps1') {
+            if (!(Test-Path -LiteralPath "$unpacked\$file" -PathType Leaf)) { throw "Missing $file in ZIP" }
+        }
         # A forced nonexistent DXC prevents fallback to PATH or the Windows SDK.
         $env:DXC = "$temp\absent-dxc.exe"
         $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
@@ -85,6 +95,13 @@ function Test-PortableRelease {
     } finally {
         Pop-Location
         foreach ($key in $saved.Keys) { [Environment]::SetEnvironmentVariable($key,$saved[$key],'Process') }
+        if (Test-Path -LiteralPath $unpacked) {
+            $dir = Get-Item -LiteralPath $unpacked
+            if ($dir.FullName -ne [IO.Path]::GetFullPath($unpacked) -or
+                $dir.Parent.FullName -ne [IO.Path]::GetFullPath($temp) -or
+                $dir.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Unexpected smoke test directory' }
+            Remove-Item -LiteralPath $dir.FullName -Recurse -Force
+        }
         if (!(Get-ChildItem -LiteralPath $temp -Force)) { [IO.Directory]::Delete($temp) }
     }
 }
@@ -93,7 +110,7 @@ $flags = $env:CARGO_ENCODED_RUSTFLAGS
 Push-Location -LiteralPath $root
 try {
     $env:CARGO_ENCODED_RUSTFLAGS = @("--remap-path-prefix=$root=ModernBVE", "--remap-path-prefix=$env:USERPROFILE=build", '-C', 'link-arg=/PDBALTPATH:%_PDB%') -join [char]31
-    cargo build --release -p openbve-app --locked
+    cargo build --release -p openbve-app -p openbve-mcp --locked
     if ($LASTEXITCODE) { throw 'Release build failed' }
 
     # Never archive a previous run's Settings, additional DLLs or user content.
@@ -110,6 +127,11 @@ try {
     }
     New-ReleaseDirectory $stage
     Copy-ReleaseFile "$root\target\release\ModernBVE.exe" $stage
+    Copy-ReleaseFile "$root\target\release\modernbve-mcp.exe" $stage
+    New-ReleaseDirectory "$stage\docs"
+    foreach ($guide in 'DEBUGGING_MCP.md','REPORTING_ISSUES.md','OPENBVE_PARITY.md') {
+        Copy-ReleaseFile "$root\docs\$guide" "$stage\docs"
+    }
     # Ship our bridge and notices. Vendor binaries come directly from the
     # pinned upstream downloads when the player opts in.
     & "$root\scripts\build-temporal.ps1" -Output "target/release"
@@ -152,10 +174,10 @@ try {
         if (!(Test-Path -LiteralPath "$assets\$file" -PathType Leaf)) { throw "Missing UI file $file" }
     }
     Write-DependencyNotices
-    Test-PortableRelease
     if (Test-Path -LiteralPath "$stage\Settings") { throw 'Unexpected local Settings in release' }
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     [IO.Compression.ZipFile]::CreateFromDirectory($stage,$zip,[IO.Compression.CompressionLevel]::Optimal,$true)
+    Test-PortableRelease
     $hash = (Get-FileHash -LiteralPath $zip -Algorithm SHA256).Hash.ToLowerInvariant()
     [IO.File]::WriteAllText("$zip.sha256", "$hash  $base.zip" + [Environment]::NewLine, $utf8)
     Write-Host "$zip  SHA256 $hash"
