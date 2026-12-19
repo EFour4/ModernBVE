@@ -20,6 +20,7 @@ impl Service {
                 let mut train = Train::with_consist(
                     player.dat.clone(),
                     Consist {
+                        driver_view: Default::default(),
                         cars: player.cars.iter().map(|c| c.spec.clone()).collect(),
                         warnings: vec![],
                     },

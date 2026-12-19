@@ -741,6 +741,7 @@ impl<'a> Engine<'a> {
             self.fallback(error)?;
         }
         if self.ui.paused() {
+            self.audio.flush_output();
             return Ok(());
         }
         self.ui.elapsed += dt;
@@ -1143,6 +1144,7 @@ impl Engine<'_> {
     }
     fn finish_jump(&mut self, c: Controls) -> Result<()> {
         self.display.reposition();
+        self.audio.flush_output();
         self.audio.reset_announcements();
         self.actual = c;
         self.controls = c;

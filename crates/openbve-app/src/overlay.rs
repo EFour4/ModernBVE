@@ -370,6 +370,10 @@ impl Overlay {
         if view.mode == crate::Camera::Cab
             && !state.hide_cab
             && t.has_driver_cab()
+            && !sources
+                .consist
+                .as_ref()
+                .is_some_and(|c| c.driver_view.animated.is_some())
             && let Some(folder) = &sources.train
         {
             embedded = self.instruments.draw(ui, folder, inputs, extent)? || inputs.embedded_table;

@@ -233,9 +233,39 @@ impl Form {
             }
         }
     }
+    pub(super) fn detail_text(&self, i: usize) -> Option<String> {
+        let pane = &self.panes[i];
+        let mut text = pane.selected.as_ref()?.display().to_string();
+        let info = pane
+            .detail
+            .as_ref()
+            .map_or(pane.error.as_str(), |d| d.text.as_str());
+        if !info.is_empty() {
+            text.push_str("\r\n");
+            text.push_str(info);
+        }
+        Some(text)
+    }
+    pub(super) fn copy_details(&mut self, i: usize) -> Result<()> {
+        self.focus = i;
+        if let Some(text) = self.detail_text(i) {
+            if self.clipboard.is_none() {
+                self.clipboard = Some(arboard::Clipboard::new()?);
+            }
+            self.clipboard
+                .as_mut()
+                .context("Clipboard unavailable")?
+                .set_text(text)?;
+        }
+        Ok(())
+    }
     pub(super) fn browser_key(&mut self, code: KeyCode, text: &str, mods: i32) -> bool {
         let i = self.focus;
-        if code == KeyCode::KeyL && mods & 6 == 2 {
+        if self.address.is_none() && code == KeyCode::KeyC && mods & 6 == 2 {
+            if let Err(error) = self.copy_details(i) {
+                self.status = error.to_string();
+            }
+        } else if code == KeyCode::KeyL && mods & 6 == 2 {
             self.focus_address(i, true);
         } else if code == KeyCode::ArrowLeft && mods & 4 != 0 {
             self.go_back(i);

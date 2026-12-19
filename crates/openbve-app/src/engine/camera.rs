@@ -75,6 +75,20 @@ fn seated_pose(pose: &mut Pose, view: Motion, body: DriverMotion) {
     roll(pose, view.roll - 0.2 * body.roll, HEAD);
 }
 
+// OpenBVE/Game/World.cs:343-360. Rotate the final view in the
+// driver's local frame without moving the head or the car.
+fn interior_direction(pose: &mut Pose, [yaw, pitch, roll]: [f64; 3]) {
+    if [yaw, pitch, roll] == [0.; 3] {
+        return;
+    }
+    let frame = pose.orientation;
+    let local = glam::DQuat::from_euler(glam::EulerRot::YXZ, yaw, -pitch, -roll);
+    let axis = |v| frame.transform_vector(local * v);
+    pose.orientation.direction = axis(DVec3::Z);
+    pose.orientation.up = axis(DVec3::Y);
+    pose.orientation.side = axis(DVec3::X);
+}
+
 // RouteManager2/CurrentRoute.ApplyPointOfInterest searches by distance,
 // excluding the current point, even on unsorted routes.
 fn next_point(points: &[Point], position: f64, previous: bool) -> Option<&Point> {
@@ -502,6 +516,7 @@ impl Engine<'_> {
                         DriverMotion::default()
                     },
                 );
+                interior_direction(&mut pose, self.display.cab_direction());
             } else {
                 let local =
                     glam::DQuat::from_euler(glam::EulerRot::YXZ, view.yaw, view.pitch, view.roll);
@@ -531,6 +546,22 @@ impl Engine<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xml_interior_direction_rotates_in_place_in_the_drivers_frame() {
+        let mut pose = Pose {
+            position: openbve_math::WorldPos64(DVec3::new(1., 2., 4500.)),
+            orientation: Orientation64::IDENTITY,
+        };
+        let original = pose.position.0;
+        let quarter = std::f64::consts::FRAC_PI_2;
+        interior_direction(&mut pose, [quarter, 0., 0.]);
+        assert!(pose.orientation.direction.abs_diff_eq(DVec3::X, 1e-9));
+        assert!(pose.orientation.side.abs_diff_eq(-DVec3::Z, 1e-9));
+        interior_direction(&mut pose, [0., quarter, 0.]);
+        assert!(pose.orientation.direction.abs_diff_eq(DVec3::Y, 1e-9));
+        assert_eq!(pose.position.0, original);
+    }
 
     #[test]
     fn shoulder_and_head_rotate_from_the_seat_without_moving_the_car() {

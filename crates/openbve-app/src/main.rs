@@ -378,6 +378,9 @@ Settings
             let mut configured = consist.clone();
             match configured.apply_train_xml(&xml, dat.cab.car) {
                 Ok(device) => {
+                    if let Some(position) = configured.driver_view.position {
+                        dat.cab.position = position.into();
+                    }
                     consist = configured;
                     device
                 }
@@ -430,6 +433,14 @@ Settings
         sound.load_announcements(&route, path)?;
     }
     sound.report.warnings.extend(plugin_warning);
+    if let Some(train) = &consist {
+        sound.report.warnings.extend(
+            train
+                .warnings
+                .iter()
+                .map(|w| format!("{}:{}  {}", w.path.display(), w.line, w.message)),
+        );
+    }
     let sound_report = std::sync::Arc::new(sound.report.clone());
     debug::info(
         "ats",

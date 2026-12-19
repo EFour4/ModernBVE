@@ -51,10 +51,16 @@ fn fixed_state(declaration: &openbve_formats::animated::ObjectBlock) -> Option<f
 pub(super) fn load(
     textures: &mut Textures,
     atlas: &mut MeshAtlas,
-    folder: &Path,
+    source: &Path,
     live_panel: bool,
 ) -> Result<Vec<Instance>> {
-    let path = combine_file(folder, "panel.animated")?.0;
+    // A train.xml InteriorView names a specific file, which need not be
+    // called panel.animated or be located in the train root.
+    let path = if source.is_file() {
+        source.to_owned()
+    } else {
+        combine_file(source, "panel.animated")?.0
+    };
     if !path.is_file() {
         return Ok(Vec::new());
     }

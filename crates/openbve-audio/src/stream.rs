@@ -1,5 +1,6 @@
 //! Device ownership stays on one polling thread. Store already mixed blocks
 //! (including discrete triggers), so backpressure cannot disconnect voices.
+use crate::{Listener, Mixer, mixer::LoopTail};
 use std::{
     collections::VecDeque,
     fmt::Display,
@@ -11,6 +12,7 @@ use std::{
 type Block<const N: usize> = [[f32; 2]; N];
 struct State<const N: usize> {
     queue: VecDeque<Block<N>>,
+    loops: LoopTail,
     error: Option<String>,
     stop: bool,
     epoch: u64,
@@ -35,6 +37,7 @@ impl<const N: usize> OutputStream<N> {
     ) -> io::Result<Self> {
         let shared = Arc::new(Shared(Mutex::new(State {
             queue: VecDeque::with_capacity(64),
+            loops: LoopTail::default(),
             error: None,
             stop: false,
             epoch: 0,
@@ -46,7 +49,12 @@ impl<const N: usize> OutputStream<N> {
                 let mut pending = None;
                 let mut retry = Instant::now();
                 let mut epoch = 0;
+                let mut loops = LoopTail::default();
+                let mut filling = false;
+                let mut next_loops = LoopTail::default();
                 loop {
+                    let mut latest = false;
+                    let mut resumed = false;
                     {
                         let mut state = shared.lock();
                         if state.stop {
@@ -55,10 +63,41 @@ impl<const N: usize> OutputStream<N> {
                         if epoch != state.epoch {
                             epoch = state.epoch;
                             pending = None;
+                            loops = LoopTail::default();
+                            filling = false;
                         }
                         if pending.is_none() {
                             pending = state.queue.pop_front();
+                            resumed = filling && pending.is_some();
+                            latest = pending.is_some() && state.queue.is_empty();
+                            if latest {
+                                std::mem::swap(&mut next_loops, &mut state.loops);
+                            }
                         }
+                    }
+                    // Render outside the producer lock. A full endpoint retains
+                    // the exact pending PCM until it accepts the entire block.
+                    if pending.is_none() {
+                        let mut gap = [[0.; 2]; N];
+                        filling = loops.render(&mut gap);
+                        if filling {
+                            pending = Some(gap);
+                        }
+                    } else if resumed && let Some(block) = pending.as_mut() {
+                        let mut tail = [[0.; 2]; N];
+                        if loops.render(&mut tail) {
+                            let n = N.min(96);
+                            for (i, sample) in block.iter_mut().take(n).enumerate() {
+                                let t = (i + 1) as f32 / n as f32;
+                                for (channel, old) in sample.iter_mut().zip(tail[i]) {
+                                    *channel = *channel * t + old * (1. - t);
+                                }
+                            }
+                        }
+                        filling = false;
+                    }
+                    if latest {
+                        std::mem::swap(&mut loops, &mut next_loops);
                     }
                     let now = Instant::now();
                     if now < retry {
@@ -101,7 +140,18 @@ impl<const N: usize> OutputStream<N> {
         self.shared.lock().error.clone()
     }
     pub fn push(&self, block: Block<N>) {
+        self.enqueue(block, None);
+    }
+    pub fn push_mix(&self, block: Block<N>, mixer: &Mixer, listener: Listener, volume: f32) {
+        self.enqueue(block, Some((mixer, listener, volume)));
+    }
+    fn enqueue(&self, block: Block<N>, mix: Option<(&Mixer, Listener, f32)>) {
         let mut s = self.shared.lock();
+        if let Some((mixer, ear, gain)) = mix {
+            s.loops.capture(mixer, ear, gain);
+        } else {
+            s.loops = LoopTail::default();
+        }
         // More than half a second at 120 ticks/s. During accelerated
         // simulation discard stale PCM, keeping the newest complete mix.
         if s.queue.len() >= 64 {
@@ -116,6 +166,7 @@ impl<const N: usize> OutputStream<N> {
     pub fn clear(&self) {
         let mut s = self.shared.lock();
         s.queue.clear();
+        s.loops = LoopTail::default();
         s.epoch = s.epoch.wrapping_add(1);
     }
 }
@@ -126,5 +177,98 @@ impl<const N: usize> Drop for OutputStream<N> {
             worker.thread().unpark();
             let _ = worker.join();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Clip, Emitter, Playback};
+
+    #[test]
+    fn stalled_device_retries_same_loop_samples_and_flushes_on_pause()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::sync::mpsc;
+        let (send, receive) = mpsc::sync_channel(1);
+        let (accept, capacity) = mpsc::channel();
+        let output = OutputStream::<400>::spawn(
+            || Ok::<(), &'static str>(()),
+            move |_, pcm| {
+                if capacity.try_recv().is_err() {
+                    return Ok(false);
+                }
+                Ok(send.try_send(*pcm).is_ok())
+            },
+        )?;
+        let mut mixer = Mixer::new(48000)?;
+        let ear = Listener::default();
+        mixer.play(
+            Clip::mono(48000, vec![0.125, 0.25, 0.375])?,
+            Emitter::default(),
+            Playback::default(),
+            true,
+        );
+        let mut pcm = [[0.; 2]; 400];
+        mixer.render(ear, &mut pcm);
+        output.push_mix(pcm, &mixer, ear, 1.);
+        let read = || -> Result<Block<400>, Box<dyn std::error::Error>> {
+            accept.send(())?;
+            Ok(receive.recv_timeout(Duration::from_secs(2))?)
+        };
+        // A silent device poll can already be in progress when the
+        // producer sends the very first block.
+        let first = read()?;
+        assert_eq!(if first[0][0] == 0. { read()? } else { first }, pcm);
+        for _ in 0..4 {
+            mixer.render(ear, &mut pcm);
+            thread::sleep(Duration::from_millis(8));
+            assert_eq!(read()?, pcm);
+        }
+        output.clear();
+        let _ = read()?;
+        assert!(read()?.iter().flatten().all(|v| *v == 0.));
+        Ok(())
+    }
+
+    #[test]
+    fn one_fps_keeps_loop_phase_without_repeating_discrete_triggers()
+    -> Result<(), Box<dyn std::error::Error>> {
+        // OpenBVE/Audio/Sounds.Update.cs:314 sets OpenAL looping per source.
+        // 30 real ticks + 90 device-only ticks cover a stalled one-second frame.
+        let mut mixer = Mixer::new(48000)?;
+        let ear = Listener::default();
+        let voice = mixer.play(
+            Clip::mono(48000, vec![0.125, 0.25, 0.375])?,
+            Emitter::default(),
+            Playback::default(),
+            true,
+        );
+        let mut pcm = [[0.; 2]; 400];
+        for _ in 0..29 {
+            mixer.render(ear, &mut pcm);
+        }
+        let trigger = mixer.play(
+            Clip::mono(48000, vec![0.75; 1600])?,
+            Emitter::default(),
+            Playback::default(),
+            false,
+        );
+        mixer.render(ear, &mut pcm);
+        let mut loops = LoopTail::default();
+        loops.capture(&mixer, ear, 0.5);
+        mixer.stop(trigger);
+        for _ in 0..90 {
+            let mut fill = [[0.; 2]; 400];
+            assert!(loops.render(&mut fill));
+            mixer.render(ear, &mut pcm);
+            assert!(fill.iter().any(|f| f[0] > 0.));
+            for (a, b) in fill.iter().zip(pcm) {
+                assert_eq!(*a, b.map(|v| v * 0.5));
+            }
+        }
+        mixer.stop(voice);
+        loops.capture(&mixer, ear, 1.);
+        assert!(!loops.render(&mut pcm));
+        Ok(())
     }
 }

@@ -121,3 +121,4 @@ restart;Restart required;需重啟模擬器;再起動が必要
 overBudget;Over safe budget;超出安全預算;予算超過
 apply;Apply;套用;適用
 cancel;Cancel;取消;キャンセル
+copyDetails;Copy details;複製詳細資料;詳細をコピー

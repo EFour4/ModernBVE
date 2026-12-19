@@ -88,6 +88,7 @@ impl Default for Playback {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct VoiceId(u64);
 
+#[derive(Clone)]
 struct Voice {
     id: VoiceId,
     clip: Clip,
@@ -366,6 +367,7 @@ impl Mixer {
             } else {
                 0.
             };
+            voice.gain = gain;
             voice.render(listener, self.rate, dst, gain);
         }
         for (frame, m) in out.iter_mut().zip(motor) {
@@ -379,5 +381,53 @@ impl Mixer {
                 echo.process(frame);
             }
         }
+    }
+}
+
+/// A device-clock continuation of audible OpenAL-style looping sources only.
+/// Clips share immutable samples. No ATS triggers, mic input or echo buffers
+/// are replayed and the simulation's deterministic cursors are never advanced.
+#[derive(Default)]
+pub(crate) struct LoopTail {
+    voices: Vec<Voice>,
+    listener: Listener,
+    rate: u32,
+    remaining: usize,
+    volume: f32,
+}
+
+impl LoopTail {
+    pub(crate) fn capture(&mut self, mixer: &Mixer, listener: Listener, volume: f32) {
+        self.voices.clear();
+        self.voices.extend(
+            mixer
+                .voices
+                .iter()
+                .filter(|v| v.looping && v.gain > 0.)
+                .cloned(),
+        );
+        self.listener = listener;
+        self.volume = volume;
+        self.rate = mixer.rate;
+        // Cover the 750 ms shortfall at 1 FPS, then stop on a frozen host.
+        self.remaining = mixer.rate as usize;
+    }
+
+    pub(crate) fn render(&mut self, out: &mut [[f32; 2]]) -> bool {
+        if self.voices.is_empty() || self.remaining == 0 {
+            return false;
+        }
+        out.fill([0.; 2]);
+        for voice in &mut self.voices {
+            voice.render(self.listener, self.rate, out, voice.gain);
+        }
+        let fade = (self.rate / 50).max(1) as usize;
+        for frame in out {
+            let level = self.volume * (self.remaining.min(fade) as f32 / fade as f32);
+            self.remaining = self.remaining.saturating_sub(1);
+            frame[0] *= level;
+            frame[1] *= level;
+        }
+        true
     }
 }

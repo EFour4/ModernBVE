@@ -499,14 +499,24 @@ impl Assets {
         // Avoid caching decoded images twice. Reserve the source-cache
         // quota for the complete train prefix only when it fits.
         let limit = std::mem::take(&mut self.textures.current.limit);
-        for car in &consist.cars {
+        let mut fallback = Vec::new();
+        for (index, car) in consist.cars.iter().enumerate() {
             let body = car
                 .body
                 .object
                 .as_ref()
                 .filter(|path| self.cache(&mut atlas, path))
                 .map(|path| (path.clone(), car.body.reversed));
+            if body.is_none() {
+                fallback.push((index + 1).to_string());
+            }
             self.cars.push(body);
+        }
+        if !fallback.is_empty() {
+            self.textures.report.warnings.push(format!(
+                "F2: using placeholder for car(s) {}. No usable exterior model in train.xml or extensions.cfg.",
+                fallback.join(", ")
+            ));
         }
         self.textures.current.limit = limit;
         self.textures.report_missing_states();

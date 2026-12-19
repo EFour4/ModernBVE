@@ -1,0 +1,8 @@
+<openBVE>
+  <Car>
+    <Object>..\front.b3d</Object>
+    <InteriorView>instruments.animated</InteriorView>
+    <DriverPosition>-0.45,1.6,-0.8</DriverPosition>
+    <InteriorDirection>90,0,0</InteriorDirection>
+  </Car>
+</openBVE>

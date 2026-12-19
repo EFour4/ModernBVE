@@ -438,6 +438,41 @@ fn modes_encodings_and_adapter_map_to_classic_sections() -> Result<()> {
 }
 
 #[test]
+fn copy_details_preserves_the_selected_path_and_unicode_description() -> Result<()> {
+    let mut form = Form::new(Options::default(), Controls::default())?;
+    let mut ui = Ui::new()?;
+    settle_browser(&mut form, &mut ui)?;
+    for (i, name) in ["港鐵東鐵線\\南行.csv", "JR 225-100"]
+        .into_iter()
+        .enumerate()
+    {
+        let path = form.panes[i].dir.join(name);
+        form.panes[i].selected = Some(path.clone());
+        form.panes[i].detail = Some(browser::Preview {
+            text: "運転台\n列車".into(),
+            ..Default::default()
+        });
+        assert_eq!(
+            form.detail_text(i),
+            Some(format!("{}\r\n運転台\n列車", path.display()))
+        );
+    }
+    ui.begin([859, 661]);
+    form.draw(&mut ui, 859, 661)?;
+    for i in 0..2 {
+        assert!(
+            form.widgets
+                .hits
+                .iter()
+                .any(|(_, hit)| *hit == Hit::CopyDetails(i))
+        );
+        click_control(&mut form, Hit::Detail(i, 4))?;
+        assert_eq!(form.focus, i);
+    }
+    Ok(())
+}
+
+#[test]
 fn game_start_requires_both_previews_and_records_paths() -> Result<()> {
     let mut f = Form::new(Options::default(), Controls::default())?;
     assert!(f.launch().is_err());

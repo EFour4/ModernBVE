@@ -471,10 +471,14 @@ impl Soundscape {
     }
     pub fn toggle_mute(&mut self) {
         self.muted = !self.muted;
+        if self.muted {
+            self.flush_output();
+        }
+    }
+
+    pub fn flush_output(&self) {
         #[cfg(windows)]
-        if self.muted
-            && let Some(output) = &self.output
-        {
+        if let Some(output) = &self.output {
             output.clear();
         }
     }
@@ -731,7 +735,7 @@ impl Soundscape {
         if !self.muted
             && let Some(output) = &self.output
         {
-            output.push(block);
+            output.push_mix(block, &self.mixer, ear, self.volume);
         }
         #[cfg(not(windows))]
         if !self.muted

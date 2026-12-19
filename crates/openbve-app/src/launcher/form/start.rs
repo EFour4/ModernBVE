@@ -61,6 +61,15 @@ impl Form {
         {
             let title = tr(&self.lang, &format!("start.{key}"), key);
             bar(ui, [x, top, width, 24], title);
+            let copy = pages::term(&self.lang, "copyDetails");
+            let button_width = ui.width(copy, 12, false) + 20;
+            self.widgets.button(
+                ui,
+                [x + width - button_width - 3, top + 2, button_width, 20],
+                Hit::CopyDetails(i),
+                copy,
+                self.panes[i].selected.is_some(),
+            );
             let left = [x, y, lh, group_height];
             let right = [x + lh + 6, y, lh, group_height];
             group(

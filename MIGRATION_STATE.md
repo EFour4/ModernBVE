@@ -644,3 +644,11 @@ All four checks and release build passed with 518 tests. All 108,369 LegacyConte
 - Prepared tag `v1.14.1.4rs-beta.4` from runtime `99c6ffe`. Updated version strings, launcher branding, release notes and packaging. Included the x86 ATS worker, MCP adapter and three offline guides.
 - All four workspace checks passed with 575 tests. Verified 947 ZIP entries and all six MCP tools. The extracted build reported Beta 4 and rendered the DX12 Harbour smoke frame on the RTX 5070 Ti with SDK fallback disabled. All 108,369 original content files matched the manifest.
 - `ModernBVE-v1.14.1.4rs-beta4-win64.zip` SHA-256 `0b70c72c076be1ad0e9217e4eba90b3b1009d832a0236ee72446e8939e688073`. See the [release notes](RELEASE_NOTES.md) and [compatibility audit](docs/OPENBVE_PARITY.md).
+
+## Post-Beta 4 · East Rail compatibility
+
+- Resolved train.xml car objects and animated driver views relative to each inline or linked car, including reversal, driver position and view direction. F9 flags missing exteriors. The launcher copies the selected path and description with Copy details or Ctrl+C.
+- Windows playback can continue audible loops for up to one second across a stalled frame. Tests cover a 750 ms gap, single-play cues, backpressure and pause. Non-animated XML cab formats still need separate support.
+- Reproduced the striped placeholder and missing cab with an XML-only fixture and verified both views after the fix. The local JR 225-100 includes a 2D panel and loaded its exterior on both releases. Signal 2510 was clearer in Beta 4.
+- EAL2024 Lo Wu, 4543–4610 m, 1080p DX12 Enhanced, RT and plugins off, averaged 116.44 FPS in Beta 3 and 116.49 in the patched build on an RTX 5070 Ti. The latter used the simulated 3070 policy. The tester’s 1–3 FPS, exact consist and cab motion remain unconfirmed.
+- Release build and four workspace gates passed with 580 tests. All 108,369 manifest files and the 134 additional JR files matched their pre-test checks.

@@ -12,8 +12,20 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub struct Consist {
+    pub driver_view: DriverView,
     pub cars: Vec<Car>,
     pub warnings: Vec<DiagnosticWarning>,
+}
+
+/// Driver-only overrides from train.xml. Reversing the consist keeps the
+/// selected driver's cab facing forward.
+#[derive(Clone, Debug, Default)]
+pub struct DriverView {
+    pub animated: Option<PathBuf>,
+    /// Metres relative to the centre of the driver car.
+    pub position: Option<[f64; 3]>,
+    /// Authored yaw, pitch, roll in radians (OpenBVE signs).
+    pub direction: [f64; 3],
 }
 
 #[derive(Clone, Debug)]
@@ -70,7 +82,7 @@ impl Exterior {
             axles: [-radius, radius],
         }
     }
-    fn apply_reversal(&mut self) {
+    pub(super) fn apply_reversal(&mut self) {
         if self.reversed && self.object.is_some() {
             self.axles = [-self.axles[1], -self.axles[0]];
         }
@@ -175,6 +187,7 @@ impl TrainDat {
             })
             .collect();
         Ok(Consist {
+            driver_view: DriverView::default(),
             cars,
             warnings: vec![],
         })

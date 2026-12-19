@@ -249,6 +249,7 @@ pub trait Display {
         None
     }
     fn has_animated_cab(&self) -> bool;
+    fn cab_direction(&self) -> [f64; 3];
     fn prepare_view(
         &mut self,
         t: &Train,
@@ -336,6 +337,12 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
     }
     fn speakers(&self) -> Option<&std::sync::Arc<[crate::sound::world::Placement]>> {
         self.resident.as_ref().map(|r| &r.assets.speakers)
+    }
+    fn cab_direction(&self) -> [f64; 3] {
+        self.sources
+            .consist
+            .as_ref()
+            .map_or([0.; 3], |c| c.driver_view.direction)
     }
     fn has_animated_cab(&self) -> bool {
         self.resident

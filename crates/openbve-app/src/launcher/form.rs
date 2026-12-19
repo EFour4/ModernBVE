@@ -114,6 +114,7 @@ enum Hit {
     Encoding(usize, usize),
     Item(usize, usize),
     Detail(usize, usize),
+    CopyDetails(usize),
     Location(usize),
     History(usize),
     Signals,
@@ -508,7 +509,10 @@ impl Form {
         if let Some(i) = self
             .lists
             .iter()
-            .position(|r| contains(*r, self.widgets.pointer))
+            .zip(self.details.iter())
+            .position(|(list, detail)| {
+                contains(*list, self.widgets.pointer) || contains(*detail, self.widgets.pointer)
+            })
         {
             self.focus = i;
         }
@@ -584,7 +588,9 @@ impl Form {
             Hit::Location(i) => self.focus_address(i, double),
             Hit::Root(i) => self.navigate(i, self.panes[i].root.clone(), false),
 
+            Hit::CopyDetails(i) => self.copy_details(i)?,
             Hit::Detail(i, n) => {
+                self.focus = i;
                 self.panes[i].detail_tab = n;
                 self.panes[i].scroll = 0;
                 self.reset_map();

@@ -322,3 +322,40 @@ fn train_dat_matches_compiled_csharp_curve_trace() -> Result<(), Box<dyn std::er
     }
     Ok(())
 }
+
+// TrainXmlParser.CarNode.cs, TrainXmlParser.cs:195-214. Resolve relative
+// to each declaring file, reverse only the specified car and its axles.
+#[test]
+fn xml_exteriors_and_driver_view_use_the_declaring_car_directory()
+-> Result<(), Box<dyn std::error::Error>> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/train");
+    let mut consist = sample()?.consist()?;
+    consist.apply_train_xml(&folder.join("views.xml"), CarIndex(0))?;
+    let front = folder.join("front.b3d").canonicalize()?;
+    for car in &consist.cars[..2] {
+        assert_eq!(car.body.object.as_ref(), Some(&front));
+    }
+    assert!(!consist.cars[0].body.reversed);
+    assert!(consist.cars[1].body.reversed);
+    assert_eq!(consist.cars[1].body.axles, [-8., 6.]);
+    assert_eq!(
+        consist.driver_view.animated,
+        Some(folder.join("cars/instruments.animated").canonicalize()?)
+    );
+    assert_eq!(
+        consist.driver_view.position,
+        Some([-0.45, 1.6, consist.cars[0].length * 0.5 - 0.8])
+    );
+    assert_eq!(
+        consist.driver_view.direction,
+        [std::f64::consts::FRAC_PI_2, 0., 0.]
+    );
+    assert!(consist.cars[2].body.object.is_none());
+    assert!(
+        consist
+            .warnings
+            .iter()
+            .any(|w| w.message.contains("missing.b3d"))
+    );
+    Ok(())
+}

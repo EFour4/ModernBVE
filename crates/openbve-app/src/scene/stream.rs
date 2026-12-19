@@ -245,7 +245,11 @@ fn prepare<D: AccelerationDevice>(
     if single_view != Some(true)
         && let Some(path) = &sources.train
     {
-        assets.load_cab(&mut atlas, path, sources.live_panel)?;
+        let interior = sources
+            .consist
+            .as_ref()
+            .and_then(|c| c.driver_view.animated.as_deref());
+        assets.load_cab(&mut atlas, interior.unwrap_or(path), sources.live_panel)?;
     }
     assets.load_timetables(&route, sources.train.as_deref())?;
     let pinned = assets.pinned_images(request.center);

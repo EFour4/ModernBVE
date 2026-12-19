@@ -1,0 +1,9 @@
+<openBVE>
+  <Train>
+    <Car>cars\driver.xml</Car>
+    <Car><Object>front.b3d</Object><Reversed>true</Reversed>
+      <FrontAxle>8</FrontAxle><RearAxle>-6</RearAxle>
+    </Car>
+    <Car><Object>missing.b3d</Object></Car>
+  </Train>
+</openBVE>
