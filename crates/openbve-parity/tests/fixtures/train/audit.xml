@@ -1,0 +1,22 @@
+<openBVE>
+  <Train>
+    <Car>
+      <Object>front.b3d</Object>
+      <FrontAxle>7.25</FrontAxle>
+      <Mass>32001</Mass>
+      <MotorCar>true</MotorCar>
+      <VisibleFromInterior>true</VisibleFromInterior>
+      <LoadingSway>false</LoadingSway>
+      <FrontBogie><Object>front.b3d</Object><FrontAxle>1.25</FrontAxle></FrontBogie>
+      <RearBogie><Object>front.b3d</Object><RearAxle>-1.25</RearAxle></RearBogie>
+    </Car>
+    <Coupler><Minimum>0.25</Minimum><Maximum>0.35</Maximum><Object>front.b3d</Object></Coupler>
+    <Car><MotorCar>false</MotorCar><RearAxle>-6</RearAxle><FrontAxle>8</FrontAxle></Car>
+    <Car>cars/driver.xml</Car>
+    <Car>
+      <Object>front.b3d</Object><Reversed>true</Reversed>
+      <RearAxle>-5</RearAxle><FrontAxle>6</FrontAxle>
+    </Car>
+    <Car><Length>19</Length></Car>
+  </Train>
+</openBVE>

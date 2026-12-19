@@ -2,6 +2,8 @@
 
 This comparison uses the sibling OpenBVE v1.14.1.4 C# source tree. The motor test runs upstream code. The route, rendering and control checks use reference-derived examples. A name match in the inventory cannot establish identical behaviour.
 
+See the [post-Beta 4 runtime audit](RUNTIME_AUDIT.md) for the cab and exterior reproductions, audio configuration, simulation and plugin findings, and repeatable checks.
+
 ## Motor audio
 
 The earlier D4 change guessed motor filenames and raised the level of quiet clips. This pass removes both overrides. A train with a BVE4 `sound.cfg` uses its explicit motor slots. The BVE2 loader still uses its conventional filenames when the configuration is absent. No train files need editing.

@@ -652,3 +652,8 @@ All four checks and release build passed with 518 tests. All 108,369 LegacyConte
 - Reproduced the striped placeholder and missing cab with an XML-only fixture and verified both views after the fix. The local JR 225-100 includes a 2D panel and loaded its exterior on both releases. Signal 2510 was clearer in Beta 4.
 - EAL2024 Lo Wu, 4543–4610 m, 1080p DX12 Enhanced, RT and plugins off, averaged 116.44 FPS in Beta 3 and 116.49 in the patched build on an RTX 5070 Ti. The latter used the simulated 3070 policy. The tester’s 1–3 FPS, exact consist and cab motion remain unconfirmed.
 - Release build and four workspace gates passed with 580 tests. All 108,369 manifest files and the 134 additional JR files matched their pre-test checks.
+
+## Post-Beta 4 · Runtime comparison against OpenBVE 1.14.1.4
+
+- Audited main at `6f1b1b9`. The [runtime report](docs/RUNTIME_AUDIT.md) records 17 mismatches in 25 reference-derived checks plus three DX12 differences with synthetic trains. XML panel includes, configuration precedence, traction and sound assignments, scheduled jumps and track-end handling remain open.
+- Added repeatable probes, four synthetic captures and two passing parser controls. All four workspace gates passed with 582 tests. Matched all 108,369 original manifest entries and 134 additional JR files. No runtime changes. The tester’s RTX 3070 slowdown remains unconfirmed.

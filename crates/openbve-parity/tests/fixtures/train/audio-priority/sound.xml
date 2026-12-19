@@ -1,0 +1,7 @@
+<openBVE>
+  <CarSounds>
+    <Run><Sound><Index>5</Index><FileName>..\..\animated\click.wav</FileName></Sound></Run>
+    <Motor><Sound><Index>3</Index><FileName>..\..\animated\click.wav</FileName></Sound></Motor>
+    <ATS><Sound><Index>4</Index><FileName>..\..\animated\click.wav</FileName></Sound></ATS>
+  </CarSounds>
+</openBVE>

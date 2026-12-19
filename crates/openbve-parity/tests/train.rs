@@ -359,3 +359,24 @@ fn xml_exteriors_and_driver_view_use_the_declaring_car_directory()
     );
     Ok(())
 }
+
+// Positive controls for the runtime_audit example. TrainXmlParser.cs attaches
+// each coupler to the preceding car. A linked driver can appear after it.
+#[test]
+fn interleaved_xml_coupler_preserves_driver_and_following_car_indices()
+-> Result<(), Box<dyn std::error::Error>> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/train");
+    let dat = sample()?;
+    let mut consist = dat.consist()?;
+    consist.apply_train_xml(&folder.join("audit.xml"), dat.cab.car)?;
+    assert_eq!(consist.cars.len(), 5);
+    assert_eq!(consist.cars[0].coupler.distances, [0.25, 0.35]);
+    assert_eq!(
+        consist.driver_view.animated,
+        Some(folder.join("cars/instruments.animated").canonicalize()?)
+    );
+    assert_eq!(consist.cars[3].body.axles, [-6., 5.]);
+    near(consist.cars[4].length, 19.);
+    near(consist.cars[4].beacon_receiver, 9.5);
+    Ok(())
+}

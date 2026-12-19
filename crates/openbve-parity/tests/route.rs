@@ -648,3 +648,24 @@ fn fog_follows_camera_in_both_directions_and_clears_to_view_distance() -> Result
     );
     Ok(())
 }
+
+// Route.CsvRw/Namespaces/Track/Track.cs and ApplyRouteData.cs:1191-1233.
+// A valid intermediate change or jump must survive station postprocessing.
+#[test]
+fn intermediate_departure_commands_keep_their_target_and_time() -> Result<(), FormatError> {
+    for (code, kind) in [
+        ("C:0.0015", StationType::ChangeEnds),
+        ("J:3:0.0015", StationType::Jump(3)),
+    ] {
+        let r = csv(&format!(
+            "With Track,0,.Sta First;;;;L,10,.Stop 0,50,.Sta Origin;0;{code};0;L;;;;10,100,.Stop 0,250,.Sta Next;;;;L,300,.Stop 0,450,.Sta Last;;;;L,500,.Stop 0,600"
+        ))?;
+        assert_eq!(r.stations.len(), 4);
+        assert_eq!(r.stations[1].kind, kind);
+        assert_eq!(r.stations[1].departure, Some(15.));
+        assert_eq!(r.stations[1].doors, Side::Left);
+        assert_eq!(r.stations[2].stops[0].position.0, 300.);
+        assert_eq!(r.stations[3].stops[0].position.0, 500.);
+    }
+    Ok(())
+}
