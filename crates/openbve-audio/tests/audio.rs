@@ -414,11 +414,14 @@ fn cab_mix_retains_both_motor_layers_under_voice_pressure() -> Result<(), AudioE
     };
     let mut out = [[0.; 2]; 2];
     car.update(&mut mixer, &bank, &tables, state, 1. / 120.);
-    mixer.render(Listener::default(), &mut out);
+    let mut motor = [[0.; 2]; 2];
+    mixer.render_with_motors(Listener::default(), &mut out, &mut motor);
+    assert_eq!(out, motor);
     assert!(out.iter().all(|frame| frame[0] > 0.01));
     state.acceleration = 0.;
     car.update(&mut mixer, &bank, &tables, state, 1. / 120.);
-    mixer.render(Listener::default(), &mut out);
+    mixer.render_with_motors(Listener::default(), &mut out, &mut motor);
+    assert_eq!(motor, [[0.; 2]; 2]);
     assert_eq!(out, [[0.; 2]; 2]);
     Ok(())
 }

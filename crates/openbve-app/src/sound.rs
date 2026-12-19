@@ -1,6 +1,7 @@
 //! One stereo block per simulation tick. Headless and desktop share this mixer.
 mod announcements;
 mod microphone;
+mod motor;
 mod platform;
 #[cfg(test)]
 mod platform_tests;
@@ -193,6 +194,9 @@ pub struct Soundscape {
     pub samples: u64,
     mixer: Mixer,
     clips: SoundBank,
+    cab_motor: Option<openbve_formats::train::MotorTables>,
+    interior: bool,
+    levels: motor::Levels,
     cars: Vec<CarAudio>,
     rail: Option<RailSounds>,
     pa: announcements::Announcements,
@@ -212,7 +216,18 @@ pub struct Soundscape {
 }
 
 impl Soundscape {
+    #[cfg(test)]
     pub fn new(folder: Option<&Path>) -> Result<Self> {
+        Self::load(folder, None, false)
+    }
+    pub fn load(
+        folder: Option<&Path>,
+        train: Option<(
+            &openbve_formats::train::TrainDat,
+            &openbve_formats::train::Consist,
+        )>,
+        compatibility: bool,
+    ) -> Result<Self> {
         let mut scene = Self {
             report: Default::default(),
             output: None,
@@ -223,6 +238,9 @@ impl Soundscape {
             samples: 0,
             mixer: Mixer::new(RATE)?,
             clips: SoundBank::new(),
+            cab_motor: None,
+            interior: false,
+            levels: Default::default(),
             cars: Vec::new(),
             rail: None,
             pa: Default::default(),
@@ -371,6 +389,9 @@ impl Soundscape {
         scene
             .supervision
             .load(&vfs, &mut scene.report.warnings, decode);
+        if let Some((spec, consist)) = train {
+            scene.prepare_motors(&cfg, &vfs, spec, consist, compatibility);
+        }
         Ok(scene)
     }
 
@@ -490,6 +511,11 @@ impl Soundscape {
         self.cars.resize_with(t.cars().len(), CarAudio::default);
         self.door_voices.resize(t.cars().len(), [None; 2]);
         let targets = t.doors.target();
+        let motor_tables = self
+            .cab_motor
+            .as_ref()
+            .filter(|_| self.interior)
+            .unwrap_or(&spec.motor);
         let mut ear = Listener {
             position: listener,
             velocity: self
@@ -597,7 +623,7 @@ impl Soundscape {
                     },
                     derailed: car.roll.derailed,
                 };
-                audio.update(&mut self.mixer, &self.clips, &spec.motor, state, STEP);
+                audio.update(&mut self.mixer, &self.clips, motor_tables, state, STEP);
             }
             if spec.cab.car.0 == i {
                 self.supervision.tick(&mut self.mixer, t, &center, velocity);
@@ -629,7 +655,10 @@ impl Soundscape {
         }
         self.door_targets = targets;
         let mut block = [[0.; 2]; BLOCK];
-        self.mixer.render(ear, &mut block);
+        let mut motor = [[0.; 2]; BLOCK];
+        self.mixer.render_with_motors(ear, &mut block, &mut motor);
+        self.levels
+            .observe(&motor, &block, t.speed(), self.muted, self.interior);
         self.mic.mix(ear, &mut block, self.muted);
         for v in block.iter_mut().flatten() {
             *v *= self.volume;
@@ -677,8 +706,8 @@ mod tests {
             )?;
             let route = crate::demo_route()?;
             let mut world = World::new(&route);
-            let mut scene = Soundscape::new(Some(&folder))?;
-            scene.clips.retain(|key, _| matches!(key, Sound::Motor(_)));
+            let mut scene = Soundscape::load(Some(&folder), Some((&dat, &consist)), true)?;
+            scene.set_interior(true);
             scene.mixer.set_voice_limit(32);
             let quiet = Clip::mono(48_000, vec![0.; 128])?;
             for _ in 0..32 {
@@ -693,22 +722,25 @@ mod tests {
                     true,
                 );
             }
-            eprintln!(
-                "{} motors={} clips={} rows={}",
-                folder.display(),
-                dat.car.motors,
-                scene.clips.len(),
-                dat.motor.p1.len()
-            );
             let id = world.add(
-                Train::with_consist(dat, consist, 400., 10.)?,
+                Train::with_consist(dat, consist, 400., 5.)?,
                 Driver::Manual(Controls {
                     power: 4,
                     ..Controls::default()
                 }),
             );
-            let mut peak = 0f32;
-            for k in 0..360 {
+            let mut traction = 0f64;
+            let mut braking = 0f64;
+            for tick in 0..8 * HZ {
+                if tick == 3 * HZ {
+                    world.set_driver(
+                        id,
+                        Driver::Manual(Controls {
+                            brake: 6,
+                            ..Controls::default()
+                        }),
+                    );
+                }
                 world.tick()?;
                 let train = world.train(id).context("train")?;
                 let eye = route
@@ -717,22 +749,25 @@ mod tests {
                     .position
                     .0;
                 scene.tick(train, &route, eye)?;
-                if k % 120 == 119 {
+                if (tick + 1).is_multiple_of(HZ) {
+                    let level = scene.levels.last_motor_rms;
                     eprintln!(
-                        "speed={} a={:?} voices={} peak={}",
+                        "{} speed={:.2} motor RMS={level:.6} voices={}",
+                        folder.display(),
                         train.speed(),
-                        train
-                            .cars()
-                            .iter()
-                            .map(|c| c.motor_acceleration)
-                            .collect::<Vec<_>>(),
-                        scene.mixer.voices(),
-                        scene.peak
+                        scene.mixer.voices()
                     );
+                    if tick < 3 * HZ {
+                        traction = traction.max(level);
+                    } else if tick >= 5 * HZ
+                        && train.cars().iter().any(|car| car.motor_acceleration < 0.)
+                    {
+                        braking = braking.max(level);
+                    }
                 }
-                peak = peak.max(scene.peak);
             }
-            assert!(peak > 0.001);
+            assert!(traction > 0.001, "traction RMS {traction}");
+            assert!(braking > 0.001, "braking RMS {braking}");
         }
         Ok(())
     }

@@ -421,7 +421,15 @@ Settings
             None,
         )
     };
-    let mut sound = sound::Soundscape::new(opts.train.as_deref())?;
+    // Options.cs defaults EnableBveTsHacks to true.
+    let compatibility = !config
+        .get("simulation", "enablebvetshacks")
+        .is_some_and(|v| v.eq_ignore_ascii_case("false"));
+    let mut sound = sound::Soundscape::load(
+        opts.train.as_deref(),
+        consist.as_ref().map(|c| (train.specification(), c)),
+        compatibility,
+    )?;
     if let Some(path) = &opts.route {
         sound.load_announcements(&route, path)?;
     }
@@ -516,12 +524,7 @@ Settings
         overlay: Default::default(),
         sources: Sources {
             bc7: false,
-            // Options.cs defaults EnableBveTsHacks to true.
-            legacy_lighting: route.legacy_object_lighting(
-                !config
-                    .get("simulation", "enablebvetshacks")
-                    .is_some_and(|v| v.eq_ignore_ascii_case("false")),
-            ),
+            legacy_lighting: route.legacy_object_lighting(compatibility),
             temporal,
             viewing,
             sounds: sound_report,

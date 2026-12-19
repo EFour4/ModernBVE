@@ -289,7 +289,22 @@ impl Mixer {
         self.voices.retain(|v| v.id != id);
     }
     pub fn render(&mut self, listener: Listener, out: &mut [[f32; 2]]) {
+        self.render_split(listener, out, &mut []);
+    }
+    /// Also meter the dry motor contribution, using the same voice
+    /// selection, sample cursors and Doppler as the full stereo mix.
+    pub fn render_with_motors<const N: usize>(
+        &mut self,
+        listener: Listener,
+        out: &mut [[f32; 2]; N],
+        motor: &mut [[f32; 2]; N],
+    ) {
+        self.render_split(listener, out, motor);
+    }
+
+    fn render_split(&mut self, listener: Listener, out: &mut [[f32; 2]], motor: &mut [[f32; 2]]) {
         out.fill([0.; 2]);
+        motor.fill([0.; 2]);
         // Virtualize quiet voices while preserving loop phase and one-shot lifetimes.
         if self.voices.len() > self.limit {
             let gain = |v: &Voice| {
@@ -321,7 +336,16 @@ impl Mixer {
                 .select_nth_unstable_by(self.limit - reserved, |a, b| gain(b).total_cmp(&gain(a)));
         }
         for (i, voice) in self.voices.iter_mut().enumerate() {
-            voice.render(listener, self.rate, out, i < self.limit);
+            let dst = if voice.motor_layer.is_some() && !motor.is_empty() {
+                &mut *motor
+            } else {
+                &mut *out
+            };
+            voice.render(listener, self.rate, dst, i < self.limit);
+        }
+        for (frame, m) in out.iter_mut().zip(motor) {
+            frame[0] += m[0];
+            frame[1] += m[1];
         }
         self.voices
             .retain(|v| v.looping || v.cursor < (v.clip.samples().len() as f64));

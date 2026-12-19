@@ -87,6 +87,7 @@ impl Monitor {
 }
 impl Soundscape {
     pub fn set_interior(&mut self, interior: bool) {
+        self.interior = interior;
         self.mic.interior = interior;
     }
     pub fn toggle_mic(&mut self) {

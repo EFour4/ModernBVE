@@ -625,3 +625,9 @@ All four checks and release build passed with 518 tests. All 108,369 LegacyConte
 - The x86 worker now mirrors route sections for managed controllers and returns authored aspects independently of occupancy. Deploy it with the updated executable. The TGMT-EX replay changed Lo Wu from red to blue at 10:33:08. Forced RM restored red for the occupied block and green ahead. Verified yellow separately with the installed signal model.
 - Split shadow work by triangle, batched ordered glass and reconstructed temporal samples at display resolution. Cab instruments render at output resolution over the upscaled scene. Stationary RTX 5070 Ti tests at 2560 × 1369 without plugins averaged 36.18 → 98.60 FPS in the DX11 Enhanced Lo Wu cab and 8.61 → 28.74 FPS looking back through SP1900 at Tuen Mun on Vulkan RT with FSR Quality. Dense glass remains costly.
 - Rebuilt release and passed all four workspace gates with 558 tests. All 108,369 original files matched the manifest. Local comparisons are in `target/runtime/motor-signals-rendering.html`.
+
+## Stage D4 · SP1900 traction audio
+
+- Measured the full TMLDN F1 departure with both SP1900 editions. Quiet clips now receive a fixed, peak-limited lift in unpowered cabs. The first four seconds of movement gained 12.0 dB on the original and 9.6 dB on ver2022. The R-Train launch level was unchanged.
+- Legacy compatibility now resolves omitted motor slots from matching numbered files beside the declared bank. This restores the original SP1900’s brake clips 5–7 and preserves explicit silence above about 55 km/h under power. Debug logs separate motor and full-mix RMS.
+- Verified powered and electric braking PCM on all three trains with 32 competing loops. WASAPI accepted 120/120 nonzero launch blocks. Release and all four gates passed with 560 tests. All 108,369 original content files matched. Local listening comparison is in `target/runtime/vvvf-comparison.html`.
