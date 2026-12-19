@@ -28,11 +28,11 @@ jobs:
           path: target/upstream
           persist-credentials: false
           sparse-checkout: assets
-      - name: Linux SDL2
+      - name: Linux SDL2 and TLS
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libsdl2-dev
+          sudo apt-get install -y libsdl2-dev libssl-dev pkg-config
       - name: macOS SDL2 and MoltenVK
         if: runner.os == 'macOS'
         run: |

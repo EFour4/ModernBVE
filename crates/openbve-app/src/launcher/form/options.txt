@@ -14,6 +14,8 @@ display.windowHeight;n0:8192:1:0;Height;高度;高さ
 display.fullscreenWidth;n0:8192:1:0;Width;寬度;幅
 display.fullscreenHeight;n0:8192:1:0;Height;高度;高さ
 display.fullscreenBits;32|24|16;Color depth;色深;色深度
+@00;Updates;更新;アップデート
+interface.autoUpdate;-;Automatically update ModernBVE;自動更新 ModernBVE;ModernBVE を自動更新
 @01;Sound;聲效;サウンド
 sound.volume;s0:100:1:100;Volume (%);音量（%）;音量（%）
 sound.number;n16:1024:1:40;Allowed sounds;允許聲效數目;同時再生数

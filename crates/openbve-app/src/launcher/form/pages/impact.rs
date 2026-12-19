@@ -5,7 +5,8 @@ use openbve_rhi::HardwareCapabilities;
 
 pub(crate) fn apply_mode(key: &str) -> &'static str {
     match key {
-        "GPU Adapter" | "Graphics Backend" | "console" | "mcpBridge" | "debugLog" => "restart",
+        "autoUpdate" | "GPU Adapter" | "Graphics Backend" | "console" | "mcpBridge"
+        | "debugLog" => "restart",
         "joystickAxisthreshold"
         | "useJoysticks"
         | "joystickAxisEB"

@@ -122,3 +122,21 @@ overBudget;Over safe budget;超出安全預算;予算超過
 apply;Apply;套用;適用
 cancel;Cancel;取消;キャンセル
 copyDetails;Copy details;複製詳細資料;詳細をコピー
+update.title;ModernBVE updates;ModernBVE 更新;ModernBVE の更新
+update.checking;Checking GitHub for updates…;正在檢查 GitHub 更新…;GitHub で更新を確認中…
+update.current;ModernBVE is up to date.;ModernBVE 已是最新版本。;ModernBVE は最新です。
+update.available;A new version is available.;有新版本可供下載。;新しいバージョンがあります。
+update.ready;Update ready;更新已就緒;更新の準備完了
+update.manual;Download the Windows x64 ZIP and verify its SHA-256 before installing.;下載 Windows x64 壓縮檔，安裝前會驗證 SHA-256。;Windows x64 ZIP をダウンロードし、インストール前に SHA-256 を検証します。
+update.downloading;Downloading and verifying the update…;正在下載並驗證更新…;更新をダウンロードして検証中…
+update.auto;The verified update will be installed when you exit ModernBVE. You can also restart now.;關閉 ModernBVE 時會安裝已驗證的更新，也可立即重新啟動。;終了時に検証済みの更新を適用します。今すぐ再起動することもできます。
+update.confirm;The download is verified. Restart to install it. Your settings and add-ons will be kept.;下載已驗證。重新啟動以安裝更新，設定和附加內容將會保留。;検証が完了しました。再起動すると更新されます。設定とアドオンは保持されます。
+update.failed;Could not check or verify the update.;無法檢查或驗證更新。;更新の確認または検証に失敗しました。
+update.retryHint;Check your connection or open GitHub releases. No files were changed.;請檢查網絡連線或開啟 GitHub 發佈頁。未有更改任何檔案。;接続を確認するか GitHub のリリースを開いてください。ファイルは変更されていません。
+update.info;Checks official ModernBVE releases on GitHub, including betas and hotfixes.;檢查 GitHub 上的 ModernBVE 官方版本，包括測試版及修補程式。;GitHub でベータ版と修正版を含む ModernBVE の公式リリースを確認します。
+update.portable;Automatic installation requires the Windows x64 portable ZIP. Open releases to download manually.;自動安裝需要 Windows x64 可攜版本。請前往發佈頁手動下載。;自動更新には Windows x64 ZIP 版が必要です。リリースから手動で取得してください。
+update.releases;GitHub releases;GitHub 發佈頁;GitHub リリース
+update.download;Download;下載;ダウンロード
+update.restart;Install and restart;安裝並重新啟動;更新して再起動
+update.retry;Check again;再次檢查;再確認
+update.close;Close;關閉;閉じる

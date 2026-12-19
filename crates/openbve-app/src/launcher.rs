@@ -341,11 +341,14 @@ pub fn run<D: PresentDevice>(
     backend: crate::Backend,
     events: &mut EventLoop<()>,
     customize: bool,
+    updates: &mut crate::update::Updater,
 ) -> Result<Action> {
     std::fs::create_dir_all(ui::settings())?;
     let mut options = ui::options()?;
     crate::hardware::initial(&mut options, crate::hardware::current())?;
     let mut form = Form::new(options, ui::controls()?)?;
+    form.updates = std::mem::take(updates);
+    form.updates.startup(&form.options);
     form.graphics = format!("{backend:?} · {}", device.adapter_info().name);
     if customize {
         form.customize();
@@ -376,6 +379,7 @@ pub fn run<D: PresentDevice>(
         .form
         .controls
         .save(&ui::settings().join("Default.controls"))?;
+    *updates = launcher.form.updates;
     Ok(launcher.form.action.unwrap_or(Action::Close))
 }
 pub fn preview<D: Device>(

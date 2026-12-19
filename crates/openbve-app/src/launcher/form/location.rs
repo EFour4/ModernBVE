@@ -207,7 +207,7 @@ impl Form {
         }
     }
     pub fn mouse_back(&mut self) {
-        if self.page == 0 && !self.about {
+        if self.page == 0 && !self.about && !self.updates.dialog {
             let i = self
                 .lists
                 .iter()

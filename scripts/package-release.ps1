@@ -1,6 +1,7 @@
 #Requires -Version 5.1
 [CmdletBinding()]
 param(
+    [switch] $Preview,
     [string] $Api = $env:OPENBVE_API,
     [string] $Sdk = "${env:ProgramFiles(x86)}\Windows Kits\10"
 )
@@ -8,6 +9,10 @@ $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
 $base = 'ModernBVE-v1.14.1.4rs-beta4-hotfix1-win64'
+if ($Preview) {
+    # Never replace the published ZIP when testing an unreleased build.
+    $base = $base.Replace('-win64', '-preview-win64')
+}
 $display = 'ModernBVE v1.14.1.4rs beta 4 Hotfix 1'
 $ref = (Resolve-Path -LiteralPath "$root\..\reference\OpenBVE-master").Path
 if (!$Api) { throw 'Supply -Api with the path to the full OpenBVE 1.14.1.4 OpenBveApi.dll.' }

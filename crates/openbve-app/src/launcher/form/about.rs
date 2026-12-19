@@ -83,6 +83,13 @@ impl Form {
         .into_iter()
         .enumerate()
         {
+            let key = if link == Link::Updates
+                && matches!(self.updates.state, crate::update::State::Ready(..))
+            {
+                "update.ready"
+            } else {
+                key
+            };
             let text = caption(&self.lang, key, fallback).replace("OpenBVE", "ModernBVE");
             let y = top + 24 + 16 * idx as i32;
             let size = if ui.width(&text, 12, false) > 144 {

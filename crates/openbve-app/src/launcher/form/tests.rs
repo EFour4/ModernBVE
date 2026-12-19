@@ -648,11 +648,14 @@ fn dx11_form_to_driving() -> Result<()> {
     opts.profile_log = Some(std::env::current_exe()?.with_extension("csv"));
     opts.profile_run = Some((opts.start_position + 10., 72.));
     opts.capture_size = Some([1280, 720]);
-    let mut events = Some(
-        winit::event_loop::EventLoop::builder()
-            .with_any_thread(true)
-            .build()?,
-    );
+    let mut events = crate::Events {
+        window: Some(
+            winit::event_loop::EventLoop::builder()
+                .with_any_thread(true)
+                .build()?,
+        ),
+        ..Default::default()
+    };
     assert!(matches!(
         crate::launch(opts, &cfg, &mut events, false)?,
         crate::Next::Exit
@@ -718,7 +721,7 @@ fn reversed_start_uses_checked_train_page_and_front_cab() -> Result<()> {
     opts.capture_size = Some([2560, 1440]);
     opts.apply_preferences(&cfg)?;
     assert!(matches!(
-        crate::launch(opts, &cfg, &mut None, false)?,
+        crate::launch(opts, &cfg, &mut crate::Events::default(), false)?,
         crate::Next::Exit
     ));
     Ok(())

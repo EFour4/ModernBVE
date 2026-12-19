@@ -18,6 +18,7 @@ mod pages;
 mod start;
 #[cfg(test)]
 mod tests;
+mod updates;
 use browser::{Browser, ENCODINGS, RECENT};
 use controls::{EditAction, Editor};
 use pages::Setting;
@@ -105,6 +106,7 @@ fn group(ui: &mut Ui, [x, y, w, h]: Rect, title: &str, bg: u32) {
 enum Hit {
     Link(about::Link),
     DismissAbout,
+    Update(updates::Button),
     Page(usize),
     Close,
     Start,
@@ -252,6 +254,7 @@ impl Widgets {
 
 pub struct Form {
     pub about: bool,
+    pub(super) updates: crate::update::Updater,
     pub graphics: String,
     pub options: Options,
     pub controls: Controls,
@@ -319,6 +322,7 @@ impl Form {
             .collect();
         Ok(Self {
             about: false,
+            updates: Default::default(),
             live,
             apply: false,
             inspect: None,
@@ -364,8 +368,8 @@ impl Form {
         self.page = 2;
     }
     pub fn needs_poll(&self) -> bool {
-        // Only asynchronous previews and live controller bars need a timer.
-        self.page == 2
+        self.updates.busy()
+            || self.page == 2
             || self.panes.iter().any(|p| {
                 p.loading || (p.selected.is_some() && p.detail.is_none() && p.error.is_empty())
             })
@@ -402,6 +406,7 @@ impl Form {
             self.suggest();
         }
         self.panes[1].poll(&mut self.options, true)?;
+        self.updates.poll(crate::update::enabled(&self.options));
         let (key, fallback, accent, bg) = SECTIONS[self.page];
         self.widgets.hits.clear();
         ui.rect([0, 0, w, h], WHITE);
@@ -457,12 +462,14 @@ impl Form {
         }
         if self.about {
             self.about_dialog(ui, w, h);
+        } else if self.updates.dialog {
+            self.update_dialog(ui, w, h);
         }
         Ok(())
     }
 
     pub fn move_to(&mut self, x: i32, y: i32) {
-        if self.page == 2 && !self.about {
+        if self.page == 2 && !self.about && !self.updates.dialog {
             self.editor.drag_to(y, self.controls.bindings.len());
         }
         if self.dragging {
@@ -493,6 +500,12 @@ impl Form {
     fn activate(&mut self, double: bool) -> Result<()> {
         self.finish_number();
         let hit = self.widgets.hovered();
+        if self.updates.dialog {
+            if let Some(Hit::Update(button)) = hit {
+                self.update_button(button)?;
+            }
+            return Ok(());
+        }
         if self.about {
             if hit == Some(Hit::DismissAbout) {
                 self.about = false;
@@ -525,6 +538,8 @@ impl Form {
                 self.editor.cancel();
                 self.about = true;
             }
+            Hit::Link(about::Link::Updates) => self.open_updates(),
+            Hit::Update(_) => {}
             Hit::Link(link) => link.open()?,
             Hit::DismissAbout => {}
             Hit::OptionsTab(index) => {
@@ -623,7 +638,7 @@ impl Form {
     }
 
     pub fn wheel(&mut self, lines: i32) {
-        if self.about {
+        if self.about || self.updates.dialog {
             return;
         }
         let delta = lines.clamp(-10, 10);
@@ -669,6 +684,12 @@ impl Form {
         }
     }
     pub fn key(&mut self, code: KeyCode, text: &str, modifiers: i32) {
+        if self.updates.dialog {
+            if code == KeyCode::Escape {
+                self.updates.dialog = false;
+            }
+            return;
+        }
         if self.about {
             if matches!(code, KeyCode::Escape | KeyCode::Enter | KeyCode::Space) {
                 self.about = false;

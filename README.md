@@ -50,6 +50,16 @@ The [Beta 4 Hotfix 1 release](https://github.com/EFour4/ModernBVE/releases/tag/v
 3. Choose **Start new game**, browse to the route and select **Use default** or choose a train folder. Check the route map, gradient and encoding, then select **Start**. **Packages** shows the active folders. **Options** includes graphics, language and Windows DPI or a 75–300% scale override. Local preferences and controls live in `Settings\` beside the program.
 4. Use **F9** for load messages, **F10** for diagnostics and **Esc** for the game menu. Check **Customize controls** for the current assignments. Save a screenshot and the track position if reporting a problem.
 
+## Check for updates
+
+In builds after Beta 4 Hotfix 1, choose **Check for updates** in the launcher sidebar. The launcher compares your version with [ModernBVE releases](https://github.com/EFour4/ModernBVE/releases), including public betas and hotfixes. On Windows x64 portable builds, choose **Download**, then **Install and restart**. Other installations can open the release page to download manually.
+
+For automatic updates, open **Options** and enable **Automatically update ModernBVE** under **Updates** on the first page. This is off by default. The next launcher session checks GitHub in the background. A verified download installs when you exit normally. Turning the option off before exiting cancels automatic installation. If you quit before the download finishes, the next launch checks again.
+
+The updater checks GitHub’s SHA-256 digests and the accompanying checksum file, then stages the ZIP in the application folder. These checks rely on the project’s GitHub account. Use a writable portable folder outside your content directories. Settings, logs and add-ons stay in place. If installation fails, close other copies and retry, or extract the full release into a fresh folder.
+
+The original Hotfix 1 ZIP predates the updater. Its sidebar link opens GitHub for a manual upgrade.
+
 ## Driving shortcuts
 
 The shipped keyboard profile uses **Z** to step a combined handle from emergency through the brake notches, neutral and into power. **Q** steps the other way. **A** moves one notch toward neutral. With separate handles, **Z/A** control power and **period/comma** apply and release the brake. F10 shows both the driver request and the effective notches after safety intervention.
@@ -219,7 +229,7 @@ bash scripts/package-macos.sh
 **Linux** uses Vulkan 1.3 with Wayland or X11. Install your GPU's Vulkan driver. On Debian or Ubuntu, install the SDL2 development files, loader and fonts as follows.
 
 ```sh
-sudo apt install libsdl2-dev libvulkan1 fontconfig fonts-dejavu-core fonts-noto-cjk
+sudo apt install libsdl2-dev libssl-dev pkg-config libvulkan1 fontconfig fonts-dejavu-core fonts-noto-cjk
 bash scripts/package-linux.sh
 tar -xzf "dist/ModernBVE-v1.14.1.4rs-beta4-hotfix1-linux-$(uname -m).tar.gz" -C dist
 "./dist/ModernBVE-v1.14.1.4rs-beta4-hotfix1-linux-$(uname -m)/ModernBVE" --backend vulkan --rt off

@@ -288,6 +288,10 @@ impl Form {
     }
     pub(super) fn select_setting(&mut self, index: usize, val: &str) -> Result<()> {
         self.inspect = Some(index);
+        if self.fields[index].key == "autoUpdate" {
+            self.options.set("interface", "autoUpdate", val)?;
+            return Ok(());
+        }
         self.options.set("quality", "preset", "Custom")?;
         let f = &self.fields[index];
         let o = &mut self.options;
@@ -492,11 +496,12 @@ impl Form {
                     if contains(line, self.widgets.pointer) && self.popup.is_none() {
                         self.inspect = Some(i);
                     }
-                    let blocked = (key == "antiAliasingLevel"
-                        && matches!(
-                            self.options.get("quality", "upscaler"),
-                            Some("dlss4" | "fsr3")
-                        ))
+                    let blocked = (key == "autoUpdate" && !crate::update::supported())
+                        || (key == "antiAliasingLevel"
+                            && matches!(
+                                self.options.get("quality", "upscaler"),
+                                Some("dlss4" | "fsr3")
+                            ))
                         || self.live && matches!(key, "Graphics Backend" | "GPU Adapter");
                     let color = if blocked { 0x717771 } else { INK };
                     if blocked && key == "antiAliasingLevel" && contains(line, self.widgets.pointer)

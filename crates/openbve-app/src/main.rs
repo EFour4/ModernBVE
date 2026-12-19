@@ -12,13 +12,20 @@ mod assets;
 mod launcher;
 mod overlay;
 mod ui;
+mod update;
 enum Next {
     Exit,
     Menu(bool),
     Start(std::path::PathBuf, std::path::PathBuf, bool),
 }
-type Events = Option<winit::event_loop::EventLoop<()>>;
-fn events(slot: &mut Events) -> Result<&mut winit::event_loop::EventLoop<()>> {
+#[derive(Default)]
+struct Events {
+    window: Option<winit::event_loop::EventLoop<()>>,
+    updates: update::Updater,
+}
+fn events(
+    slot: &mut Option<winit::event_loop::EventLoop<()>>,
+) -> Result<&mut winit::event_loop::EventLoop<()>> {
     if slot.is_none() {
         *slot = Some(winit::event_loop::EventLoop::new()?);
     }
@@ -262,7 +269,13 @@ Settings
     if !opts.probe && opts.route.is_none() && opts.train.is_none() && opts.frames.is_none() {
         hardware::cache_choices(&config, opts.hw);
         return Ok(
-            match launcher::run(&device, backend, events(events_slot)?, customize)? {
+            match launcher::run(
+                &device,
+                backend,
+                events(&mut events_slot.window)?,
+                customize,
+                &mut events_slot.updates,
+            )? {
                 launcher::Action::Close => Next::Exit,
                 launcher::Action::Start(r, t, reverse) => Next::Start(r, t, reverse),
             },
@@ -668,7 +681,7 @@ Settings
         )?;
         Ok(Next::Exit)
     } else {
-        desktop::run(engine, events(events_slot)?, names)
+        desktop::run(engine, events(&mut events_slot.window)?, names)
     }
 }
 
@@ -712,7 +725,7 @@ fn start(args: Vec<std::ffi::OsString>) -> Result<()> {
         );
         return Ok(());
     }
-    let mut event_slot = None;
+    let mut event_slot = Events::default();
     let mut next = Options::parse(args)?;
     if next.frames.is_none() && !next.console && !next.probe {
         crash::desktop();
@@ -732,7 +745,10 @@ fn start(args: Vec<std::ffi::OsString>) -> Result<()> {
         next = flags.session_flags();
         customize = false;
         match transition {
-            Next::Exit => return Ok(()),
+            Next::Exit => {
+                event_slot.updates.finish();
+                return Ok(());
+            }
             Next::Menu(edit) => customize = edit,
             Next::Start(route, train, reverse) => {
                 next.reverse_consist = reverse;

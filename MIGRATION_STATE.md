@@ -669,3 +669,10 @@ All four checks and release build passed with 518 tests. All 108,369 LegacyConte
 
 - Packaged runtime `966d5a1` as `v1.14.1.4rs-beta.4.hotfix.1`. The [prerelease](https://github.com/EFour4/ModernBVE/releases/tag/v1.14.1.4rs-beta.4.hotfix.1) includes a portable ZIP and SHA-256 file. Beta 4 remains available separately.
 - All four workspace gates passed with 591 tests and no warnings. The 25 reference-derived checks and three DX12 view comparisons passed. The extracted ZIP reported Hotfix 1 and rendered via DX12 outside the checkout with SDK fallback disabled. All 108,369 manifest entries and 134 additional JR files matched.
+
+## After Beta 4 Hotfix 1 · Launcher updates
+
+- The localized sidebar now checks public ModernBVE releases, including betas and hotfixes. Windows x64 portable builds support manual download and restart. The first Options page adds `[interface] autoUpdate` (off by default) for background checks and installation on normal exit. Other builds link to the release page for installation.
+- The installer verifies GitHub asset digests and the published checksum, restricts extraction to application files, and rolls back replacement errors. A live download of the 21,789,264-byte Hotfix 1 ZIP upgraded a disposable folder while preserving its settings. Tests cover a running executable, unsafe paths, rollback and version ordering.
+- `scripts/package-release.ps1 -Preview` keeps test archives separate. Existing Hotfix 1 downloads are unchanged and require a manual upgrade to get the updater.
+- All four gates passed with 599 tests. The Windows preview passed standalone DX12 rendering and layout inspection in four locales. All 108,503 content files matched.
