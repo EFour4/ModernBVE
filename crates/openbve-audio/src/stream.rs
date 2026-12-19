@@ -13,6 +13,8 @@ type Block<const N: usize> = [[f32; 2]; N];
 struct State<const N: usize> {
     queue: VecDeque<Block<N>>,
     loops: LoopTail,
+    played: Vec<(crate::mixer::VoiceId, f64)>,
+    filled: usize,
     error: Option<String>,
     stop: bool,
     epoch: u64,
@@ -38,6 +40,8 @@ impl<const N: usize> OutputStream<N> {
         let shared = Arc::new(Shared(Mutex::new(State {
             queue: VecDeque::with_capacity(64),
             loops: LoopTail::default(),
+            played: Vec::new(),
+            filled: 0,
             error: None,
             stop: false,
             epoch: 0,
@@ -114,7 +118,12 @@ impl<const N: usize> OutputStream<N> {
                     match result {
                         Ok(true) => {
                             pending = None;
-                            shared.lock().error = None;
+                            let mut state = shared.lock();
+                            state.error = None;
+                            if filling && state.epoch == epoch && state.queue.is_empty() {
+                                loops.checkpoint(&mut state.played);
+                                state.filled += 1;
+                            }
                         }
                         Ok(false) => thread::park_timeout(Duration::from_millis(2)),
                         Err(error) => {
@@ -136,6 +145,20 @@ impl<const N: usize> OutputStream<N> {
             worker: Some(worker),
         })
     }
+    /// Acknowledge only accepted blocks. Keep at least one fresh tick
+    /// for the new controls and any triggers raised during catch-up.
+    pub fn synchronize(&self, mixer: &mut Mixer, ticks: usize) -> usize {
+        if ticks == 0 {
+            return 0;
+        }
+        let mut state = self.shared.lock();
+        if state.filled == 0 {
+            return 0;
+        }
+        mixer.resume_at(&state.played);
+        state.played.clear();
+        std::mem::take(&mut state.filled).min(ticks - 1)
+    }
     pub fn diagnostic(&self) -> Option<String> {
         self.shared.lock().error.clone()
     }
@@ -147,6 +170,9 @@ impl<const N: usize> OutputStream<N> {
     }
     fn enqueue(&self, block: Block<N>, mix: Option<(&Mixer, Listener, f32)>) {
         let mut s = self.shared.lock();
+        // A producer update supersedes a concurrent speculative fill.
+        s.filled = 0;
+        s.played.clear();
         if let Some((mixer, ear, gain)) = mix {
             s.loops.capture(mixer, ear, gain);
         } else {
@@ -166,6 +192,8 @@ impl<const N: usize> OutputStream<N> {
     pub fn clear(&self) {
         let mut s = self.shared.lock();
         s.queue.clear();
+        s.filled = 0;
+        s.played.clear();
         s.loops = LoopTail::default();
         s.epoch = s.epoch.wrapping_add(1);
     }
@@ -184,6 +212,34 @@ impl<const N: usize> Drop for OutputStream<N> {
 mod tests {
     use super::*;
     use crate::{Clip, Emitter, Playback};
+
+    #[test]
+    fn speech_and_motor_resume_at_device_cursor() -> Result<(), Box<dyn std::error::Error>> {
+        let mut m = Mixer::new(48000)?;
+        let ear = Listener::default();
+        let id = m.play(
+            Clip::mono(48000, (0..1200).map(|i| i as f32 / 1200.).collect())?,
+            Emitter::default(),
+            Playback::default(),
+            false,
+        );
+        let mut pcm = [[0.; 2]; 400];
+        m.render(ear, &mut pcm);
+        let mut tail = LoopTail::default();
+        tail.capture(&m, ear, 1.);
+        assert!(tail.render(&mut pcm));
+        let mut cursors = Vec::new();
+        tail.checkpoint(&mut cursors);
+        m.resume_at(&cursors);
+        let mut expected = pcm;
+        assert!(tail.render(&mut expected));
+        m.render(ear, &mut pcm);
+        assert_eq!(pcm, expected);
+        assert!(pcm[0][0] > 0.);
+        assert!(!m.is_playing(id));
+        assert!(!tail.render(&mut pcm));
+        Ok(())
+    }
 
     #[test]
     fn stalled_device_retries_same_loop_samples_and_flushes_on_pause()
@@ -256,7 +312,7 @@ mod tests {
         mixer.render(ear, &mut pcm);
         let mut loops = LoopTail::default();
         loops.capture(&mixer, ear, 0.5);
-        mixer.stop(trigger);
+        assert!(mixer.is_playing(trigger));
         for _ in 0..90 {
             let mut fill = [[0.; 2]; 400];
             assert!(loops.render(&mut fill));
@@ -266,6 +322,7 @@ mod tests {
                 assert_eq!(*a, b.map(|v| v * 0.5));
             }
         }
+        assert!(!mixer.is_playing(trigger));
         mixer.stop(voice);
         loops.capture(&mixer, ear, 1.);
         assert!(!loops.render(&mut pcm));

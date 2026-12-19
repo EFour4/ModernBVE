@@ -264,7 +264,9 @@ impl Simulator<'_> {
             dt,
         )?;
         self.engine.begin_profile()?;
-        self.engine.advance(dt)?;
+        // Keep input easing bounded separately. A one-second frame still
+        // owes all 120 physics/plugin steps. Discard suspension time.
+        self.engine.advance(elapsed.as_secs_f64().min(1.))?;
         if !elapsed.is_zero() {
             let rate = 1.0 / elapsed.as_secs_f64();
             self.fps = if self.fps == 0.0 {
@@ -284,6 +286,23 @@ impl Simulator<'_> {
             })
             .context("presenting simulator frame")?;
         self.engine.timings = openbve_rhi::profile::finish();
+        let t = self.engine.timings;
+        if elapsed.as_millis() >= 150 && (t.frame < 10 || t.frame.is_multiple_of(8)) {
+            crate::debug::log(
+                crate::debug::Level::Warn,
+                "render",
+                format!(
+                    "slow frame {} elapsed={:.1}ms output={}x{} passes {:?} cpu_ms={:?} gpu_frame_ms={:?}",
+                    t.frame,
+                    elapsed.as_secs_f64() * 1000.,
+                    size.width,
+                    size.height,
+                    openbve_rhi::profile::LABELS,
+                    t.cpu,
+                    t.gpu
+                ),
+            );
+        }
         self.engine.record_frame(elapsed.as_secs_f64());
         self.camera = frame.camera;
         if let Some(log) = &mut self.frame_log {

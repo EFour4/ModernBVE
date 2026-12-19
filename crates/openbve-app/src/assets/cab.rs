@@ -54,18 +54,59 @@ pub(super) fn load(
     source: &Path,
     live_panel: bool,
 ) -> Result<Vec<Instance>> {
-    // A train.xml InteriorView names a specific file, which need not be
-    // called panel.animated or be located in the train root.
-    let path = if source.is_file() {
-        source.to_owned()
+    let folder = if source.is_file() {
+        source.parent().context("cab directory")?
     } else {
-        combine_file(source, "panel.animated")?.0
+        source
     };
-    if !path.is_file() {
-        return Ok(Vec::new());
+    let mut files = Vec::new();
+    if source.is_file() {
+        files.push(source.to_path_buf());
+    } else {
+        for name in ["panel.xml", "panel.animated.xml", "panel.animated"] {
+            let path = combine_file(folder, name)?.0;
+            if path.is_file() {
+                files.push(path);
+            }
+        }
     }
+    for path in files {
+        let paths = if path
+            .extension()
+            .is_some_and(|e| e.eq_ignore_ascii_case("xml"))
+        {
+            match openbve_formats::cab::animated_includes(&path, folder) {
+                Ok(paths) => paths,
+                Err(error) => {
+                    eprintln!("{}: {error}", path.display());
+                    continue;
+                }
+            }
+        } else {
+            vec![path]
+        };
+        let mut instances = Vec::new();
+        for path in paths {
+            match load_collection(textures, atlas, &path, live_panel) {
+                Ok(mut entries) => instances.append(&mut entries),
+                Err(error) => eprintln!("{}: {error:#}", path.display()),
+            }
+        }
+        if !instances.is_empty() {
+            return Ok(instances);
+        }
+    }
+    Ok(Vec::new())
+}
+
+fn load_collection(
+    textures: &mut Textures,
+    atlas: &mut MeshAtlas,
+    path: &Path,
+    live_panel: bool,
+) -> Result<Vec<Instance>> {
     let collection =
-        load_animated(&path, None).with_context(|| format!("loading {}", path.display()))?;
+        load_animated(path, None).with_context(|| format!("loading {}", path.display()))?;
     for warning in collection.warnings {
         eprintln!(
             "{}:{} {}",

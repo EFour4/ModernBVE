@@ -225,6 +225,15 @@ fn main() -> Result<ExitCode> {
         [arg] if arg == "--strict" => true,
         _ => return Err("only --strict is supported".into()),
     };
+    let audit = run_audit()?;
+    Ok(if strict && audit.differences > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    })
+}
+
+fn run_audit() -> Result<Audit> {
     let mut audit = Audit::default();
     consist(&mut audit)?;
     audio(&mut audit)?;
@@ -248,9 +257,94 @@ fn main() -> Result<ExitCode> {
         "{} differences in {} checks",
         audit.differences, audit.checks
     );
-    Ok(if strict && audit.differences > 0 {
-        ExitCode::FAILURE
-    } else {
-        ExitCode::SUCCESS
-    })
+    Ok(audit)
+}
+
+#[test]
+fn reference_runtime_matches() -> Result<()> {
+    let audit = run_audit()?;
+    assert_eq!(audit.checks, 25);
+    assert_eq!(audit.differences, 0);
+    Ok(())
+}
+
+#[test]
+fn request_trigger_is_latched_and_respects_length() -> Result<()> {
+    use openbve_sim::RequestResult;
+    for (limit, odds, expected) in [
+        (1, 100, RequestResult::Ignored),
+        (0, 100, RequestResult::Stop("Brake".into())),
+        (0, -1, RequestResult::Pass("Fast".into())),
+    ] {
+        let mut route = parse_route(
+            &fixtures().join("preprocess/main.csv"),
+            "With Track,0,.Sta First;;;;;;;;;;;2,5,.Stop 0,100,.StationXML station.xml,105,.Stop 1,200,.Sta Last",
+            42,
+        )?;
+        let request = route.stations[1].request.as_mut().ok_or("request")?;
+        request.max_cars = limit;
+        request.probabilities = [odds, 100, 100];
+        let mut world = World::new(&route);
+        let id = world.add(
+            Train::new(train()?, 15., 10.)?,
+            Driver::Manual(Controls::default()),
+        );
+        for _ in 0..200 {
+            world.tick()?;
+        }
+        let t = world.train_mut(id).ok_or("missing player")?;
+        assert_eq!(t.take_request_result(), Some(expected));
+        assert_eq!(t.take_request_result(), None);
+    }
+    Ok(())
+}
+
+#[test]
+fn door_obstruction_reopens_then_clears() -> Result<()> {
+    let mut route = parse_route(
+        &fixtures().join("route/runtime.csv"),
+        "With Track,0,.Sta First;;;;L,10,.Stop 0,50,.Sta Origin;0;0.0015;0;L;;;;10,100,.Stop 0,250,.Sta Next;;;;L,300,.Stop 0,600",
+        42,
+    )?;
+    let s = &mut route.stations[1];
+    s.reopen = 1.;
+    s.reopen_limit = 1;
+    s.max_interference = 30;
+    s.interference = 0.3;
+    let mut dat = train()?;
+    dat.devices.open = DoorMode::Automatic;
+    dat.devices.close = DoorMode::Automatic;
+    dat.devices.door_tolerance_mm = 0.;
+    let mut world = World::new(&route);
+    let id = world.add(
+        Train::new(dat, 100., 0.)?,
+        Driver::Manual(Controls::default()),
+    );
+    world.initialize_station(id, 1)?;
+    let mut events = vec![];
+    for _ in 0..3000 {
+        world.tick()?;
+        let door = world.train(id).ok_or("missing player")?.doors.target()[0];
+        if events.last() != Some(&door) {
+            events.push(door);
+        }
+    }
+    assert_eq!(events, [true, false, true, false]);
+    assert!(world.train(id).ok_or("missing player")?.doors.secured());
+    Ok(())
+}
+
+#[test]
+fn linked_secondary_interior_is_independent_of_driver() -> Result<()> {
+    let dir = fixtures().join("train");
+    let mut model = train()?.consist()?;
+    model.apply_train_xml(&dir.join("audit.xml"), CarIndex(0))?;
+    let view = model.cars[2].interior.as_ref().ok_or("no alternate cab")?;
+    assert_eq!(
+        view.animated,
+        Some(dir.join("cars/instruments.animated").canonicalize()?)
+    );
+    assert_eq!(view.direction[0], std::f64::consts::FRAC_PI_2);
+    assert!(model.driver_view.animated.is_none());
+    Ok(())
 }

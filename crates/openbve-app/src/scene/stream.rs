@@ -250,6 +250,9 @@ fn prepare<D: AccelerationDevice>(
             .as_ref()
             .and_then(|c| c.driver_view.animated.as_deref());
         assets.load_cab(&mut atlas, interior.unwrap_or(path), sources.live_panel)?;
+        if let Some(consist) = &sources.consist {
+            assets.load_interiors(&mut atlas, consist, sources.live_panel)?;
+        }
     }
     assets.load_timetables(&route, sources.train.as_deref())?;
     let pinned = assets.pinned_images(request.center);
@@ -264,6 +267,7 @@ fn prepare<D: AccelerationDevice>(
             &models.ground,
             &models.platform,
             &models.body,
+            &models.underframe,
             &models.marker,
             &models.signal,
         ] {
@@ -278,10 +282,12 @@ fn prepare<D: AccelerationDevice>(
         .chain(&detail)
         .map(|id| id.0)
         .collect::<std::collections::HashSet<_>>();
+    let mut compressed = std::collections::HashSet::new();
     if sources.bc7 {
         for (i, image) in images.iter_mut().enumerate() {
             if !fixed.contains(&i) {
                 openbve_render::texture::preview_bc7(image)?;
+                compressed.insert(i);
             }
         }
     }
@@ -361,6 +367,7 @@ fn prepare<D: AccelerationDevice>(
     let mut assets = assets.playback();
     assets.residency = residency;
     assets.pinned = fixed;
+    assets.bc7_roundtrip = compressed;
     for (i, layer) in assets.residency.iter().enumerate() {
         crate::debug::log(
             crate::debug::Level::Debug,

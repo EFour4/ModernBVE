@@ -256,6 +256,16 @@ impl Mixer {
     pub fn set_voice_limit(&mut self, n: usize) {
         self.limit = n.max(1);
     }
+    #[cfg(any(windows, test))]
+    pub(crate) fn resume_at(&mut self, played: &[(VoiceId, f64)]) {
+        for v in &mut self.voices {
+            if let Some((_, cursor)) = played.iter().find(|(id, _)| *id == v.id) {
+                v.cursor = *cursor;
+            }
+        }
+        self.voices
+            .retain(|v| v.looping || v.cursor < v.clip.samples().len() as f64);
+    }
     pub fn voices(&self) -> usize {
         self.voices.len()
     }
@@ -384,9 +394,8 @@ impl Mixer {
     }
 }
 
-/// A device-clock continuation of audible OpenAL-style looping sources only.
-/// Clips share immutable samples. No ATS triggers, mic input or echo buffers
-/// are replayed and the simulation's deterministic cursors are never advanced.
+/// Continue audible sources at their current cursor on the device clock.
+/// Clips share immutable samples. No new triggers, mic input or echo replay.
 #[derive(Default)]
 pub(crate) struct LoopTail {
     voices: Vec<Voice>,
@@ -399,22 +408,27 @@ pub(crate) struct LoopTail {
 impl LoopTail {
     pub(crate) fn capture(&mut self, mixer: &Mixer, listener: Listener, volume: f32) {
         self.voices.clear();
-        self.voices.extend(
-            mixer
-                .voices
-                .iter()
-                .filter(|v| v.looping && v.gain > 0.)
-                .cloned(),
-        );
+        self.voices
+            .extend(mixer.voices.iter().filter(|v| v.gain > 0.).cloned());
         self.listener = listener;
         self.volume = volume;
         self.rate = mixer.rate;
-        // Cover the 750 ms shortfall at 1 FPS, then stop on a frozen host.
+        // Bound continuation when a host freezes.
         self.remaining = mixer.rate as usize;
     }
 
+    pub(crate) fn checkpoint(&self, into: &mut Vec<(VoiceId, f64)>) {
+        into.clear();
+        into.extend(self.voices.iter().map(|v| (v.id, v.cursor)));
+    }
+
     pub(crate) fn render(&mut self, out: &mut [[f32; 2]]) -> bool {
-        if self.voices.is_empty() || self.remaining == 0 {
+        if self.remaining == 0
+            || self
+                .voices
+                .iter()
+                .all(|v| !v.looping && v.cursor >= v.clip.samples().len() as f64)
+        {
             return false;
         }
         out.fill([0.; 2]);

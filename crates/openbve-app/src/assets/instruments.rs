@@ -21,8 +21,12 @@ use std::{
 pub struct Instruments {
     folder: PathBuf,
     face: Option<Face>,
+    strict: bool,
 }
 impl Instruments {
+    pub(crate) fn panel(&self) -> Option<&Panel> {
+        self.face.as_ref().map(|f| &f.panel)
+    }
     pub fn reset_clock(&mut self) {
         if let Some(face) = &mut self.face {
             face.time = None;
@@ -39,13 +43,16 @@ impl Instruments {
         folder: &Path,
         inputs: &Inputs<'_>,
         extent: [u32; 2],
+        transform: [f64; 3],
+        strict: bool,
     ) -> Result<bool> {
-        if self.folder != folder {
-            self.face = Face::load(&mut ui.pixels, folder, inputs)?;
+        if self.folder != folder || self.strict != strict {
+            self.strict = strict;
+            self.face = Face::load(&mut ui.pixels, folder, inputs, !strict)?;
             self.folder = folder.to_owned();
         }
         if let Some(face) = &mut self.face {
-            face.draw(ui, *inputs, extent);
+            face.draw(ui, *inputs, extent, transform);
             return Ok(face.gauges.iter().any(|g| {
                 g.spec.kind == Instrument::Timetable && (!g.day.is_empty() || !g.night.is_empty())
             }));
@@ -162,7 +169,12 @@ impl Images<'_> {
 }
 
 impl Face {
-    fn load(atlas: &mut Vec<u32>, folder: &Path, host: &Inputs<'_>) -> Result<Option<Self>> {
+    fn load(
+        atlas: &mut Vec<u32>,
+        folder: &Path,
+        host: &Inputs<'_>,
+        hacks: bool,
+    ) -> Result<Option<Self>> {
         let files = AssetVfs::new(folder)?;
         let has = |name| {
             files
@@ -170,10 +182,10 @@ impl Face {
                 .is_ok_and(|p| p.0.is_file())
         };
         let legacy = !has("panel2.cfg");
-        if has("panel.animated") || (legacy && !has("panel.cfg")) {
+        if legacy && !has("panel.cfg") {
             return Ok(None);
         }
-        let mut panel = cab::read_panel_cfg(folder, None)?;
+        let mut panel = cab::read_panel_cfg_with_hacks(folder, None, hacks)?;
         for warning in &panel.warnings {
             eprintln!("Panel {}: {warning}", folder.display());
         }
@@ -255,15 +267,21 @@ impl Face {
         }
         dt
     }
-    fn draw(&mut self, ui: &mut Ui, host: Inputs<'_>, extent: [u32; 2]) {
-        let scale = f64::from(extent[0].max(extent[1])) / self.panel.resolution;
+    fn draw(
+        &mut self,
+        ui: &mut Ui,
+        host: Inputs<'_>,
+        extent: [u32; 2],
+        [dx, dy, magnification]: [f64; 3],
+    ) {
+        let scale = magnification * f64::from(extent[0].max(extent[1])) / self.panel.resolution;
         let dt = self.advance(host);
         let [cx, cy] = self.panel.center;
         let [w, h] = extent.map(f64::from);
         let at = |x: f64, y: f64| {
             [
-                w * 0.5 + (x - cx) * scale,
-                h * 0.5 + (y + self.legacy_top - cy) * scale,
+                w * 0.5 + dx * h + (x - cx) * scale,
+                h * 0.5 + dy * h + (y + self.legacy_top - cy) * scale,
             ]
         };
         let coord = |n: f64| n.round().clamp(-1e7, 1e7) as i32;
@@ -501,7 +519,10 @@ mod tests {
             };
             host.night = light;
             ui.begin(size);
-            assert_eq!(gauges.draw(&mut ui, folder, &host, size)?, open);
+            assert_eq!(
+                gauges.draw(&mut ui, folder, &host, size, [0., 0., 1.], false)?,
+                open
+            );
             let mut words = ui.pixels.clone();
             words.extend(ui.batch.finish([0; 2], words.len() as u32, 0xff000000));
             words.push(0);
@@ -593,7 +614,7 @@ mod tests {
         )?;
         let mut ats = [0; 43];
         let mut pixels = Vec::new();
-        let mut face = Face::load(&mut pixels, path, &Inputs::default())?.context("panel")?;
+        let mut face = Face::load(&mut pixels, path, &Inputs::default(), true)?.context("panel")?;
         assert_eq!(pixels[0] >> 24, 0);
         for value in [0, 1, 2] {
             ats[42] = value;
@@ -612,7 +633,11 @@ mod tests {
             assert_eq!(pixels[strip[1].start as usize], 0xff0000ff);
         }
         std::fs::write(path.join("panel.animated"), "")?;
-        assert!(Face::load(&mut pixels, path, &Inputs::default())?.is_none());
+        // The overlay decides from the resident geometry. An unusable
+        // .animated file must not suppress working 2D gauges.
+        let fallback = Face::load(&mut pixels, path, &Inputs::default(), true)?
+            .context("missing panel2 fallback")?;
+        assert_eq!(fallback.gauges.len(), 2);
         Ok(())
     }
 }

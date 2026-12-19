@@ -19,7 +19,7 @@ use openbve_formats::script::{Damping, ScriptRandom};
 use openbve_formats::train::{CarIndex, Consist, TrainDat};
 use openbve_math::TrackDistance;
 pub use score::{BlackBoxEntry, ScoreEvent, ScoreKind, SessionScore, StopRecord};
-pub use service::{Doors, StationState};
+pub use service::{Doors, RequestResult, StationState};
 pub use world::*;
 
 pub const HZ: u32 = 120;
@@ -96,6 +96,10 @@ pub struct Train {
     station: StationState,
     boarding_departure: f64,
     next_station: usize,
+    station_rng: ScriptRandom,
+    request: Option<(usize, bool)>,
+    request_result: Option<RequestResult>,
+    slow_pass: Option<f64>,
 }
 
 impl Train {
@@ -151,6 +155,10 @@ impl Train {
             station: StationState::Approaching,
             boarding_departure: 0.,
             next_station: 0,
+            station_rng: ScriptRandom::seeded(0),
+            request: None,
+            request_result: None,
+            slow_pass: None,
         })
     }
 

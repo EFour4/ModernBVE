@@ -1,5 +1,5 @@
 //! TrainXmlParser.cs:62-102 and Formats.OpenBve/XML/XMLFile.cs:54-96.
-//! Train.dat and extensions.cfg supply the consist. Read its optional
+//! Train.dat supplies the base consist. Read its optional
 //! car models, driver's view, couplers and supervision in declaration order.
 use super::{CarIndex, Consist, SupervisionConfig, UncouplingBehaviour, warning};
 use crate::{FormatError, encoding::read_text, numeric::number, vfs::AssetVfs};
@@ -32,6 +32,33 @@ fn vector(text: &str) -> Option<[f64; 3]> {
     fields.next().is_none().then_some(result)
 }
 
+fn field<'a>(node: Node<'a, 'a>, key: &str) -> &'a str {
+    child(node, key)
+        .and_then(|n| n.text())
+        .unwrap_or_default()
+        .trim()
+}
+
+fn flag(text: &str) -> Option<bool> {
+    match text.to_ascii_lowercase().as_str() {
+        "true" | "1" => Some(true),
+        "false" | "0" => Some(false),
+        _ => None,
+    }
+}
+
+fn exterior(model: &mut super::Exterior, node: Node<'_, '_>, object: Option<std::path::PathBuf>) {
+    model.apply_reversal();
+    model.object = object;
+    model.reversed = flag(field(node, "Reversed")).unwrap_or_default();
+    for (axis, key) in model.axles.iter_mut().zip(["RearAxle", "FrontAxle"]) {
+        if let Some(n) = number(field(node, key)).filter(|n| n.is_finite()) {
+            *axis = n;
+        }
+    }
+    model.apply_reversal();
+}
+
 impl Consist {
     pub fn apply_train_xml(
         &mut self,
@@ -43,6 +70,22 @@ impl Consist {
         let train = child(doc.root_element(), "Train")
             .ok_or_else(|| FormatError::parse(path, 1, 1, "missing Train element"))?;
         let vfs = AssetVfs::new(path.parent().unwrap_or(Path::new(".")))?;
+        let plugin = field(train, "Plugin");
+        if !plugin.is_empty() {
+            let file = vfs.file(Path::new("."), plugin)?.0;
+            if file.is_file() {
+                self.plugin = Some(file);
+            } else {
+                self.warnings
+                    .push(warning(path, 1, format!("missing train plugin {plugin}")));
+            }
+        }
+        if let Some(body) = child(train, "DriverBody") {
+            self.driver_view.shoulder_height =
+                number(field(body, "ShoulderHeight")).filter(|v| v.is_finite());
+            self.driver_view.head_height =
+                number(field(body, "HeadHeight")).filter(|v| v.is_finite());
+        }
         let mut device = None;
         let mut count = 0usize;
         for block in train.children().filter(Node::is_element) {
@@ -86,11 +129,27 @@ impl Consist {
             } else {
                 continue;
             };
-            let value = |name| {
-                child(node, name)
-                    .and_then(|v| v.text())
-                    .unwrap_or_default()
-                    .trim()
+            let value = |name| field(node, name);
+            let mut asset = |source: Node<'_, '_>, key| {
+                let name = field(source, key);
+                if name.is_empty() {
+                    return None;
+                }
+                let base = declaration.parent().unwrap_or(Path::new("."));
+                match vfs.file(base, name) {
+                    Ok(file) if file.0.is_file() => Some(file.0),
+                    _ => {
+                        self.warnings.push(warning(
+                            path,
+                            line,
+                            format!(
+                                "car {count} {key}: unavailable asset {name} in {}",
+                                declaration.display()
+                            ),
+                        ));
+                        None
+                    }
+                }
             };
             if car {
                 let Some(model) = self.cars.get_mut(count - 1) else {
@@ -98,74 +157,67 @@ impl Consist {
                         .push(warning(path, line, "unexpected extra car"));
                     continue;
                 };
-                // TrainXmlParser.CarNode.cs uses the containing XML directory,
-                // including for a <Car> that is itself a file reference.
-                let mut asset = |key| {
-                    let name = value(key);
-                    if name.is_empty() {
-                        return None;
-                    }
-                    let base = declaration.parent().unwrap_or(Path::new("."));
-                    match vfs.file(base, name) {
-                        Ok(file) if file.0.is_file() => Some(file.0),
-                        _ => {
-                            self.warnings.push(warning(
-                                path,
-                                line,
-                                format!(
-                                    "car {count} {key}: unavailable asset {name} in {}",
-                                    declaration.display()
-                                ),
-                            ));
-                            None
-                        }
-                    }
-                };
                 if let Some(length) = number(value("Length")).filter(|n| *n > 0.) {
                     model.length = length;
                     model.beacon_receiver = 0.5 * length;
                 }
-                if let Some(object) = asset("Object") {
-                    // Undo any reversal inherited from extensions.cfg before
-                    // applying the replacement's own axle order and reversal.
-                    model.body.apply_reversal();
-                    model.body.object = Some(object);
-                    model.body.reversed = matches!(
-                        value("Reversed").to_ascii_lowercase().as_str(),
-                        "true" | "1"
-                    );
-                    if let (Some(rear), Some(front)) =
-                        (number(value("RearAxle")), number(value("FrontAxle")))
-                        && rear < front
-                    {
-                        model.body.axles = [rear, front];
-                    }
-                    model.body.apply_reversal();
+                if let Some(mass) = number(value("Mass")).filter(|v| v.is_finite() && *v > 0.) {
+                    model.mass = mass;
                 }
+                model.motor = child(node, "DieselEngine").is_some()
+                    || child(node, "ElectricEngine").is_some()
+                    || flag(value("MotorCar")).unwrap_or_default();
+                model.visible_from_interior =
+                    flag(value("VisibleFromInterior")).unwrap_or(model.visible_from_interior);
+                model.loading_sway = flag(value("LoadingSway")).unwrap_or(model.loading_sway);
+                exterior(&mut model.body, node, asset(node, "Object"));
+                for (name, model) in [
+                    ("FrontBogie", &mut model.front_bogie),
+                    ("RearBogie", &mut model.rear_bogie),
+                ] {
+                    if let Some(bogie) = child(node, name) {
+                        exterior(model, bogie, asset(bogie, "Object"));
+                    }
+                }
+                let mut view = super::DriverView {
+                    shoulder_height: self.driver_view.shoulder_height,
+                    head_height: self.driver_view.head_height,
+                    ..Default::default()
+                };
+                if let Some(bounds) = child(node, "CameraRestriction") {
+                    view.limits = [["Left", "Right"], ["Down", "Up"], ["Backwards", "Forwards"]]
+                        .map(|axis| {
+                            axis.map(|key| number(field(bounds, key)).filter(|v| v.is_finite()))
+                        });
+                }
+
+                view.position =
+                    vector(value("DriverPosition")).map(|[x, y, z]| [x, y, z + model.length * 0.5]);
+                if let Some(file) = asset(node, "InteriorView") {
+                    if file.extension().is_some_and(|ext| {
+                        ext.eq_ignore_ascii_case("animated") || ext.eq_ignore_ascii_case("xml")
+                    }) {
+                        view.animated = Some(file);
+                        view.direction = vector(value("InteriorDirection"))
+                            .unwrap_or_default()
+                            .map(f64::to_radians);
+                    } else {
+                        self.warnings.push(warning(
+                            path,
+                            line,
+                            format!(
+                                "unsupported InteriorView {}, using default panel",
+                                file.display()
+                            ),
+                        ));
+                    }
+                }
+
                 if count - 1 == driver.0 {
                     device = SupervisionConfig::parse(node);
-                    self.driver_view.position = vector(value("DriverPosition"))
-                        .map(|[x, y, z]| [x, y, z + model.length * 0.5]);
-                    if let Some(file) = asset("InteriorView") {
-                        if file
-                            .extension()
-                            .is_some_and(|ext| ext.eq_ignore_ascii_case("animated"))
-                        {
-                            self.driver_view.animated = Some(file);
-                            self.driver_view.direction = vector(value("InteriorDirection"))
-                                .unwrap_or_default()
-                                .map(f64::to_radians);
-                        } else {
-                            self.warnings.push(warning(
-                                path,
-                                line,
-                                format!(
-                                    "unsupported InteriorView {}, using default panel",
-                                    file.display()
-                                ),
-                            ));
-                        }
-                    }
+                    self.driver_view = view;
+                } else if view.animated.is_some() {
+                    model.interior = Some(view);
                 }
                 continue;
             }
@@ -175,6 +227,7 @@ impl Consist {
                 continue;
             };
             let coupler = &mut self.cars[index].coupler;
+            coupler.object = asset(node, "Object");
             let min = number(value("Minimum")).unwrap_or(0.);
             let max = number(value("Maximum")).unwrap_or(0.);
             if max < min {

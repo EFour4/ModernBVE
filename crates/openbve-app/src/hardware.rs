@@ -57,6 +57,43 @@ pub fn restrict(mut hw: Hw, backend: Backend) -> Hw {
     }
     hw
 }
+/// Coverage lanes rerun the compute rasterizer, including transparent bins.
+/// Keep native pixel resolution and texture filtering on smaller boards.
+pub fn coverage(h: Hw, requested: u32, classic: bool) -> u32 {
+    if classic {
+        return 1;
+    }
+    if requested > 1
+        && [h.local_budget, h.dedicated]
+            .into_iter()
+            .any(|n| n > 0 && n <= 8 << 30)
+    {
+        debug::log(
+            debug::Level::Warn,
+            "render",
+            format!(
+                "Coverage {requested}x -> 1x for adapter budget {} MiB. Native texture filtering retained.",
+                h.local_budget >> 20
+            ),
+        );
+        return 1;
+    }
+    requested
+}
+
+#[test]
+fn coverage_is_bounded_without_changing_saved_settings() {
+    let mut h = Hw {
+        dedicated: 8 << 30,
+        ..Hw::default()
+    };
+    assert_eq!(coverage(h, 8, false), 1);
+    h.dedicated = 16 << 30;
+    h.local_budget = 14 << 30;
+    assert_eq!(coverage(h, 8, false), 8);
+    assert_eq!(coverage(h, 8, true), 1);
+}
+
 pub fn sanitize(c: &mut Config, h: Hw) -> anyhow::Result<()> {
     let original = c.clone();
     let mut change = |key: &str, value: &str| -> anyhow::Result<()> {

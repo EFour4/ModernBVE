@@ -86,6 +86,10 @@ impl World<'_> {
             station: StationState::Approaching,
             boarding_departure: 0.,
             next_station: train.next_station,
+            station_rng: train.station_rng.clone(),
+            request: None,
+            request_result: None,
+            slow_pass: None,
         };
         train.rebase(old_driver.checked_sub(first));
         other.rebase(None);

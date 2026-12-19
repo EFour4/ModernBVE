@@ -7,7 +7,7 @@ use openbve_formats::route::Point;
 use openbve_formats::train::CarIndex;
 use openbve_math::{Orientation64, Radians64, TrackDistance, rotate};
 use openbve_render::Pose;
-use openbve_sim::DriverMotion;
+use openbve_sim::{DriverMotion, Train};
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct Motion {
@@ -19,6 +19,48 @@ pub(crate) struct Motion {
 }
 
 impl Motion {
+    // At the one-metre panel plane, camera translation and the tangent
+    // of the head angle are additive (Camera.PerformRestrictionTest).
+    fn projection(self, zoom: f64) -> [f64; 3] {
+        let half = 22.5f64.to_radians();
+        let scale = half.tan() / ((half / zoom).tan() * (1. - self.translation.z).max(0.01));
+        let focal = scale / (2. * half.tan());
+        [
+            -(self.translation.x + self.yaw.tan()) * focal,
+            (self.translation.y - self.pitch.tan()) * focal,
+            scale,
+        ]
+    }
+
+    fn restrict_panel(&mut self, panel: &openbve_formats::cab::Panel, aspect: f64, zoom: f64) {
+        if aspect <= 0. {
+            return;
+        }
+        let half = 22.5f64.to_radians();
+        let width = panel.world_width(aspect, 2. * (aspect * half.tan()).atan(), 2. * half);
+        let [low, high] = panel.camera_bounds(width);
+        let tangent = (half / zoom).tan() * 1.0025;
+        let depth = ((high[0] - low[0]) / aspect).min(high[1] - low[1]) / (2. * tangent);
+        // A legacy panel may omit its bounds. Always allow the authored
+        // neutral view and never let the eye cross the panel plane.
+        self.translation.z = self.translation.z.clamp((1. - depth).min(0.), 0.99);
+        let half_height = tangent * (1. - self.translation.z);
+        for (i, (angle, span)) in [
+            (&mut self.yaw, aspect * half_height),
+            (&mut self.pitch, half_height),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let min = (low[i] + span).min(0.);
+            let max = (high[i] - span).max(0.);
+            self.translation[i] = self.translation[i].clamp(min, max);
+            let sign = if i == 0 { 1. } else { -1. };
+            let range = [min, max].map(|v| (v - self.translation[i]).atan());
+            *angle = sign * (sign * *angle).clamp(range[0], range[1]);
+        }
+    }
+
     fn from_point(point: &Point) -> Self {
         let pose = &point.pose;
         Self {
@@ -47,9 +89,14 @@ impl Motion {
 // OpenBVE/Game/World.cs:269-324. Rotation around a point below the
 // shoulders, then head yaw/pitch/roll. Local +pitch looks down and +roll
 // tilts left, opposite to the corresponding OpenBVE alignment values.
-fn seated_pose(pose: &mut Pose, view: Motion, body: DriverMotion) {
-    const SHOULDER: f64 = 0.6;
-    const HEAD: f64 = 0.1;
+fn seated_pose(
+    pose: &mut Pose,
+    view: Motion,
+    body: DriverMotion,
+    driver: Option<&openbve_formats::train::DriverView>,
+) {
+    let shoulder = driver.and_then(|d| d.shoulder_height).unwrap_or(0.6);
+    let head = driver.and_then(|d| d.head_height).unwrap_or(0.1);
     let pitch = |pose: &mut Pose, radians: f64, radius: f64| {
         let f = &mut pose.orientation;
         let (sin, cos) = radians.sin_cos();
@@ -64,15 +111,15 @@ fn seated_pose(pose: &mut Pose, view: Motion, body: DriverMotion) {
         f.up = rotate(f.up, f.direction, Radians64(radians));
         f.side = rotate(f.side, f.direction, Radians64(radians));
     };
-    pitch(pose, -body.pitch, SHOULDER);
-    roll(pose, -body.roll, SHOULDER);
+    pitch(pose, -body.pitch, shoulder);
+    roll(pose, -body.roll, shoulder);
     let f = &mut pose.orientation;
     let (sin, cos) = view.yaw.sin_cos();
-    pose.position.0 += (f.side * sin + f.direction * (cos - 1.)) * HEAD;
+    pose.position.0 += (f.side * sin + f.direction * (cos - 1.)) * head;
     f.direction = rotate(f.direction, f.up, Radians64(view.yaw));
     f.side = rotate(f.side, f.up, Radians64(view.yaw));
-    pitch(pose, view.pitch + 0.2 * body.pitch, HEAD);
-    roll(pose, view.roll - 0.2 * body.roll, HEAD);
+    pitch(pose, view.pitch + 0.2 * body.pitch, head);
+    roll(pose, view.roll - 0.2 * body.roll, head);
 }
 
 // OpenBVE/Game/World.cs:343-360. Rotate the final view in the
@@ -251,6 +298,23 @@ impl Engine<'_> {
         self.rig.zoom = zoom;
     }
 
+    fn interior_for(&self, train: &Train) -> Option<&openbve_formats::train::DriverView> {
+        let car = train.cars().get(self.car)?;
+        self.display.interior(car.source_index().0)
+    }
+
+    pub(super) fn cab_car(&self, train: &Train) -> usize {
+        if self.interior_for(train).is_some() {
+            self.car
+        } else {
+            train.specification().cab.car.0
+        }
+    }
+
+    pub(super) fn panel_transform(&self) -> [f64; 3] {
+        self.rig.saved[Camera::Cab as usize].projection(self.rig.zoom)
+    }
+
     pub fn camera_motion(&mut self, motion: Motion, mouse: [f64; 2], dt: f64) -> Result<()> {
         self.rig.interactive = true;
         if self.ui.paused() {
@@ -258,14 +322,29 @@ impl Engine<'_> {
             return Ok(());
         }
         let interior = self.camera == Camera::Cab;
+        let panel = if interior
+            && self.restricted
+            && !self.display.has_animated_cab()
+            && self.interior_for(self.train()?).is_none()
+        {
+            self.display.panel()
+        } else {
+            None
+        };
         let dat = self.train()?.specification();
         let half = dat.car.width.abs() * 0.5;
         let cab_x = dat.cab.position.x;
+        let limits = self
+            .interior_for(self.train()?)
+            .or_else(|| self.display.driver_view())
+            .map(|d| d.limits)
+            .unwrap_or_default();
+        let end = self.world.track_end();
         let angular = if interior { 5. } else { 10. };
         let linear = if interior { 5. } else { 50. };
         let vel = &mut self.rig.velocity;
         let pos = &mut self.rig.saved[self.camera as usize];
-        for i in 0..3 {
+        for (i, [min, max]) in limits.into_iter().enumerate() {
             let d = adjust(
                 motion.translation[i].clamp(-1., 1.) * linear,
                 &mut vel.translation[i],
@@ -273,10 +352,23 @@ impl Engine<'_> {
             );
             if i == 2 && self.camera == Camera::Track {
                 self.anchor += d;
+                if d > 0.
+                    && let Some(limit) = end
+                {
+                    self.anchor = self.anchor.min(limit);
+                }
             } else {
                 pos.translation[i] += d;
-                if i == 0 && interior && self.restricted && d != 0. {
-                    pos.translation.x = (pos.translation.x + cab_x).clamp(-half, half) - cab_x;
+                if interior && self.restricted && d != 0. {
+                    let lo = min.unwrap_or(if i == 0 {
+                        -half - cab_x
+                    } else {
+                        f64::NEG_INFINITY
+                    });
+                    let hi = max.unwrap_or(if i == 0 { half - cab_x } else { f64::INFINITY });
+                    if lo <= hi {
+                        pos.translation[i] = pos.translation[i].clamp(lo, hi);
+                    }
                 }
             }
         }
@@ -291,6 +383,10 @@ impl Engine<'_> {
         }
         let zoom = adjust(motion.zoom.clamp(-1., 1.) * 2., &mut vel.zoom, dt);
         self.rig.magnify(zoom.exp());
+        if let Some(panel) = panel {
+            let aspect = f64::from(self.extent[0]) / f64::from(self.extent[1].max(1));
+            self.rig.saved[Camera::Cab as usize].restrict_panel(panel, aspect, self.rig.zoom);
+        }
         if let Some((_, timer)) = &mut self.rig.transition {
             *timer += dt / self.transition_seconds;
             if *timer >= 1. {
@@ -313,7 +409,7 @@ impl Engine<'_> {
         let cab_car = self.car == 0 || self.car == dat.cab.car.0;
         let transition = match action {
             Action::Camera(Camera::Cab) if self.camera == Camera::Exterior => {
-                cab_car && self.ease_interior
+                cab_car && self.ease_interior && self.display.has_animated_cab()
             }
             Action::Camera(Camera::Exterior) if self.camera == Camera::Cab => {
                 cab_car && self.ease_exterior
@@ -341,6 +437,9 @@ impl Engine<'_> {
                 };
             }
             Action::Camera(mode) => {
+                if mode == Camera::Cab {
+                    self.car = self.cab_car(train);
+                }
                 self.lookahead =
                     mode == Camera::Cab && self.camera == Camera::Cab && !self.lookahead;
                 self.camera = mode;
@@ -452,7 +551,22 @@ impl Engine<'_> {
         alpha: f64,
         mode: Camera,
     ) -> Result<(Pose, f64)> {
-        let mut pose = crate::scene::eye(&self.world, train, mode, self.car, self.anchor, alpha)?;
+        let interior = self.interior_for(train);
+        let mut pose = if mode == Camera::Cab
+            && let Some(view) = interior
+        {
+            let state = train
+                .render(CarIndex(self.car), alpha)
+                .context("missing interior car")?;
+            let axles = train.cars()[self.car].axle_offsets();
+            let mut base = crate::scene::car_pose(&self.world, state, axles, true, true)?;
+            let seat = DVec3::from_array(view.position.unwrap_or_default())
+                + DVec3::Z * (axles[0] + axles[1]) * 0.5;
+            base.position.0 += base.orientation.transform_vector(seat);
+            base
+        } else {
+            crate::scene::eye(&self.world, train, mode, self.car, self.anchor, alpha)?
+        };
         let mut view = self.rig.saved[mode as usize];
         if self.lookahead && mode == Camera::Cab {
             let cab = train.specification().cab;
@@ -506,7 +620,8 @@ impl Engine<'_> {
                 zoom = fly_zoom(direction.length());
             }
         } else {
-            if mode == Camera::Cab && self.display.has_animated_cab() {
+            if mode == Camera::Cab && (interior.is_some() || self.display.has_animated_cab()) {
+                let driver = interior.or_else(|| self.display.driver_view());
                 seated_pose(
                     &mut pose,
                     view,
@@ -515,8 +630,9 @@ impl Engine<'_> {
                     } else {
                         DriverMotion::default()
                     },
+                    driver,
                 );
-                interior_direction(&mut pose, self.display.cab_direction());
+                interior_direction(&mut pose, driver.map_or([0.; 3], |v| v.direction));
             } else {
                 let local =
                     glam::DQuat::from_euler(glam::EulerRot::YXZ, view.yaw, view.pitch, view.roll);
@@ -548,6 +664,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn projected_panel_stays_on_screen_during_camera_motion() {
+        let p = openbve_formats::cab::parse_panel2(
+            "[This]\nResolution=1024\nLeft=0\nRight=1024\nTop=0\nBottom=1024\nCenter=512,512",
+        );
+        let mut motion = Motion {
+            translation: DVec3::new(3., -3., -5.),
+            yaw: 2.,
+            pitch: -2.,
+            ..Default::default()
+        };
+        motion.restrict_panel(&p, 16. / 9., 1.);
+        assert_eq!(motion.translation.z, 0.);
+        let [dx, dy, scale] = motion.projection(1.);
+        assert_eq!(scale, 1.);
+        assert!(dx.abs() < 0.0001 && dy.abs() < 0.39);
+    }
+
+    #[test]
     fn xml_interior_direction_rotates_in_place_in_the_drivers_frame() {
         let mut pose = Pose {
             position: openbve_math::WorldPos64(DVec3::new(1., 2., 4500.)),
@@ -577,6 +711,7 @@ mod tests {
                 pitch: 0.1,
                 roll: 0.,
             },
+            None,
         );
         assert!((p.orientation.direction.y - 0.08_f64.sin()).abs() < 1e-12);
         assert!(p.position.0.z < -0.05 && p.position.0.y < 0.);
@@ -588,6 +723,7 @@ mod tests {
                 pitch: 0.,
                 roll: 0.1,
             },
+            None,
         );
         assert!((p.orientation.up.x - 0.12_f64.sin()).abs() < 1e-12);
         assert!(p.position.0.x > 0.06 && p.position.0.y < 0.);
@@ -599,6 +735,7 @@ mod tests {
                 ..Default::default()
             },
             DriverMotion::default(),
+            None,
         );
         assert!((p.position.0 - DVec3::new(0.1, 0., -0.1)).length() < 1e-12);
     }

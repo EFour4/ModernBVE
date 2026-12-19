@@ -38,7 +38,15 @@ fn offset(mut pose: Pose, local: DVec3) -> Pose {
 // CarBase.UpdateTopplingCantAndSpring and UpdateObjects. Sample displacement
 // before rolling the entire chord once, about the lower rail. The car and
 // driver's anchor share this frame even when the axle overhangs differ.
-fn car_pose(
+fn remember(previous: &mut Vec<Pose>, index: usize, pose: Pose, reset: bool) -> Pose {
+    if previous.len() <= index {
+        previous.resize(index + 1, pose);
+    }
+    let old = std::mem::replace(&mut previous[index], pose);
+    if reset { pose } else { old }
+}
+
+pub(crate) fn car_pose(
     world: &World<'_>,
     state: RenderState,
     axles: [f64; 2],
@@ -192,7 +200,7 @@ pub struct Models {
     ground: Meshlet,
     platform: Meshlet,
     body: Meshlet,
-    windows: Meshlet,
+    underframe: Meshlet,
     marker: Meshlet,
     signal: Meshlet,
 }
@@ -206,8 +214,10 @@ impl Models {
             rail: block(0.09, 0.15, 10.04)?,
             ground: block(120., 0.1, 10.5)?,
             platform: block(4., 1.2, 45.)?,
-            body: block(car.width, car.height, car.length)?,
-            windows: block(car.width + 0.02, 1., car.length + 0.02)?,
+            // Train.OpenBve/Plugin.cs scales Compatibility/exterior.csv
+            // to the car dimensions when a train supplies no usable body.
+            body: block(car.width, 0.7 * car.height, car.length)?,
+            underframe: block(0.8 * car.width, 0.3 * car.height, 0.9 * car.length)?,
             marker: block(0.18, 3., 0.18)?,
             signal: block(0.6, 0.6, 0.25)?,
         })
@@ -228,6 +238,8 @@ pub struct Viewpoint<'a> {
     pub alpha: f64,
     pub timetable: bool,
     pub wiper_speed: u8,
+    pub cab_car: usize,
+    pub panel_transform: [f64; 3],
 }
 // A low-memory adapter can only fit one section. Keep its matching
 // camera until the replacement textures, meshes and BLAS are all ready.
@@ -249,7 +261,9 @@ pub trait Display {
         None
     }
     fn has_animated_cab(&self) -> bool;
-    fn cab_direction(&self) -> [f64; 3];
+    fn panel(&self) -> Option<&openbve_formats::cab::Panel>;
+    fn driver_view(&self) -> Option<&openbve_formats::train::DriverView>;
+    fn interior(&self, source: usize) -> Option<&openbve_formats::train::DriverView>;
     fn prepare_view(
         &mut self,
         t: &Train,
@@ -338,11 +352,23 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
     fn speakers(&self) -> Option<&std::sync::Arc<[crate::sound::world::Placement]>> {
         self.resident.as_ref().map(|r| &r.assets.speakers)
     }
-    fn cab_direction(&self) -> [f64; 3] {
+    fn panel(&self) -> Option<&openbve_formats::cab::Panel> {
+        self.overlay.instruments.panel()
+    }
+    fn driver_view(&self) -> Option<&openbve_formats::train::DriverView> {
+        self.sources.consist.as_ref().map(|c| &c.driver_view)
+    }
+    fn interior(&self, source: usize) -> Option<&openbve_formats::train::DriverView> {
+        if !self.resident.as_ref()?.assets.interior_loaded(source) {
+            return None;
+        }
         self.sources
             .consist
+            .as_ref()?
+            .cars
+            .get(source)?
+            .interior
             .as_ref()
-            .map_or([0.; 3], |c| c.driver_view.direction)
     }
     fn has_animated_cab(&self) -> bool {
         self.resident
@@ -569,7 +595,19 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             Output::Window { dpi, .. } => *dpi,
             _ => 1.,
         };
-        let settings = self.inspector.begin(camera, self.extent, dpi, temporal);
+        let mut settings = self.inspector.begin(camera, self.extent, dpi, temporal);
+        // LibRender2/MotionBlur/MotionBlur.cs blends the preceding screen
+        // at fixed screen coordinates, separately from TAA reprojection.
+        if let Output::Window {
+            fps: Some(rate), ..
+        } = &output
+            && view.track_anchor.is_none()
+        {
+            let scale = self.inspector.blur_strength * rate * t.speed().abs().sqrt();
+            if scale > 0.001 {
+                settings.motion_blur = (-1. / scale).exp() as f32;
+            }
+        }
         self.renderer.set_diagnostics(settings);
         let sun = inputs
             .light
@@ -686,7 +724,15 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 continue;
             }
             for i in 0..t.cars().len() {
-                if interior && (i != t.specification().cab.car.0 || !t.has_driver_cab()) {
+                let source = t.cars()[i].source_index().0;
+                let definition = self
+                    .sources
+                    .consist
+                    .as_ref()
+                    .and_then(|c| c.cars.get(source));
+                let visible = definition.is_some_and(|car| car.visible_from_interior);
+                let cab = interior && i == view.cab_car && t.has_driver_cab();
+                if interior && !cab && !visible {
                     continue;
                 }
                 let state = t
@@ -702,27 +748,20 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                     interior,
                     true,
                 )?;
-                let source = t.cars()[i].source_index().0;
-                let prev = if fresh_section {
-                    base
-                } else {
-                    self.previous.get(source).copied().unwrap_or(base)
-                };
-                if let Some(old) = self.previous.get_mut(source) {
-                    *old = base;
-                } else {
-                    self.previous.resize(source + 1, base);
-                }
-                if interior {
+                let prev = remember(&mut self.previous, source, base, fresh_section || !player);
+                if cab {
                     let ctx = inputs.car(r, state.position.0 + t.cars()[i].axle_offsets()[1], base);
                     panel_inputs = ctx;
-                    cars.extend(resident.assets.cab(
+                    cars.extend(resident.assets.interior(
+                        source,
                         &ctx,
                         base,
                         prev,
                         matches!(output, Output::Capture).then_some(&mut self.cab_draws),
                     )?);
-                    continue;
+                    if !visible {
+                        continue;
+                    }
                 }
                 let moving = |y| Placement::Moving {
                     current: offset(base, DVec3::Y * y),
@@ -733,9 +772,58 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 car_inputs.snapshot = fresh_section;
                 if let Some(parts) = resident.assets.car(source, base, prev, &car_inputs)? {
                     cars.extend(parts);
-                } else if resident.single_view != Some(false) {
-                    add(&m.body, moving(car.height * 0.5), [222, 229, 238, 255]);
-                    add(&m.windows, moving(car.height * 0.66), [28, 74, 104, 255]);
+                } else if !interior && resident.single_view != Some(false) {
+                    add(&m.underframe, moving(car.height * 0.15), [64, 64, 64, 255]);
+                    add(&m.body, moving(car.height * 0.65), [192, 192, 192, 255]);
+                }
+                if let (Some(model), Some(consist)) = (definition, self.sources.consist.as_ref()) {
+                    let first = consist.cars.len() + 3 * source;
+                    for (j, bogie) in [&model.front_bogie, &model.rear_bogie]
+                        .into_iter()
+                        .enumerate()
+                    {
+                        if bogie.object.is_none() {
+                            continue;
+                        }
+                        let mut truck = state;
+                        truck.position.0 += model.body.axles[1 - j];
+                        let pose = car_pose(view.world, truck, bogie.axles, false, true)?;
+                        let slot = first + j;
+                        let old =
+                            remember(&mut self.previous, slot, pose, fresh_section || !player);
+                        if let Some(parts) = resident.assets.car(slot, pose, old, &car_inputs)? {
+                            cars.extend(parts);
+                        }
+                    }
+                    if model.coupler.object.is_some()
+                        && let Some(next) = t.render(CarIndex(i + 1), view.alpha)
+                    {
+                        // Coupler.cs:56-74 uses the two inner axles.
+                        let front = state.position.0 + model.body.axles[0];
+                        let rear = next.position.0 + t.cars()[i + 1].axle_offsets()[1];
+                        let center = (front + rear) * 0.5;
+                        let pose = car_pose(
+                            view.world,
+                            RenderState {
+                                position: TrackDistance(center),
+                                ..state
+                            },
+                            [rear - center, front - center],
+                            false,
+                            true,
+                        )?;
+                        let old = remember(
+                            &mut self.previous,
+                            first + 2,
+                            pose,
+                            fresh_section || !player,
+                        );
+                        if let Some(parts) =
+                            resident.assets.car(first + 2, pose, old, &car_inputs)?
+                        {
+                            cars.extend(parts);
+                        }
+                    }
                 }
             }
             if !player {
@@ -788,6 +876,8 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 "invalid window extent"
             );
             let ui = self.overlay.draw(crate::overlay::FrameUi {
+                animated_cab: resident.assets.has_animated_cab()
+                    || view.cab_car != t.specification().cab.car.0,
                 capture: matches!(&output, Output::Capture | Output::Composited),
                 dpi,
                 report: &resident.assets.report,

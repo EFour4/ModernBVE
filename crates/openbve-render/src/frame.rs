@@ -157,6 +157,7 @@ pub struct Diagnostics {
     pub anisotropy: u8,
     pub native_anisotropy: u8,
     pub mip_bias: f32,
+    pub motion_blur: f32,
     pub force_mip0: bool,
     pub disable_taa: bool,
     pub capsule_fit: bool,
@@ -695,7 +696,7 @@ impl<D: Device> Renderer<D> {
         let mut data = job.input_words;
         let mut words = layout.words;
         let base = data.len();
-        const FRAME_WORDS: u32 = 84;
+        const FRAME_WORDS: u32 = 85;
         // Reserve the common case in one growth. Visibility produces a
         // tightly sized header, then draw records, two transforms per draw
         // and lighting data would otherwise repeatedly copy that header.
@@ -908,6 +909,9 @@ impl<D: Device> Renderer<D> {
             None
         };
         data[base + 56] = diagnostic_color.unwrap_or_default();
+        if history.is_some() && debug.aov == Aov::Final {
+            data[base + 84] = debug.motion_blur.clamp(0., 1.).to_bits();
+        }
         let raw = allocate(&mut words, n)?;
         let motion = allocate(&mut words, n * 2)?;
         let nearest = allocate(&mut words, n)?;

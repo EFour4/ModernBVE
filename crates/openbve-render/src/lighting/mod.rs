@@ -163,6 +163,7 @@ impl<D: AccelerationDevice> LitRenderer<D> {
         let mut previous = self.base.diagnostics;
         previous.pick = settings.pick;
         previous.capture = settings.capture;
+        previous.motion_blur = settings.motion_blur;
         if previous != settings {
             self.base.invalidate_history();
         }
@@ -494,8 +495,9 @@ impl<D: Device> LightingPlan<'_, D> {
                 if (*words - data[base + 16]) as usize != data.len() - input {
                     return Err(Invalid("non-contiguous lighting upload"));
                 }
-                // The CPU upload clears frame word 80, the GPU strip counter.
-                if self.resolution >= 1024 && self.shadows.strength > 0. {
+                // Even a 512 map can leave one lane painting 262144 texels
+                // for a roof. Word 79 advertises the queue. CPU clears 80.
+                if self.resolution >= 512 && self.shadows.strength > 0. {
                     data[base + 79] = allocate(words, 4 * 262144)?;
                 }
                 header[7] = allocate(
@@ -575,7 +577,7 @@ impl<D: Device> LightingPlan<'_, D> {
                         buffer,
                         [draws.min(65535), count, draws.div_ceil(65535)],
                     )?;
-                    if self.resolution >= 1024 {
+                    if self.resolution >= 512 {
                         encoder.dispatch(wide, buffer, [4096, 1, 1])?;
                     }
                 }

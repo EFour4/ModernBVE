@@ -1,5 +1,41 @@
 # ModernBVE runtime audit against OpenBVE 1.14.1.4
 
+## Verification after the fixes
+
+**28 of 28 checks passed, including all 20 previous failures.** The 25 parser and simulation checks now run with `cargo test --workspace`. The three DX12 comparisons still require the executable and the [view probe](../scripts/probe-train-views.py). The expectations come from the C# source. The image comparisons use the same ModernBVE executable for both inputs.
+
+- Direct `panel.animated`, `panel.xml` and `panel.animated.xml` includes rendered the same blue console (PNG hash prefix `fcc4a8b0f400ce39`). The empty cab control differed. Valid `train.xml` with and without `extensions.cfg` matched (`e6f42eb442d4d618`). The extensions-only control differed.
+- XML now supplies independent axles, motor assignment, mass, visibility, loading sway, bogies, couplers, cab and plugin paths. The renderer draws the consist parts and supports secondary interiors, 3D limits, projected 2D limits and fallback panels. Missing bodies use the compatibility shape and still generate a warning.
+- The sound loader gives valid `sound.xml` mappings priority. Windows playback continues loops and active single plays through gaps up to one second and reconciles playback cursors. The desktop clock can catch up a second of ticks per frame.
+- Scheduled jumps, change of ends, plain track ends, request stops, door retries and automatic terminal departure now have runtime handling. Route startup and jump modes feed train protection. The desktop also applies initial view, display units, kiosk timeout and motion blur. Pixel inspection records which images actually went through BC7.
+- **Correction to the original sound range finding.** `OpenBVE/Audio/Sounds.Update.cs:321,383` passes `false` for linear microphone attenuation in the inverse-distance path. The range factor applies in the linear branch. Applying that factor to ordinary motor playback would change the reference behavior.
+
+### Lo Wu performance with ray tracing off
+
+The low shadow preset left a single GPU lane scanning up to 512 × 512 texels for one large projected triangle. The renderer now divides that work into strips at 512 as well as larger shadow resolutions. Separately, repeated compute coverage passes were expensive at 8×. A known local memory budget or dedicated capacity of 8 GiB or less now limits compute coverage to 1×. This can reduce edge smoothing. It preserves the saved setting, output size and texture filtering.
+
+DX12 Enhanced on an **RTX 5070 Ti**, driver 32.0.16.2140, using `--simulate-hw-profile rtx3070_8g`. This selects the 8 GiB policy only. Both builds used EAL2024 southbound with JR 225-100 at 72 km/h from 4543 to 4610 m, with RT and plugins off. The baseline is `6f1b1b9`, after Beta 4. The tester used Beta 3.
+
+| Output / view distance / shadow map | Coverage before → after | Average FPS | 1% low FPS | Worst interval (ms) | GPU lighting (ms) |
+|---|---|---:|---:|---:|---:|
+| 2560 × 1440 / 1500 m / 512 | 1× → 1× | 25.37 → 116.68 | 14.30 → 107.42 | 69.94 → 9.46 | 33.80 → 1.89 |
+| 1920 × 1080 / 1500 m / 512 | 8× → 1× | 10.06 → 116.50 | 8.23 → 108.14 | 121.48 → 9.45 | 32.14 → 1.15 |
+| 1920 × 1080 / 800 m / 1024 | 1× → 1× | 116.49 → 116.45 | 102.96 → 108.00 | 10.72 → 9.37 | 1.41 → 1.43 |
+
+For the first two rows, use an isolated `Settings/options.cfg` with `[quality]`, `Graphics Mode = Enhanced`, `viewingDistance = 1500`, `anisotropicFilteringLevel = 16` and `antiAliasingLevel = 0` or `8` respectively. Check the effective shadow size and sample count in the log. Repeat on both builds with the same assets.
+
+```powershell
+& $exe "/route=$route" "/train=$train" --backend dx12 --rt off --no-plugins --simulate-hw-profile rtx3070_8g --start-position 4543 --capture-size 2560 1440 --profile-log $csv --profile-run 4610 72
+```
+
+FPS uses the reciprocal of mean frame interval. The 1% low uses the slowest 1% of intervals rounded up. GPU means omit missing or zero timestamp samples. These are short runs (85, 34 and 391 baseline frames respectively, 391 per patched run). The first two baseline lows represent a single interval. An earlier provisional lighting average included unavailable timestamps as zero.
+
+**Limits.** The tester’s 1–3 FPS on an actual RTX 3070, exact train, login display and camera movement remain unverified. The local JR 225-100 showed its exterior and authored 2D cab. Signal plate 2510 was readable in the Lo Wu capture. The local package lacks a referenced `led1_2.csv`. No replacement content was added. The checks do not cover every XML gauge or plugin. Door obstructions use one actuator per side, so independent door leaves may differ.
+
+## Historical findings before the fixes
+
+The remainder preserves the original observations, file locations and screenshots at `6f1b1b9`. Use the results above for current status.
+
 **Baseline** [ModernBVE 6f1b1b9](https://github.com/EFour4/ModernBVE/tree/6f1b1b9) on Windows, after Beta 4. The East Rail tester ran Beta 3. This investigation records remaining differences on main. It makes no changes to gameplay or user content.
 
 **20 mismatched checks out of 28.** The Rust probe found 17 differences and 8 matches. Three additional DX12 comparisons differed. Several failures share a cause. Two XML filenames, for example, exercise the same missing panel loader. These results measure specific cases, never a percentage of overall compatibility.
@@ -103,4 +139,4 @@ python scripts/probe-train-views.py --exe target/release/ModernBVE.exe
 
 The inventory requires the sibling C# tree. The [Rust probe](../crates/openbve-parity/examples/runtime_audit.rs) uses only repository fixtures. The [view probe](../scripts/probe-train-views.py) needs a working Windows DX12 build and writes new fixtures, logs and captures under `target/runtime/view-audit-*`. It compares PNG bytes within a run. Check the images when a comparison differs, as the HUD can also change.
 
-Use `cargo run -p openbve-parity --example runtime_audit -- --strict` or add `--strict` to the Python view command to return a failing exit status on differences. Fixture or process errors always fail. The ordinary workspace tests cover positive controls including the intermediate station types and the linked driver's car index. The separate probes expose outstanding differences even when the workspace suite is green.
+Use `cargo run -p openbve-parity --example runtime_audit -- --strict` or add `--strict` to the Python view command to return a failing exit status on differences. Fixture or process errors always fail. The workspace suite now checks all 25 parser and simulation outcomes. Run the view probe separately for rendered equivalence.

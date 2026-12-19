@@ -252,3 +252,82 @@ pub fn bve2_sounds<I: IntoIterator<Item = impl AsRef<str>>>(names: I) -> SoundBa
     }
     bank
 }
+
+/// SoundCfg.Xml.cs uses named child blocks, except for indexed Sound lists.
+pub(super) fn xml_bank(text: &str) -> Result<SoundBank, String> {
+    let doc = roxmltree::Document::parse(text).map_err(|e| e.to_string())?;
+    let root = doc
+        .root_element()
+        .children()
+        .find(|n| n.has_tag_name("CarSounds"))
+        .ok_or("missing CarSounds")?;
+    let mut bank = SoundBank::new(false);
+    for section in root.children().filter(roxmltree::Node::is_element) {
+        let tag = normalize(section.tag_name().name());
+        let group = match tag.as_str() {
+            "coupler" | "driversupervisiondevice" => continue, // Separate car-local readers.
+            "loop" | "shoe" => Others,
+            "switchfrontaxle" | "switchrearaxle" => Switch,
+            _ => {
+                if let Some(group) = SoundGroup::parse(&tag) {
+                    group
+                } else {
+                    bank.warnings
+                        .push(format!("unsupported sound.xml section {tag}"));
+                    continue;
+                }
+            }
+        };
+        let mut block = Block {
+            section: tag.clone(),
+            line: doc.text_pos_at(section.range().start).row as usize,
+            ..Block::default()
+        };
+        for item in section.descendants().filter(|n| n.has_tag_name("FileName")) {
+            let Some(parent) = item.parent() else {
+                continue;
+            };
+            let Some(file) = item.text().map(str::trim).filter(|s| !s.is_empty()) else {
+                continue;
+            };
+            let key = normalize(parent.tag_name().name());
+            let key = match (group, key.as_str()) {
+                (_, "sound") => parent
+                    .children()
+                    .find(|n| n.has_tag_name("Index"))
+                    .and_then(|n| n.text())
+                    .unwrap_or_default()
+                    .trim()
+                    .to_owned(),
+                (Horn, "start" | "loop" | "end") => format!(
+                    "{}{key}",
+                    parent
+                        .parent()
+                        .map(|n| normalize(n.tag_name().name()))
+                        .unwrap_or_default()
+                ),
+                (Brake, "release" | "releasehigh" | "releasefull") => format!("bc{key}"),
+                (Brake, "application") => "bpdecomp".into(),
+                (Buzzer, _) => "correct".into(),
+                (Compressor, "start") => "attack".into(),
+                (Compressor, "stop") => "release".into(),
+                (MasterController, "minimum") => "min".into(),
+                (MasterController, "maximum") => "max".into(),
+                (Others, "loop") => "noise".into(),
+                _ => key,
+            };
+            if group.accepts(&key) {
+                block.values.insert(key.clone(), file.into());
+                bank.files
+                    .entry(group)
+                    .or_default()
+                    .insert(key, file.into());
+            } else {
+                bank.warnings
+                    .push(format!("unsupported sound.xml entry {tag}/{key}"));
+            }
+        }
+        bank.blocks.push(block);
+    }
+    Ok(bank)
+}

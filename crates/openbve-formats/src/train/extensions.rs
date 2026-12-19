@@ -12,6 +12,7 @@ use std::{
 
 #[derive(Clone, Debug)]
 pub struct Consist {
+    pub plugin: Option<PathBuf>,
     pub driver_view: DriverView,
     pub cars: Vec<Car>,
     pub warnings: Vec<DiagnosticWarning>,
@@ -26,10 +27,15 @@ pub struct DriverView {
     pub position: Option<[f64; 3]>,
     /// Authored yaw, pitch, roll in radians (OpenBVE signs).
     pub direction: [f64; 3],
+    /// Optional authored bounds per axis (negative, positive).
+    pub limits: [[Option<f64>; 2]; 3],
+    pub shoulder_height: Option<f64>,
+    pub head_height: Option<f64>,
 }
 
 #[derive(Clone, Debug)]
 pub struct Car {
+    pub interior: Option<DriverView>,
     pub motor: bool,
     pub mass: f64,
     pub length: f64,
@@ -166,6 +172,7 @@ impl TrainDat {
             .motor_positions()?
             .into_iter()
             .map(|motor| Car {
+                interior: None,
                 motor,
                 mass: if motor { c.motor_mass } else { c.trailer_mass },
                 length: c.length,
@@ -187,6 +194,7 @@ impl TrainDat {
             })
             .collect();
         Ok(Consist {
+            plugin: None,
             driver_view: DriverView::default(),
             cars,
             warnings: vec![],

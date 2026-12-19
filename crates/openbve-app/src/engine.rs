@@ -175,6 +175,7 @@ pub struct Engine<'a> {
     cab_offset: f64,
     cab_sway: bool,
     wiper_speed: u8,
+    idle_seconds: f64,
     time_factor: f64,
     axis_emergency: bool,
     timetable_mode: String,
@@ -216,7 +217,56 @@ impl Drop for Engine<'_> {
     }
 }
 
+// TrainDatParser sets the driver's service notch, including automatic air.
+fn initial_controls(change: Option<i32>, limit: u32, air: bool) -> Controls {
+    let emergency = matches!(change, Some(0 | 1));
+    let service = change == Some(-1) && !air;
+    Controls {
+        emergency,
+        brake: if service {
+            (0.7 * f64::from(limit)).round_ties_even() as u32
+        } else {
+            limit
+        },
+        direction: if emergency {
+            Direction::Neutral
+        } else {
+            Direction::Forward
+        },
+        ..Controls::default()
+    }
+}
+
+#[test]
+fn route_change_startup_handles() {
+    assert_eq!(initial_controls(Some(-1), 8, false).brake, 6);
+    assert_eq!(initial_controls(Some(-1), 2, true).brake, 2);
+    for change in [0, 1] {
+        let c = initial_controls(Some(change), 8, false);
+        assert!(c.emergency && c.direction == Direction::Neutral);
+    }
+}
+
 impl<'a> Engine<'a> {
+    pub fn initial_view(&mut self) {
+        match self
+            .route
+            .settings
+            .viewpoint
+            .trim()
+            .to_ascii_lowercase()
+            .as_str()
+        {
+            "1" | "exterior" => self.camera = Camera::Exterior,
+            "2" | "track" => self.camera = Camera::Track,
+            name @ ("3" | "4" | "flyby" | "flybyzooming") => {
+                self.camera = Camera::Track;
+                self.fly_by = true;
+                self.fly_zoom = matches!(name, "4" | "flybyzooming");
+            }
+            _ => {}
+        }
+    }
     pub fn new(
         route: &'a Route,
         mut train: Train,
@@ -227,10 +277,14 @@ impl<'a> Engine<'a> {
         label: String,
     ) -> Self {
         let mut world = World::new(route);
-        let controls = Controls {
-            brake: brake_limit(train.specification()),
-            ..Controls::default()
-        };
+        let dat = train.specification();
+        let driver_car = dat.cab.car.0;
+        let limit = brake_limit(dat);
+        let controls = initial_controls(
+            route.settings.change,
+            limit,
+            dat.brake.system == BrakeSystem::AutomaticAir,
+        );
         let settings = crate::ui::options().unwrap_or_default();
         let enabled = |key| {
             !settings
@@ -251,6 +305,7 @@ impl<'a> Engine<'a> {
         Self {
             debug: Default::default(),
             preferences: settings.clone(),
+            idle_seconds: 0.,
             time_factor: settings
                 .get("simulation", "acceleratedtimefactor")
                 .and_then(|v| v.parse::<u32>().ok())
@@ -285,7 +340,7 @@ impl<'a> Engine<'a> {
                 .filter(|v| v.is_finite() && *v > 0.)
                 .unwrap_or(0.4),
             ui: crate::overlay::State::from_settings(&settings),
-            car: 0,
+            car: driver_car,
             fly_by: false,
             fly_zoom: false,
             lookahead: false,
@@ -364,6 +419,7 @@ impl<'a> Engine<'a> {
     }
     pub fn input(&mut self, action: Action) -> Result<()> {
         use Action::*;
+        self.idle_seconds = 0.;
         let action = self.ui.resolve_panel(action);
         let dat = self.train()?.specification();
         let single = self.is_single();
@@ -416,7 +472,7 @@ impl<'a> Engine<'a> {
                 let now = self.ui.elapsed;
                 let readout = &mut self.ui.readout;
                 match action {
-                    ReadSpeed => readout.speed(speed, now),
+                    ReadSpeed => readout.speed(self.route, speed, now),
                     ReadSignal => readout.signal(self.route, &self.world, front, now, true),
                     ReadStation => readout.station(self.route, front, now, true),
                     ReadLimit => readout.limits(self.route, front, rear, now),
@@ -669,6 +725,25 @@ impl<'a> Engine<'a> {
             self.actual = effective;
             effective
         })?;
+        if let Some(result) = self
+            .world
+            .train_mut(self.id)
+            .and_then(Train::take_request_result)
+        {
+            self.audio.request_stop(&result);
+            if let openbve_sim::RequestResult::Pass(text) | openbve_sim::RequestResult::Stop(text) =
+                result
+                && !text.is_empty()
+            {
+                self.ui.notice = Some((self.ui.elapsed + 10., text));
+            }
+        }
+        if let Some(control) = self.world.take_player_jump() {
+            self.finish_jump(control)?;
+            // Discard elapsed time from the pre-jump frame. advance consumes this tick.
+            self.remainder = 1.;
+            return Ok(());
+        }
         if let Some(plugin) = &self.plugin {
             self.world.apply_wayside(&plugin.wayside);
             let player = self
@@ -744,6 +819,23 @@ impl<'a> Engine<'a> {
             self.audio.flush_output();
             return Ok(());
         }
+        if self.preferences.get("interface", "kioskMode") == Some("true")
+            && !self.automatic
+            && self.trial.is_none()
+            && self.benchmark.is_none()
+        {
+            self.idle_seconds += dt;
+            let timeout = self
+                .preferences
+                .get("interface", "kioskModeTimer")
+                .and_then(|v| v.parse::<f64>().ok())
+                .unwrap_or(300.);
+            if self.idle_seconds > timeout {
+                self.camera_action(Action::Camera(Camera::Cab))?;
+                self.automatic = true;
+                self.idle_seconds = 0.;
+            }
+        }
         self.ui.elapsed += dt;
         let requested = if let Some(run) = &self.trial {
             run.rate(self.train()?)
@@ -769,6 +861,8 @@ impl<'a> Engine<'a> {
             run.factor = factor;
         }
         self.remainder += dt * f64::from(HZ) * factor;
+        #[cfg(windows)]
+        self.audio.synchronize(self.remainder as usize);
         while self.remainder >= 1. {
             self.tick()?;
             self.remainder -= 1.;
@@ -820,6 +914,7 @@ impl<'a> Engine<'a> {
             .prepare_view(train, self.camera, self.anchor, &output)?;
         let t = self.train()?;
         let (eye, zoom) = self.pose_for_mode(t, self.remainder, mode)?;
+        let cab_car = self.cab_car(t);
         let c = self.actual;
         let mut diagnostics = vec![
             format!(
@@ -907,6 +1002,8 @@ impl<'a> Engine<'a> {
         view.pixels = self.display.draw(
             Viewpoint {
                 wiper_speed: self.wiper_speed,
+                cab_car,
+                panel_transform: self.panel_transform(),
                 controls: self.controls,
                 ui: &self.ui,
                 automatic: self.automatic,
@@ -1136,7 +1233,14 @@ impl Engine<'_> {
     }
     pub fn jump(&mut self, index: usize, initial: bool) -> Result<()> {
         let c = if initial {
-            self.world.initialize_station(self.id, index)?
+            let c = self.world.initialize_station(self.id, index)?;
+            if self.route.settings.change.is_some() {
+                self.world
+                    .set_driver(self.id, Driver::Manual(self.controls));
+                self.controls
+            } else {
+                c
+            }
         } else {
             self.world.jump(self.id, index)?
         };
@@ -1151,7 +1255,7 @@ impl Engine<'_> {
         self.automatic = false;
         self.remainder = 0.;
         self.camera = Camera::Cab;
-        self.car = 0;
+        self.car = self.train()?.specification().cab.car.0;
         self.anchor = camera::track_anchor(self.train()?);
         self.rig = Default::default();
         self.offset_cab(self.cab_offset);

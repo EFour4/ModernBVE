@@ -127,6 +127,7 @@ fn apply(h: Handles, s: VehicleSpecs, d: &TrainDat) -> Controls {
 pub struct Safety {
     host: PluginHost,
     // Drop the host before its private DLLs and configuration.
+    initialization: Initialization,
     _session: package::Session,
     specs: VehicleSpecs,
     last: Option<Handles>,
@@ -168,8 +169,25 @@ impl Safety {
             .and_then(|n| n.to_str())
             .unwrap_or("ATS")
     }
+    #[cfg(test)]
     pub fn load(folder: &Path, d: &TrainDat) -> Result<Self> {
-        let plugin = read_ats(folder, None)?.0;
+        Self::load_configured(folder, d, None, None)
+    }
+    pub fn load_configured(
+        folder: &Path,
+        d: &TrainDat,
+        path: Option<&Path>,
+        change: Option<i32>,
+    ) -> Result<Self> {
+        let plugin = match path {
+            Some(p) => p.to_path_buf(),
+            None => read_ats(folder, None)?.0,
+        };
+        let initialization = match change {
+            Some(0) => Initialization::OnEmergency,
+            Some(1) => Initialization::OffEmergency,
+            _ => Initialization::OnService,
+        };
         let worker = match env::var_os("OPENBVE_PLUGIN_WORKER") {
             Some(path) => path.into(),
             None => openbve_plugin_host::worker_for(&env::current_exe()?)
@@ -182,13 +200,14 @@ impl Safety {
             &session.plugin,
             &session.train,
             specs,
-            Initialization::OnService,
+            initialization,
             Duration::from_secs(5),
         )
         .with_context(|| format!("loading {} using {}", plugin.display(), worker.display()))?;
         host.set_timeout(Duration::from_millis(500));
         Ok(Self {
             host,
+            initialization,
             _session: session,
             specs,
             last: None,
@@ -214,8 +233,7 @@ impl Safety {
         self.section = None;
         self.aspects.clear();
         self.events.clear();
-        self.events
-            .push(Event::Initialize(Initialization::OnService));
+        self.events.push(Event::Initialize(self.initialization));
     }
     pub fn beacon(&mut self, b: Beacon) {
         self.events.push(Event::SetBeaconData {

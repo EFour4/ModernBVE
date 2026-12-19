@@ -320,7 +320,7 @@ Settings
     }
     let temporal = opts.temporal()?;
     let (viewing, samples) = scene_settings(&config, temporal.reconstruction);
-    let samples = if classic { 1 } else { samples };
+    let samples = hardware::coverage(hw, samples, classic);
     renderer.set_coverage_samples(samples)?;
     eprintln!(
         "Viewing distance {} m, coverage samples {samples}",
@@ -353,6 +353,11 @@ Settings
             .with_context(|| format!("loading route {}", path.display()))?,
         None => demo_route()?,
     };
+    // OpenBVE/Game/Game.cs resets each loaded route to emergency
+    // without ATS before Route.Change overrides the default.
+    if opts.route.is_some() {
+        route.settings.change.get_or_insert(1);
+    }
     if let Some(pack) = opts
         .route
         .as_deref()
@@ -367,31 +372,32 @@ Settings
         let file = |name| vfs.file(Path::new("."), name).map(|file| file.0);
         let mut dat = read_train_dat(&file("train.dat")?, encoding("train"))
             .with_context(|| format!("loading train {}", folder.display()))?;
-        let ext = file("extensions.cfg")?;
-        let mut consist = if ext.is_file() {
-            read_extensions_cfg(&ext, encoding("train"), &dat)?
-        } else {
-            dat.consist()?
-        };
+        // Plugin.cs:307-326. A valid XML train replaces extensions.cfg.
         let xml = file("train.xml")?;
-        let supervision = if xml.is_file() {
-            let mut configured = consist.clone();
-            match configured.apply_train_xml(&xml, dat.cab.car) {
+        let mut consist = dat.consist()?;
+        let mut supervision = None;
+        let mut use_extensions = true;
+        if xml.is_file() {
+            match consist.apply_train_xml(&xml, dat.cab.car) {
                 Ok(device) => {
-                    if let Some(position) = configured.driver_view.position {
+                    if let Some(position) = consist.driver_view.position {
                         dat.cab.position = position.into();
                     }
-                    consist = configured;
-                    device
+                    supervision = device;
+                    use_extensions = false;
                 }
                 Err(error) => {
                     plugin_warning = Some(format!("{}: {error}", xml.display()));
-                    None
+                    consist = dat.consist()?;
                 }
             }
-        } else {
-            None
-        };
+        }
+        if use_extensions {
+            let ext = file("extensions.cfg")?;
+            if ext.is_file() {
+                consist = read_extensions_cfg(&ext, encoding("train"), &dat)?;
+            }
+        }
         if opts.reverse_consist {
             consist.reverse(&mut dat);
         }
@@ -404,9 +410,15 @@ Settings
                 .with_context(|| format!("reading steam equipment {}", path.display()))?;
             train.fit_cylinder_cocks(steam.automatic);
         }
-        let plugin = if !opts.no_plugins && file("ats.cfg")?.is_file() {
+        let plugin = if !opts.no_plugins && (consist.plugin.is_some() || file("ats.cfg")?.is_file())
+        {
             if cfg!(windows) {
-                Some(safety::Safety::load(folder, train.specification())?)
+                Some(safety::Safety::load_configured(
+                    folder,
+                    train.specification(),
+                    consist.plugin.as_deref(),
+                    route.settings.change,
+                )?)
             } else {
                 let message = "Windows ATS plugin unavailable on this platform. Train protection and automatic driving provided by the plugin are disabled.";
                 eprintln!("{message}");
@@ -637,6 +649,9 @@ Settings
     });
     if let Some(station) = initial {
         engine.jump(station, true)?;
+    }
+    if opts.frames.is_none() && opts.cab_view.is_none() && opts.profile_run.is_none() {
+        engine.initial_view();
     }
     if let Some(z) = opts.cab_offset {
         engine.offset_cab(z);

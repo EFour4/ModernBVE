@@ -85,6 +85,7 @@ pub struct Inspector {
     pub warning: Option<String>,
     pub settings: Settings,
     pub near: f32,
+    pub blur_strength: f64,
     pub pending: Option<(Request, Query)>,
     pub extent: [u32; 2],
     pub dpi: f64,
@@ -182,6 +183,12 @@ impl Inspector {
                 },
                 bc7: false,
             },
+            blur_strength: match get("motionBlur") {
+                "Low" => 0.0025,
+                "Medium" => 0.0040,
+                "High" => 0.0064,
+                _ => 0.,
+            },
             pending: None,
             extent: [0, 0],
             dpi: 1.,
@@ -267,6 +274,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             .map_or(cap, |m| cap.min(u64::from(m) << 20));
         let resolution = crate::shadow_resolution(c);
         let classic = opts.graphics == Some(crate::cli::Graphics::Classic);
+        let samples = crate::hardware::coverage(hw, samples, classic);
         let trace = hw.hardware_rt && opts.rt != RtMode::Off && !classic;
         let mode = if classic {
             "classic"
@@ -403,7 +411,7 @@ impl<D: AccelerationDevice> Snapshot<'_, D> {
             let pinned = self.assets.pinned.contains(&id.0);
             Some(
                 json!({"path":self.assets.paths.get(&id.0),"native":r.native,"resident":r.extent,"resident_mip":r.first_mip,"levels":r.levels,
-                "alpha":format!("{:?}",r.alpha),"pinned":pinned,"format":"RGBA8","bc7_roundtrip":self.sources.bc7&&!pinned}),
+                "alpha":format!("{:?}",r.alpha),"pinned":pinned,"format":"RGBA8","bc7_roundtrip":self.assets.bc7_roundtrip.contains(&id.0)}),
             )
         };
         let m=draw.material.map(|m|json!({

@@ -130,7 +130,7 @@ fn shadows(@builtin(workgroup_id) group:vec3u, @builtin(local_invocation_index) 
         let hi=vec2u(clamp(ceil(max(a.xy,max(b.xy,c.xy))),vec2f(0.),scale.xy));
         let span=hi-lo;
         let pixels=span.x*span.y;
-        if pixels>1024u && res>=1024u {
+        if pixels>1024u && frame(79)!=0u {
             let jobs=(pixels+1023u)/1024u;
             let start=atomicAdd(&words[load(0)+80],jobs);
             for(var job=0u;job<jobs;job++){

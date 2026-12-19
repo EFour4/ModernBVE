@@ -71,6 +71,7 @@ pub struct Assets {
     viewing: ViewingDistance,
     background: Vec<Part>,
     cab: Vec<Instance>,
+    interiors: HashMap<usize, Vec<Instance>>,
     models: HashMap<PathBuf, Vec<Arc<Model>>>,
     textures: Textures,
     timetables: HashMap<i32, [Option<ImageId>; 2]>,
@@ -477,6 +478,26 @@ impl Assets {
         self.cab = cab::load(&mut self.textures, atlas, path, live_panel)?;
         Ok(())
     }
+    pub fn load_interiors(
+        &mut self,
+        atlas: &mut MeshAtlas,
+        consist: &Consist,
+        live_panel: bool,
+    ) -> Result<()> {
+        for (source, car) in consist.cars.iter().enumerate() {
+            if let Some(path) = car
+                .interior
+                .as_ref()
+                .and_then(|view| view.animated.as_deref())
+            {
+                let entries = cab::load(&mut self.textures, atlas, path, live_panel)?;
+                if !entries.is_empty() {
+                    self.interiors.insert(source, entries);
+                }
+            }
+        }
+        Ok(())
+    }
     pub(super) fn begin_page(&mut self, consist: Option<&Consist>) -> MeshAtlas {
         let Some(consist) = consist else {
             return MeshAtlas::default();
@@ -511,6 +532,21 @@ impl Assets {
                 fallback.push((index + 1).to_string());
             }
             self.cars.push(body);
+        }
+        // Body slots keep their source indices even after uncoupling. Append
+        // three slots per source for the bogies and trailing connection.
+        for car in &consist.cars {
+            for (path, reversed) in [
+                (&car.front_bogie.object, car.front_bogie.reversed),
+                (&car.rear_bogie.object, car.rear_bogie.reversed),
+                (&car.coupler.object, false),
+            ] {
+                let model = path
+                    .as_ref()
+                    .filter(|p| self.cache(&mut atlas, p))
+                    .map(|p| (p.clone(), reversed));
+                self.cars.push(model);
+            }
         }
         if !fallback.is_empty() {
             self.textures.report.warnings.push(format!(
@@ -636,6 +672,7 @@ impl Assets {
         let mut pinned: Vec<_> = self
             .cab
             .iter()
+            .chain(self.interiors.values().flatten())
             .flat_map(|entry| entry.model.states.iter().flatten())
             // The same horizon fills the screen across adjacent pages.
             // Its angular size doesn't shrink with the viewing distance.
@@ -792,6 +829,7 @@ impl Assets {
                 .collect(),
             residency: Vec::new(),
             pinned: Default::default(),
+            bc7_roundtrip: Default::default(),
             speakers: self
                 .scenery
                 .iter()
@@ -811,6 +849,7 @@ impl Assets {
             viewing: self.viewing,
             report: std::mem::take(&mut self.textures.report),
             cab: std::mem::take(&mut self.cab),
+            interiors: std::mem::take(&mut self.interiors),
             background: std::mem::take(&mut self.background),
             signals: self
                 .signals
@@ -991,6 +1030,7 @@ pub struct Playback {
     pub paths: HashMap<usize, String>,
     pub residency: Vec<openbve_render::Residency>,
     pub pinned: std::collections::HashSet<usize>,
+    pub bc7_roundtrip: std::collections::HashSet<usize>,
     pub(crate) speakers: Arc<[crate::sound::world::Placement]>,
     draw_capacity: std::cell::Cell<usize>,
     viewing: ViewingDistance,
@@ -998,6 +1038,7 @@ pub struct Playback {
     timetable_paths: HashMap<usize, PathBuf>,
     background: Vec<Part>,
     cab: Vec<Instance>,
+    interiors: HashMap<usize, Vec<Instance>>,
     scenery: Vec<(f64, Pose, Vec<Instance>, [f64; 2])>,
     signals: Vec<signals::SignalHead<Instance>>,
     cars: Vec<Option<(bool, Vec<Instance>)>>,
@@ -1018,6 +1059,11 @@ impl Playback {
             }
         }
         resume(&mut self.cab, &mut previous.cab);
+        for (id, instances) in &mut self.interiors {
+            if let Some(old) = previous.interiors.get_mut(id) {
+                resume(instances, old);
+            }
+        }
         self.continue_traffic(previous);
         for (new, old) in self.cars.iter_mut().zip(&mut previous.cars) {
             if let (Some((_, current)), Some((_, prior))) = (new, old) {
@@ -1028,6 +1074,23 @@ impl Playback {
 
     pub fn background(&self, eye: Pose) -> Vec<Draw<'_>> {
         background::draw(&self.background, eye)
+    }
+    pub fn interior_loaded(&self, source: usize) -> bool {
+        self.interiors.contains_key(&source)
+    }
+    pub fn interior(
+        &self,
+        source: usize,
+        ctx: &Inputs,
+        base: Pose,
+        previous: Pose,
+        trace: Option<&mut Vec<CabGlyph>>,
+    ) -> Result<Vec<Draw<'_>>> {
+        if let Some(instances) = self.interiors.get(&source) {
+            cab::draw(instances, ctx, base, previous, trace)
+        } else {
+            self.cab(ctx, base, previous, trace)
+        }
     }
     pub fn has_animated_cab(&self) -> bool {
         !self.cab.is_empty()
@@ -1613,6 +1676,8 @@ mod tests {
             alpha: 1.,
             timetable: false,
             wiper_speed: 0,
+            cab_car: 0,
+            panel_transform: [0., 0., 1.],
         };
         let ctx = playback
             .inputs(&view, train, &route)

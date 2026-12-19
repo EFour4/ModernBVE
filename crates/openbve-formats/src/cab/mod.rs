@@ -123,10 +123,20 @@ pub fn resolve_asset(vfs: &AssetVfs, name: &str) -> Result<ResolvedAssetPath, Fo
 
 /// Plugin.cs prioritizes panel2.cfg among the CFG formats.
 pub fn read_panel_cfg(train: &Path, encoding: Option<TextEncoding>) -> Result<Panel, FormatError> {
+    read_panel_cfg_with_hacks(train, encoding, true)
+}
+pub fn read_panel_cfg_with_hacks(
+    train: &Path,
+    encoding: Option<TextEncoding>,
+    hacks: bool,
+) -> Result<Panel, FormatError> {
     let files = AssetVfs::new(train)?;
     let v2 = files.file(Path::new("."), "panel2.cfg")?;
     if v2.0.is_file() {
-        return Ok(parse_panel2(&read_text(&v2.0, encoding)?.text));
+        return Ok(parse_panel2_with_hacks(
+            &read_text(&v2.0, encoding)?.text,
+            hacks,
+        ));
     }
     let path = files.file(Path::new("."), "panel.cfg")?;
     Ok(parse_panel(&read_text(&path.0, encoding)?.text))
@@ -138,9 +148,22 @@ pub fn read_sound_cfg(
     encoding: Option<TextEncoding>,
 ) -> Result<SoundBank, FormatError> {
     let files = AssetVfs::new(train)?;
+    let xml = files.file(Path::new("."), "sound.xml")?;
+    let mut warning = None;
+    if xml.0.is_file() {
+        match read_text(&xml.0, None)
+            .map_err(|e| e.to_string())
+            .and_then(|src| sound::xml_bank(&src.text))
+        {
+            Ok(bank) => return Ok(bank),
+            Err(error) => warning = Some(format!("sound.xml: {error}. Trying legacy sounds.")),
+        }
+    }
     let cfg = files.file(Path::new("."), "sound.cfg")?;
     if cfg.0.is_file() {
-        return Ok(parse_sound(&read_text(&cfg.0, encoding)?.text));
+        let mut bank = parse_sound(&read_text(&cfg.0, encoding)?.text);
+        bank.warnings.extend(warning);
+        return Ok(bank);
     }
     let mut names = Vec::new();
     for entry in std::fs::read_dir(train).map_err(|e| FormatError::io(train, e))? {
@@ -150,7 +173,9 @@ pub fn read_sound_cfg(
         }
     }
     names.sort();
-    Ok(bve2_sounds(names))
+    let mut bank = bve2_sounds(names);
+    bank.warnings.extend(warning);
+    Ok(bank)
 }
 
 /// TrainManager/SafetySystems/Plugin/Plugin.Functions.cs, LoadCustomPlugin.
@@ -194,4 +219,38 @@ pub fn read_ats(
         });
     }
     Ok(plugin)
+}
+
+/// PanelAnimatedXmlParser.cs resolves Include/FileName against the train folder.
+pub fn animated_includes(
+    path: &Path,
+    folder: &Path,
+) -> Result<Vec<std::path::PathBuf>, FormatError> {
+    let src = read_text(path, None)?;
+    let doc = roxmltree::Document::parse(&src.text).map_err(|e| {
+        FormatError::parse(
+            path,
+            e.pos().row as usize,
+            e.pos().col as usize,
+            e.to_string(),
+        )
+    })?;
+    let files = AssetVfs::new(folder)?;
+    let mut paths = Vec::new();
+    for panel in doc
+        .root_element()
+        .children()
+        .filter(|n| n.has_tag_name("PanelAnimated"))
+    {
+        for include in panel.children().filter(|n| n.has_tag_name("Include")) {
+            if let Some(name) = include
+                .children()
+                .find(|n| n.has_tag_name("FileName"))
+                .and_then(|n| n.text())
+            {
+                paths.push(files.file(Path::new("."), name.trim())?.0);
+            }
+        }
+    }
+    Ok(paths)
 }

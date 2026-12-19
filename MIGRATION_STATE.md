@@ -657,3 +657,10 @@ All four checks and release build passed with 518 tests. All 108,369 LegacyConte
 
 - Audited main at `6f1b1b9`. The [runtime report](docs/RUNTIME_AUDIT.md) records 17 mismatches in 25 reference-derived checks plus three DX12 differences with synthetic trains. XML panel includes, configuration precedence, traction and sound assignments, scheduled jumps and track-end handling remain open.
 - Added repeatable probes, four synthetic captures and two passing parser controls. All four workspace gates passed with 582 tests. Matched all 108,369 original manifest entries and 134 additional JR files. No runtime changes. The tester’s RTX 3070 slowdown remains unconfirmed.
+
+## Post-Beta 4 · Runtime audit fixes and 8 GiB frame pacing
+
+- All 20 mismatches from `6f1b1b9` now pass. The [runtime audit](docs/RUNTIME_AUDIT.md) records 25 parser and simulation checks plus three DX12 comparisons. Fixed XML cab includes, train and sound precedence, car properties, consist drawing, station transitions and track ends.
+- Added cab selection and movement bounds, route startup and jump handling, request stops, side-level door retries, kiosk and motion blur handling, and playback recovery for stalls up to one second. Independent door leaves and untested XML gauges remain outside the verified cases.
+- Parallelized 512-pixel shadow maps and limited compute coverage to 1× on ≤8 GiB budgets without changing saved preferences. DX12 Enhanced Lo Wu at 1440p, 1500 m, RT and plugins off improved from 25.37 to 116.68 FPS on an RTX 5070 Ti with the 8 GiB policy. The tester’s actual RTX 3070 slowdown and exact train remain unverified.
+- Release build and all four gates passed with 591 tests. All 108,369 original manifest entries and 134 additional JR files matched their pre-test checks.

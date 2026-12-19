@@ -67,13 +67,13 @@ impl Readout {
             messages.put(a.kind, text, a.until - now);
         }
     }
-    pub fn speed(&mut self, speed: f64, now: f64) {
+    pub fn speed(&mut self, route: &Route, speed: f64, now: f64) {
         self.put(
             Kind::Access,
             now,
             "message.train_currentspeed",
             "Current speed is [speed]",
-            vec![("[speed]", format!("{:.1}", speed * 3.6))],
+            vec![("[speed]", display_speed(route, speed.abs()))],
         );
     }
     pub fn signal(&mut self, route: &Route, world: &World<'_>, front: f64, now: f64, manual: bool) {
@@ -156,6 +156,11 @@ impl Readout {
                 current.min(speed)
             };
         }
+        let unit = route
+            .settings
+            .display_speed
+            .as_ref()
+            .map_or("km/h", |v| v.0.as_str());
         let number = |n: f64| format!("{n:.0}");
         self.put(
             Kind::Access,
@@ -166,7 +171,7 @@ impl Readout {
                 (
                     "[limit]",
                     if current.is_finite() {
-                        number(current * 3.6)
+                        display_speed(route, current)
                     } else {
                         "unlimited".into()
                     },
@@ -174,19 +179,19 @@ impl Readout {
                 (
                     "[unit]",
                     if current.is_finite() {
-                        "km/h".into()
+                        unit.to_owned()
                     } else {
                         String::new()
                     },
                 ),
                 (
                     "[nextlimit]",
-                    next.map_or("n/a".into(), |(v, _)| number(v * 3.6)),
+                    next.map_or("n/a".into(), |(v, _)| display_speed(route, v)),
                 ),
                 (
                     "[limitunit]",
                     if next.is_some() {
-                        "km/h".into()
+                        unit.to_owned()
                     } else {
                         String::new()
                     },
@@ -231,9 +236,31 @@ impl Readout {
     }
 }
 
+fn display_speed(route: &Route, metres_per_second: f64) -> String {
+    let kmh = (metres_per_second * 3.6).round_ties_even();
+    let factor = route.settings.display_speed.as_ref().map_or(0., |v| v.1);
+    if factor == 0. {
+        kmh.to_string()
+    } else {
+        (kmh * factor).round_ties_even().to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn display_units_convert_after_rounding_kmh() -> anyhow::Result<()> {
+        let mut r = openbve_formats::route::parse_route(
+            &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/readout.csv"),
+            "With Track\n0,.Section 0;4\n100",
+            1,
+        )?;
+        r.settings.display_speed = Some(("mph".into(), 0.621371));
+        assert_eq!(display_speed(&r, 20.), "45");
+        Ok(())
+    }
+
     #[test]
     fn approach_announces_once_and_manual_signal_adds_aspect() -> anyhow::Result<()> {
         let r = openbve_formats::route::parse_route(

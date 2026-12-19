@@ -11,8 +11,25 @@ pub enum StationState {
     Missed(usize),
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum RequestResult {
+    Stop(String),
+    Pass(String),
+    Ignored,
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct Obstruction {
+    tested: bool,
+    gap: f64,
+    remaining: i32,
+    reopen_at: Option<f64>,
+    reopening: bool,
+}
+
 #[derive(Clone, Debug)]
 pub struct Doors {
+    obstruction: [Obstruction; 2],
     fraction: [f64; 2],
     target: [bool; 2],
     pub buttons: [bool; 2],
@@ -24,6 +41,7 @@ impl Default for Doors {
     fn default() -> Self {
         // CarBase.DetermineDoorClosingSpeed, no sound buffers loaded.
         Self {
+            obstruction: Default::default(),
             fraction: [0.; 2],
             target: [false; 2],
             buttons: [false; 2],
@@ -62,11 +80,16 @@ impl Doors {
         self.set(side, false);
     }
     pub(super) fn tick(&mut self) {
-        for (x, open) in self.fraction.iter_mut().zip(self.target) {
+        for ((x, open), obstruction) in self
+            .fraction
+            .iter_mut()
+            .zip(self.target)
+            .zip(self.obstruction)
+        {
             *x = if open {
                 (*x + STEP / self.open_seconds.max(STEP)).min(1.)
             } else {
-                (*x - STEP / self.close_seconds.max(STEP)).max(0.)
+                (*x - STEP / self.close_seconds.max(STEP)).max(obstruction.gap)
             };
         }
     }
@@ -120,6 +143,10 @@ impl Train {
         self.doors.buttons = [false; 2];
         self.station = StationState::Approaching;
         self.next_station = station;
+        self.request = None;
+        self.request_result = None;
+        self.slow_pass = None;
+        self.doors.obstruction = Default::default();
         for car in &mut self.cars {
             car.jump(position.0, self.doors.fraction());
         }
@@ -146,12 +173,106 @@ impl Train {
                     StopMode::AllPass => false,
                     StopMode::PlayerStop | StopMode::PlayerRequest => !ai,
                 };
-                if !call || s.dummy {
+                if !call || s.dummy || self.request == Some((i, false)) {
                     return None;
                 }
                 Some((i, s, self.station_stop(s)?))
             })
     }
+    pub fn take_request_result(&mut self) -> Option<RequestResult> {
+        self.request_result.take()
+    }
+
+    // RequestStop.cs runs once at the leading axle, not on every AI poll.
+    pub(super) fn request_stop(&mut self, index: usize, s: &Station, time: f64, player: bool) {
+        let Some(req) = &s.request else { return };
+        if index < self.next_station {
+            return;
+        }
+        let phase = if req.early.is_some_and(|t| time < t) {
+            0
+        } else if req.late.is_some_and(|t| time > t) {
+            2
+        } else {
+            1
+        };
+        let too_long = req.max_cars > 0 && self.cars.len() > req.max_cars as usize;
+        let stop = !too_long
+            && (self.station_rng.next_double() * 100.) as i32 <= req.probabilities[phase]
+            && (player || s.stop_mode != StopMode::PlayerRequest);
+        self.request = Some((index, stop));
+        self.slow_pass = if !stop && !req.full_speed {
+            self.station_stop(s).map(|stop| stop.position.0)
+        } else {
+            None
+        };
+        if player {
+            self.request_result = Some(if too_long {
+                RequestResult::Ignored
+            } else if stop {
+                RequestResult::Stop(req.stop_messages[phase].clone())
+            } else {
+                RequestResult::Pass(req.pass_messages[phase].clone())
+            });
+        }
+    }
+
+    // Station.cs and Doors.cs. Each side has one shared actuator in this
+    // simulator. Retain the first qualifying obstruction across retries.
+    fn close_at_station(&mut self, s: &Station, time: f64) {
+        self.doors.close(Side::Both);
+        for (i, enabled) in sides(s.doors).into_iter().enumerate() {
+            if !enabled {
+                continue;
+            }
+            let state = &mut self.doors.obstruction[i];
+            let x = self.doors.fraction[i];
+            if !state.tested && x == 1. {
+                state.tested = true;
+                if s.reopen > 0. {
+                    for _ in &self.cars {
+                        if self.station_rng.next_double() >= s.reopen {
+                            continue;
+                        }
+                        let mut draw = |max: i32| {
+                            1 + (self.station_rng.next_double()
+                                * f64::from(max.saturating_sub(1).max(0)))
+                                as i32
+                        };
+                        let count = draw(s.reopen_limit);
+                        let gap = f64::from(draw(s.max_interference)) * 0.01;
+                        if gap * self.dat.devices.door_width_mm
+                            >= self.dat.devices.door_tolerance_mm
+                        {
+                            state.gap = gap.clamp(0., 1.);
+                            state.remaining = count;
+                            break;
+                        }
+                    }
+                }
+            }
+            if state.reopening {
+                if x < 1. {
+                    self.doors.target[i] = true;
+                    continue;
+                }
+                state.reopening = false;
+                if state.remaining == 0 {
+                    state.gap = 0.;
+                }
+            }
+            if state.remaining > 0
+                && x == state.gap
+                && time >= *state.reopen_at.get_or_insert(time + s.interference)
+            {
+                state.reopen_at = None;
+                state.remaining -= 1;
+                state.reopening = true;
+                self.doors.target[i] = true;
+            }
+        }
+    }
+
     pub(super) fn service(&mut self, stations: &[Station], time: f64, ai: bool) {
         let Some((i, s, stop)) = self.next_stop(stations, ai) else {
             return;
@@ -176,14 +297,16 @@ impl Train {
             if time >= departure - self.doors.close_seconds
                 && (ai || self.dat.devices.close != DoorMode::Manual)
             {
-                self.doors.close(Side::Both);
+                self.close_at_station(s, time);
             }
-            if self.doors.secured()
-                && (time >= departure
-                    || (s.kind == StationType::Normal
-                        && s.doors != Side::None
-                        && self.dat.devices.close == DoorMode::Manual
-                        && !ai))
+            if (time >= departure
+                && matches!(s.kind, StationType::ChangeEnds | StationType::Jump(_)))
+                || self.doors.secured()
+                    && (time >= departure
+                        || (s.kind == StationType::Normal
+                            && s.doors != Side::None
+                            && self.dat.devices.close == DoorMode::Manual
+                            && !ai))
             {
                 self.station = StationState::Completed(i);
                 self.next_station = i + 1;
@@ -206,8 +329,9 @@ impl Train {
                     .enumerate()
                     .all(|(j, required)| !*required || self.doors.target[j])
             {
+                self.doors.obstruction = Default::default();
                 self.boarding_departure = s.departure.unwrap_or(0.).max(time + s.dwell);
-                let departure = if s.kind == StationType::Terminal {
+                let departure = if s.kind == StationType::Terminal && !ai {
                     f64::INFINITY
                 } else {
                     self.boarding_departure

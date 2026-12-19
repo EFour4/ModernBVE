@@ -338,11 +338,17 @@ impl Element {
     }
 }
 pub fn parse_panel2(source: &str) -> Panel {
+    parse_panel2_with_hacks(source, true)
+}
+
+pub fn parse_panel2_with_hacks(source: &str, hacks: bool) -> Panel {
     let mut p = Panel::new(source);
     if let Some(b) = p.blocks.iter().find(|b| b.section == "this") {
         p.day = b.text("daytimeimage");
         p.night = b.text("nighttimeimage");
-        if p.day.is_some() {
+        // Panel2CfgParser.cs:55-58 allows a PilotLamp to supply the
+        // complete face, with bounds still defined by [This].
+        if p.day.is_some() || hacks {
             let res = b.num("resolution", 1024.);
             if res > 0. {
                 p.resolution = res;

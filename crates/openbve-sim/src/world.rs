@@ -68,6 +68,9 @@ fn receiver_position(train: &Train) -> f64 {
 
 pub struct World<'a> {
     route: &'a Route,
+    track_end: Option<f64>,
+    requests: Vec<(f64, usize)>,
+    player_jump: Option<Controls>,
     switches: Vec<TrackSwitch>,
     signals: Vec<Signal>,
     traffic: Vec<Traffic>,
@@ -92,6 +95,20 @@ impl<'a> World<'a> {
     pub fn new(route: &'a Route) -> Self {
         let mut w = Self {
             route,
+            player_jump: None,
+            requests: route
+                .events
+                .iter()
+                .filter_map(|e| match e.kind {
+                    Event::RequestStop(index) => Some((e.position.0, index)),
+                    _ => None,
+                })
+                .collect(),
+            track_end: route
+                .events
+                .iter()
+                .find(|e| matches!(e.kind, Event::TrackEnd))
+                .map(|e| e.position.0),
             switches: TrackSwitch::collect(route),
             signals: vec![
                 Signal {
@@ -457,6 +474,13 @@ impl<'a> World<'a> {
             self.refresh();
         }
     }
+    /// Consume a scheduled relocation once, for the player plugin and camera.
+    pub fn take_player_jump(&mut self) -> Option<Controls> {
+        self.player_jump.take()
+    }
+    pub fn track_end(&self) -> Option<f64> {
+        self.track_end
+    }
     pub fn ticks(&self) -> u64 {
         self.ticks
     }
@@ -489,6 +513,7 @@ impl<'a> World<'a> {
         mut filter: impl FnMut(TrainId, &Train, &[Signal], Controls) -> Controls,
     ) -> Result<(), SimError> {
         let time = self.time();
+        let mut scheduled = Vec::new();
         self.controls.clear();
         self.controls
             .extend(self.traffic.iter().enumerate().map(|(i, t)| {
@@ -528,6 +553,43 @@ impl<'a> World<'a> {
                 train.integrate(controls, time);
                 continue;
             }
+            if !self.requests.is_empty()
+                && let Some(car) = train.cars.first()
+            {
+                let from = car.center + car.spec.body.axles[1];
+                let to = from + car.speed * STEP;
+                for &(position, index) in &self.requests {
+                    if from < position
+                        && to >= position
+                        && let Some(station) = self.route.stations.get(index)
+                    {
+                        train.request_stop(index, station, time, i == 0);
+                    }
+                }
+            }
+            // TrackEnd.cs:32-41. Test the actual axles, not body overhang.
+            if i == 0
+                && let Some(end) = self.track_end
+            {
+                for car in &mut train.cars {
+                    if !car.enable_derailments || car.roll.derailed {
+                        continue;
+                    }
+                    for offset in car.spec.body.axles {
+                        let from = car.center + offset;
+                        let to = from + car.speed * STEP;
+                        if (from < end && to >= end || from > end && to <= end)
+                            && !self.switches.iter().any(|s| {
+                                s.position <= end
+                                    && s.position > end - self.route.settings.config.interval.0
+                            })
+                        {
+                            car.roll.derailed = true;
+                            break;
+                        }
+                    }
+                }
+            }
             // CarBase.Move advances the independent receiver by the lead
             // car's travel. UpdateTrackFollowers shifts axles only.
             let from = t.receiver;
@@ -549,11 +611,29 @@ impl<'a> World<'a> {
                 train.position(),
                 &mut self.beacons,
             );
+            let previous_station = train.station();
             train.service(
                 &self.route.stations,
                 time,
                 matches!(t.driver, Driver::Automatic),
             );
+            if let StationState::Boarding { station, .. } = previous_station
+                && train.station() == StationState::Completed(station)
+            {
+                let target = match self.route.stations[station].kind {
+                    StationType::ChangeEnds => Some(station + 1),
+                    StationType::Jump(index) => usize::try_from(index).ok(),
+                    _ => None,
+                };
+                if let Some(target) = target.filter(|&j| {
+                    self.route
+                        .stations
+                        .get(j)
+                        .is_some_and(|s| train.station_stop(s).is_some())
+                }) {
+                    scheduled.push((TrainId(i), target));
+                }
+            }
             let controls = train.monitor(driver, controls, matches!(t.driver, Driver::Automatic));
             train.integrate(controls, time);
             // TrainBase.Physics.cs and CarBase.Synchronize periodically
@@ -633,6 +713,17 @@ impl<'a> World<'a> {
             )?;
         }
         self.ticks = self.ticks.saturating_add(1);
+        for (id, target) in scheduled {
+            let remainder = self.remainder;
+            let start = self.start_time;
+            let controls = self.jump(id, target)?;
+            self.remainder = remainder;
+            if id.0 == 0 {
+                self.player_jump = Some(controls);
+            } else {
+                self.start_time = start;
+            }
+        }
         self.refresh();
         Ok(())
     }
@@ -984,6 +1075,13 @@ impl Train {
         let mut target = self
             .next_stop(&route.stations, true)
             .map_or(f64::INFINITY, |(_, _, s)| s.position.0 - x);
+        // AI.SimpleHuman.cs:927-954 releases the pass-through braking
+        // demand inside the final 25 m.
+        if let Some(stop) = self.slow_pass
+            && stop - x > 25.
+        {
+            target = target.min(stop - x);
+        }
         let mut approach = f64::INFINITY;
         let rate = if air { 0.4 } else { 0.5 } * service;
         for e in &route.events {

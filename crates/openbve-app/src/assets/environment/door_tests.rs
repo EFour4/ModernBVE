@@ -136,6 +136,8 @@ fn installed_sp1900_doors_follow_both_sides_and_ats() -> Result<()> {
                     alpha: 0.5,
                     timetable: false,
                     wiper_speed: 0,
+                    cab_car: 0,
+                    panel_transform: [0., 0., 1.],
                 };
                 let mut ctx =
                     playback

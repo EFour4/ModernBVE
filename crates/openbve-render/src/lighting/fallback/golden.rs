@@ -133,11 +133,13 @@ fn warp_all_cascades_honor_cutout_and_clear() -> Result<(), RenderError> {
     // Compare the inline path with the strip queue on large triangles.
     const FRAME: usize = 320;
     const MAPS: usize = FRAME + 81;
-    for size in [16usize, 1024] {
+    for size in [16usize, 512, 1024] {
         let queue = MAPS + 4 * size * size;
         let mut words = vec![0; queue + 4 * 262144];
         words[0] = FRAME as u32;
-        words[FRAME + 79] = queue as u32;
+        if size >= 512 {
+            words[FRAME + 79] = queue as u32;
+        }
         words[3] = 1;
         words[48..54].copy_from_slice(&[-1., -1., 0.7, 1., 1., 0.7].map(f32::to_bits));
         words[60..65].copy_from_slice(&[3, 1, 0, 0, 0]);
@@ -162,12 +164,12 @@ fn warp_all_cascades_honor_cutout_and_clear() -> Result<(), RenderError> {
             let groups = size as u32 / 8;
             encoder.dispatch(&clear, &buffer, [groups, groups, 4])?;
             encoder.dispatch(&shadows, &buffer, [1, 4, 1])?;
-            if size >= 1024 {
+            if size >= 512 {
                 encoder.dispatch(&strips, &buffer, [4096, 1, 1])?;
             }
             device.queue().submit(encoder)?;
             let image = device.queue().read_buffer(&buffer)?;
-            assert_eq!(image[FRAME + 80] > 0, size >= 1024);
+            assert_eq!(image[FRAME + 80] > 0, size >= 512);
             for cascade in image[MAPS..queue].chunks_exact(size * size) {
                 assert_eq!(cascade[0], 0);
                 assert_eq!(cascade[size / 2 * size + size / 2] != 0, covered);

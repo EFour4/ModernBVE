@@ -186,6 +186,7 @@ impl RailSounds {
 pub struct Soundscape {
     pub report: crate::assets::LoadReport,
     pub muted: bool,
+    continued: usize,
     volume: f32,
     #[cfg(windows)]
     output: Option<openbve_audio::OutputStream<BLOCK>>,
@@ -212,6 +213,8 @@ pub struct Soundscape {
     uncouple_clips: [Option<(Clip, openbve_formats::cab::SupervisionSound)>; 2],
     pending_cut: Option<openbve_sim::CouplerEnd>,
     horns: Vec<HornSound>,
+    requests: [Option<Clip>; 3],
+    request_slot: Option<usize>,
     doors: [[Option<Clip>; 2]; 2],
     door_targets: [bool; 2],
     door_voices: Vec<[Option<VoiceId>; 2]>,
@@ -228,6 +231,7 @@ impl Soundscape {
             output: None,
             output_error: None,
             muted: false,
+            continued: 0,
             volume: 1.,
             peak: 0.,
             samples: 0,
@@ -247,6 +251,8 @@ impl Soundscape {
             uncouple_clips: Default::default(),
             pending_cut: None,
             horns: Vec::new(),
+            requests: Default::default(),
+            request_slot: None,
             doors: Default::default(),
             door_targets: [false; 2],
             door_voices: Vec::new(),
@@ -329,6 +335,11 @@ impl Soundscape {
                 && let Some(clip) = decode(name, true)?
             {
                 scene.clips.insert(sound, clip);
+            }
+        }
+        for (slot, key) in scene.requests.iter_mut().zip(["stop", "pass", "ignored"]) {
+            if let Some(name) = cfg.file(SoundGroup::RequestStop, key) {
+                *slot = decode(name, true)?;
             }
         }
         scene.cab.load(&cfg, &mut decode)?;
@@ -476,6 +487,13 @@ impl Soundscape {
         }
     }
 
+    #[cfg(windows)]
+    pub fn synchronize(&mut self, ticks: usize) {
+        self.continued = self
+            .output
+            .as_ref()
+            .map_or(0, |o| o.synchronize(&mut self.mixer, ticks));
+    }
     pub fn flush_output(&self) {
         #[cfg(windows)]
         if let Some(output) = &self.output {
@@ -488,6 +506,15 @@ impl Soundscape {
             horn.trigger(&mut self.mixer, pressed);
         }
     }
+    pub fn request_stop(&mut self, result: &openbve_sim::RequestResult) {
+        use openbve_sim::RequestResult::*;
+        self.request_slot = Some(match result {
+            Stop(_) => 0,
+            Pass(_) => 1,
+            Ignored => 2,
+        });
+    }
+
     pub fn plugin(&mut self, sound: &[i32; 256]) {
         // Consume one complete 120 Hz reply per mix. A subsequent CONTINUE
         // cannot overwrite a pending PLAY, even during catch-up ticks.
@@ -710,6 +737,12 @@ impl Soundscape {
                     velocity,
                     radius: 2.,
                 };
+                if let Some(slot) = self.request_slot.take()
+                    && let Some(clip) = &self.requests[slot]
+                {
+                    self.mixer
+                        .play(clip.clone(), emitter, Playback::default(), false);
+                }
                 let commands = self.commands.pop_front();
                 for (index, slot) in &mut self.ats {
                     let command = commands
@@ -722,6 +755,10 @@ impl Soundscape {
             }
         }
         self.door_targets = targets;
+        if self.continued > 0 {
+            self.continued -= 1;
+            return Ok(());
+        }
         let mut block = [[0.; 2]; BLOCK];
         let mut motor = [[0.; 2]; BLOCK];
         self.mixer.render_with_motors(ear, &mut block, &mut motor);

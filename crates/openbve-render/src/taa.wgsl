@@ -71,5 +71,10 @@ fn resolve(@builtin(global_invocation_id) id:vec3u){
         data[frame(10)+i]=data[frame(56)+i];
         return;
     }
-    data[frame(10)+i]=pack4x8unorm(resolve_pixel(id.xy,i));
+    var resolved=resolve_pixel(id.xy,i);
+    let trail=bitcast<f32>(frame(84));
+    if trail>0. {
+        resolved=mix(resolved,unpack4x8unorm(data[frame(8)+i]),trail);
+    }
+    data[frame(10)+i]=pack4x8unorm(resolved);
 }

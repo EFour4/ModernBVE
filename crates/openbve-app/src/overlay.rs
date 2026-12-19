@@ -77,6 +77,7 @@ pub struct State {
     pub notice: Option<(f64, String)>,
     pub boarding_complete: Option<(usize, f64)>,
     pub hide_cab: bool,
+    strict_panel: bool,
     pub show_events: bool,
     pub clock: bool,
     pub show_fps: bool,
@@ -158,6 +159,7 @@ impl State {
     pub fn from_settings(settings: &crate::Config) -> Self {
         Self {
             readout: readout::Readout::new(settings),
+            strict_panel: settings.get("simulation", "enablebvetshacks") == Some("false"),
             expert: settings
                 .get("simulation", "mode")
                 .is_some_and(|v| v.eq_ignore_ascii_case("expert")),
@@ -313,9 +315,10 @@ pub struct Overlay {
     route_info: route_info::Chart,
     ui: Option<Ui>,
     skin: Option<Skin>,
-    instruments: crate::assets::Instruments,
+    pub(crate) instruments: crate::assets::Instruments,
 }
 pub struct FrameUi<'a> {
+    pub animated_cab: bool,
     pub report: &'a crate::assets::LoadReport,
     pub capture: bool,
     pub dpi: f64,
@@ -340,6 +343,7 @@ impl Overlay {
         let skin = self.skin.as_ref().context("missing HUD")?;
         let ui = self.ui.as_mut().context("missing UI")?;
         let FrameUi {
+            animated_cab,
             report,
             capture,
             dpi,
@@ -370,13 +374,17 @@ impl Overlay {
         if view.mode == crate::Camera::Cab
             && !state.hide_cab
             && t.has_driver_cab()
-            && !sources
-                .consist
-                .as_ref()
-                .is_some_and(|c| c.driver_view.animated.is_some())
+            && !animated_cab
             && let Some(folder) = &sources.train
         {
-            embedded = self.instruments.draw(ui, folder, inputs, extent)? || inputs.embedded_table;
+            embedded = self.instruments.draw(
+                ui,
+                folder,
+                inputs,
+                extent,
+                view.panel_transform,
+                state.strict_panel,
+            )? || inputs.embedded_table;
         } else {
             self.instruments.advance_weather(*inputs);
         }
