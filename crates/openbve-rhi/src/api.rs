@@ -194,6 +194,11 @@ pub trait Device: Sized {
 
     fn capabilities(&self) -> BackendCapabilities;
     fn adapter_info(&self) -> AdapterInfo;
+    /// OS residency budget and engine-owned allocations, if the backend
+    /// tracks them. Cheap enough to sample every few frames.
+    fn memory_report(&self) -> Option<crate::MemoryReport> {
+        None
+    }
     /// Immutable material images and the four wrap modes share this pipeline's
     /// lifetime. Dispatch supplies the mutable storage at binding zero.
     fn create_sampled_pipeline(

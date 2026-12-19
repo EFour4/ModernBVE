@@ -14,18 +14,66 @@ pub struct Session {
     peak: f64,
     frames: u64,
     fps: f64,
+    memory_clock: f64,
+    over_budget: bool,
 }
 enum Answer {
     Now(Value),
     Frame(Query),
 }
+fn memory_json(r: &openbve_rhi::MemoryReport) -> Value {
+    json!({"local_usage_mib":r.local_usage>>20,"local_budget_mib":r.local_budget>>20,
+    "nonlocal_usage_mib":r.nonlocal_usage>>20,"tracked_device_mib":r.tracked_device>>20,
+    "tracked_host_mib":r.tracked_host>>20,"allocations":r.allocations,"over_budget":r.over_budget()})
+}
 impl Engine<'_> {
+    pub fn memory_report(&self) -> Option<openbve_rhi::MemoryReport> {
+        self.display.memory()
+    }
+    /// Oversubscribed VRAM demotes resources to system memory, so every
+    /// pass slows down at once. Report entering and leaving that state.
+    fn watch_memory(&mut self, seconds: f64) {
+        self.debug.memory_clock += seconds;
+        if self.debug.memory_clock < 0.5 {
+            return;
+        }
+        self.debug.memory_clock = 0.;
+        let Some(report) = self.display.memory() else {
+            return;
+        };
+        let over = report.over_budget();
+        if over != self.debug.over_budget {
+            self.debug.over_budget = over;
+            debug::event(
+                if over {
+                    debug::Level::Warn
+                } else {
+                    debug::Level::Info
+                },
+                "rhi",
+                format!(
+                    "{} {}",
+                    if over {
+                        "VRAM over budget:"
+                    } else {
+                        "VRAM back within budget:"
+                    },
+                    report.summary()
+                ),
+                memory_json(&report),
+            );
+        }
+    }
     pub fn record_frame(&mut self, seconds: f64) {
         debug::log(
             debug::Level::Trace,
             "render",
             format!("frame={} ms={:.3}", self.timings.frame, 1000. * seconds),
         );
+        self.watch_memory(seconds);
+        let memory = (self.debug.frames == 0 || self.debug.elapsed + seconds >= 5.)
+            .then(|| self.display.memory())
+            .flatten();
         let s = &mut self.debug;
         s.frames += 1;
         s.elapsed += seconds;
@@ -45,7 +93,8 @@ impl Engine<'_> {
                 ),
                 json!({"frames":s.frames,"fps":s.fps,"mean_ms":1000./s.fps,"peak_ms":s.peak*1000.,
                 "frame":t.frame,"passes":openbve_rhi::profile::LABELS,"cpu_ms":t.cpu,"gpu_ms":t.gpu.map(|(_,v)|v),
-                "gpu_frame":t.gpu.map(|(id,_)|id),"stream_cpu_ms":t.stream_cpu_ms,"stream_gpu_ms":t.stream_gpu_ms}),
+                "gpu_frame":t.gpu.map(|(id,_)|id),"stream_cpu_ms":t.stream_cpu_ms,"stream_gpu_ms":t.stream_gpu_ms,
+                "vram":memory.as_ref().map(memory_json)}),
             );
             if let Some(e) = &self.fault {
                 debug::log(debug::Level::Error, "ats", e);

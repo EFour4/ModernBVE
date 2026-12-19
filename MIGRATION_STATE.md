@@ -676,3 +676,11 @@ All four checks and release build passed with 518 tests. All 108,369 LegacyConte
 - The installer verifies GitHub asset digests and the published checksum, restricts extraction to application files, and rolls back replacement errors. A live download of the 21,789,264-byte Hotfix 1 ZIP upgraded a disposable folder while preserving its settings. Tests cover a running executable, unsafe paths, rollback and version ordering.
 - `scripts/package-release.ps1 -Preview` keeps test archives separate. Existing Hotfix 1 downloads are unchanged and require a manual upgrade to get the updater.
 - All four gates passed with 599 tests. The Windows preview passed standalone DX12 rendering and layout inspection in four locales. All 108,503 content files matched.
+
+## After Beta 4 Hotfix 1 · VRAM residency diagnostics
+
+- A TMLDN 20144 / SP1900 ver2022 DX12 inline RT session at 2560 × 1369 with DLSS Quality fell from about 50 to 1.5–3.3 FPS after the third page swap (2,874.5 m) and stayed there after stopping. Every GPU pass slowed together, including Denoiser/TAA at about 220 ms. An earlier RT run showed the same pattern after each swap but recovered within 10 s. The log contained only a startup VRAM sample.
+- DX12 now tallies engine-owned placed allocations, including loader queues, and samples the DXGI local and non-local budgets. Render statistics carry a `vram` field. Slow-frame warnings include a summary. Crossing the local budget logs a warning and the recovery. Page swaps log peak residency and the retiring BLAS count, then the memory released once the old page is gone.
+- Retirement normally frees 256 BLAS per redraw. When DXGI reports the local budget exceeded, the whole retired page and its material arrays are released at once, so slow redraws cannot prolong oversubscription. Vulkan reports no residency yet.
+- New tests return to the starting tally after releasing shared and unshared texture arrays on WARP, and after three cycles of BLAS and atlas retirement on the RTX 5070 Ti. The oversubscription cause in the original session remains unconfirmed until a run with the new log.
+- All four gates passed with 603 tests. The 11 plugin-host and one station test need Visual Studio Build Tools and passed in that environment.

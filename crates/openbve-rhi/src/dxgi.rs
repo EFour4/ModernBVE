@@ -105,6 +105,22 @@ pub(crate) fn info(adapter: &IDXGIAdapter1, validation: bool) -> Result<AdapterI
     })
 }
 
+/// Fill the OS usage and budget fields for both segment groups.
+pub(crate) fn query_memory(adapter: &IDXGIAdapter3, report: &mut crate::MemoryReport) {
+    let mut local = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    let mut shared = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+    // SAFETY: node zero is the default device node and both records are
+    // writable ABI structs. Failures leave the zeroed defaults in place.
+    unsafe {
+        let _ = adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut local);
+        let _ = adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL, &mut shared);
+    }
+    report.local_usage = local.CurrentUsage;
+    report.local_budget = local.Budget;
+    report.nonlocal_usage = shared.CurrentUsage;
+    report.nonlocal_budget = shared.Budget;
+}
+
 pub(crate) struct Chain {
     pub raw: IDXGISwapChain3,
     latency: HANDLE,

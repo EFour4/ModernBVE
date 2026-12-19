@@ -277,6 +277,10 @@ pub trait Display {
     fn vendor_presents(&self) -> u32 {
         0
     }
+    /// Adapter residency and engine-owned GPU allocations.
+    fn memory(&self) -> Option<openbve_rhi::MemoryReport> {
+        None
+    }
     fn recover_temporal(&mut self, _error: &anyhow::Error) -> bool {
         false
     }
@@ -380,6 +384,9 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
     }
     fn vendor_presents(&self) -> u32 {
         self.device.vendor_presents()
+    }
+    fn memory(&self) -> Option<openbve_rhi::MemoryReport> {
+        self.device.memory_report()
     }
     fn recover_temporal(&mut self, error: &anyhow::Error) -> bool {
         if !self.sources.temporal.enabled() || !error.to_string().contains("temporal") {

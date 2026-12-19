@@ -181,8 +181,54 @@ pub struct Streaming<D: AccelerationDevice> {
     queued: Option<Queued<D>>,
     retired: Option<RoutePage<'static, D>>,
     old_materials: Option<TextureUpload<D>>,
+    retiring: Option<Retiring>,
     progress: Arc<AtomicU8>,
     pace: PagePace,
+}
+
+/// Peak residency at a page swap, compared once the old page is released.
+struct Retiring {
+    center: f64,
+    started: std::time::Instant,
+    blas: usize,
+    peak: Option<openbve_rhi::MemoryReport>,
+}
+
+fn release_summary(
+    retiring: &Retiring,
+    after: Option<openbve_rhi::MemoryReport>,
+) -> (crate::debug::Level, String) {
+    let elapsed = retiring.started.elapsed().as_secs_f64() * 1000.;
+    let Some((peak, after)) = retiring.peak.zip(after) else {
+        return (
+            crate::debug::Level::Info,
+            format!(
+                "retired page {:.1} m released {} BLAS in {elapsed:.0} ms",
+                retiring.center, retiring.blas
+            ),
+        );
+    };
+    let freed = peak.tracked_device.saturating_sub(after.tracked_device);
+    // Material arrays return through their loader thread, slightly later.
+    let level = if after.over_budget() {
+        crate::debug::Level::Warn
+    } else {
+        crate::debug::Level::Info
+    };
+    (
+        level,
+        format!(
+            "retired page {:.1} m released {} BLAS in {elapsed:.0} ms, tracked device {} -> {} MiB (freed {} MiB, allocations {} -> {}), {}",
+            retiring.center,
+            retiring.blas,
+            peak.tracked_device >> 20,
+            after.tracked_device >> 20,
+            freed >> 20,
+            peak.allocations,
+            after.allocations,
+            after.summary()
+        ),
+    )
 }
 impl<D: AccelerationDevice> Default for Streaming<D> {
     fn default() -> Self {
@@ -194,6 +240,7 @@ impl<D: AccelerationDevice> Default for Streaming<D> {
             queued: None,
             retired: None,
             old_materials: None,
+            retiring: None,
             progress: Arc::default(),
             pace: PagePace::default(),
         }
@@ -462,12 +509,20 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         };
         let stream = &mut self.streaming;
         stream.pace.observe(z);
-        if stream.old_materials.take().is_none()
-            && let Some(page) = stream.retired.as_mut()
-            && page.retire(PagePace::MAX_BATCH)
-        {
-            stream.retired = None;
+        let old_materials = stream.old_materials.take();
+        if let Some(page) = stream.retired.as_mut() {
+            let pressured = self.device.memory_report().is_some_and(|m| m.over_budget());
+            if let Some(limit) = retire_limit(old_materials.is_some(), pressured)
+                && page.retire(limit)
+            {
+                stream.retired = None;
+                if let Some(retiring) = stream.retiring.take() {
+                    let (level, message) = release_summary(&retiring, self.device.memory_report());
+                    crate::debug::log(level, "rhi", message);
+                }
+            }
         }
+        drop(old_materials);
         let request = if let Some(request) = stream.request {
             request
         } else {
@@ -674,6 +729,23 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             queued.page.assets.continue_cab(&mut previous.assets);
         }
         if let Some(previous) = self.resident.replace(queued.page) {
+            let peak = self.device.memory_report();
+            crate::debug::info(
+                "rhi",
+                format!(
+                    "page swap {:.1} -> {:.1} m, retiring {} BLAS, peak {}",
+                    previous.center,
+                    request.center,
+                    previous.page.resident_blas(),
+                    peak.map_or_else(|| "unreported".into(), |m| m.summary())
+                ),
+            );
+            stream.retiring = Some(Retiring {
+                center: previous.center,
+                started: std::time::Instant::now(),
+                blas: previous.page.resident_blas(),
+                peak,
+            });
             stream.retired = Some(previous.page);
             let _ = std::thread::Builder::new()
                 .name("release-page".into())
@@ -687,6 +759,19 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
 
 fn stride_margin(viewing: f64) -> f64 {
     PAGE_MARGIN.max(viewing * 0.375)
+}
+
+/// Bounded retirement spreads BLAS frees over redraws to avoid hitches.
+/// Once the adapter is oversubscribed every redraw is slow, so release the
+/// whole retired page at once instead of over hundreds of slow frames.
+fn retire_limit(releasing_materials: bool, pressured: bool) -> Option<usize> {
+    if pressured {
+        Some(usize::MAX)
+    } else if releasing_materials {
+        None
+    } else {
+        Some(PagePace::MAX_BATCH)
+    }
 }
 
 fn prefetch(center: f64, z: f64, speed: f64, margin: f64) -> Option<f64> {
@@ -757,6 +842,13 @@ mod tests {
         assert!(!sky_changed(&route, short.center, incoming));
         assert!(incoming < short.center + short.hold_distance());
         Ok(())
+    }
+    #[test]
+    fn oversubscribed_adapter_releases_the_retired_page_at_once() {
+        assert_eq!(retire_limit(true, false), None);
+        assert_eq!(retire_limit(false, false), Some(PagePace::MAX_BATCH));
+        assert_eq!(retire_limit(true, true), Some(usize::MAX));
+        assert_eq!(retire_limit(false, true), Some(usize::MAX));
     }
     #[test]
     fn dense_rt_page_scales_builds_to_the_remaining_redraws() {

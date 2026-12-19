@@ -288,11 +288,15 @@ impl Simulator<'_> {
         self.engine.timings = openbve_rhi::profile::finish();
         let t = self.engine.timings;
         if elapsed.as_millis() >= 150 && (t.frame < 10 || t.frame.is_multiple_of(8)) {
+            let memory = self
+                .engine
+                .memory_report()
+                .map_or_else(String::new, |m| format!(" {}", m.summary()));
             crate::debug::log(
                 crate::debug::Level::Warn,
                 "render",
                 format!(
-                    "slow frame {} elapsed={:.1}ms output={}x{} passes {:?} cpu_ms={:?} gpu_frame_ms={:?}",
+                    "slow frame {} elapsed={:.1}ms output={}x{} passes {:?} cpu_ms={:?} gpu_frame_ms={:?}{memory}",
                     t.frame,
                     elapsed.as_secs_f64() * 1000.,
                     size.width,

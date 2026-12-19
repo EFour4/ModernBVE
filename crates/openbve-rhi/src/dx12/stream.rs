@@ -172,6 +172,7 @@ impl Loader {
         let info = owner.info.clone();
         let caps = owner.caps;
         let settings = owner.settings;
+        let tally = owner.tally.clone();
         let progress = Arc::new(Progress::default());
         progress.bytes.store(
             images.iter().map(|a| a.rgba.len() as u64).sum(),
@@ -184,7 +185,14 @@ impl Loader {
                 let mut resident = Vec::new();
                 let (lease, release) = mpsc::channel();
                 let transfer = || -> Result<Complete> {
-                    let device = Dx12Device::queue_context(device, caps, info, None, settings)?;
+                    let device = Dx12Device::queue_context(
+                        device,
+                        caps,
+                        info,
+                        None,
+                        settings,
+                        (None, tally),
+                    )?;
                     let mut arrays = Vec::new();
                     let mut clock = timestamps::Clock::default();
                     crate::profile::switch(crate::profile::Pass::Upload);
@@ -406,6 +414,59 @@ fn adjacent_pages_reuse_unchanged_arrays_without_transfer_credit() -> Result<()>
     };
     assert!(same(0));
     assert!(!same(1));
+    Ok(())
+}
+
+#[test]
+fn retired_page_arrays_return_tracked_memory() -> Result<()> {
+    let device = Dx12Device::new(AdapterPreference::Warp)?;
+    let tracked = || device.memory_report().map_or(0, |m| m.tracked_device);
+    let page = |values: [u8; 2]| -> VecDeque<TextureArray> {
+        values
+            .map(|value| TextureArray {
+                width: 256,
+                height: 256,
+                layers: 4,
+                mip_levels: 1,
+                rgba: vec![value; 1 << 20],
+            })
+            .into()
+    };
+    let load = |images: VecDeque<TextureArray>| -> Result<Vec<Dx12Array>> {
+        let mut loader = Loader::start(device.0.clone(), images)?;
+        let start = std::time::Instant::now();
+        loop {
+            if let Some(result) = loader.pump(8 << 20)? {
+                return Ok(result);
+            }
+            assert!(start.elapsed() < Duration::from_secs(10));
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    // Loader threads free their placed arrays when the last lease drops.
+    let settle = |expected: u64| {
+        let start = std::time::Instant::now();
+        while tracked() != expected {
+            assert!(
+                start.elapsed() < Duration::from_secs(10),
+                "tracked {} bytes, expected {expected}",
+                tracked()
+            );
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    let baseline = tracked();
+    let first = load(page([1, 2]))?;
+    let one = tracked() - baseline;
+    assert!(one >= 2 << 20);
+    // The second page shares array 1 and uploads array 3.
+    let second = load(page([1, 3]))?;
+    let both = tracked();
+    assert!(both > baseline + one);
+    drop(first);
+    settle(both - one / 2);
+    drop(second);
+    settle(baseline);
     Ok(())
 }
 

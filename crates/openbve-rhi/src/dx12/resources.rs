@@ -4,6 +4,8 @@ use gpu_allocator::MemoryLocation;
 pub(super) struct Allocation {
     pub owner: Rc<Native>,
     resource: ManuallyDrop<ga::Resource>,
+    bytes: u64,
+    host: bool,
 }
 impl std::ops::Deref for Allocation {
     type Target = ID3D12Resource;
@@ -17,6 +19,7 @@ impl Drop for Allocation {
         // uses have completed and never accessed again.
         let resource = unsafe { ManuallyDrop::take(&mut self.resource) };
         let _ = self.owner.allocator.borrow_mut().free_resource(resource);
+        self.owner.tally.remove(self.bytes, self.host);
     }
 }
 
@@ -141,9 +144,14 @@ impl Native {
                 initial_state_or_layout: ga::ResourceStateOrBarrierLayout::ResourceState(state),
                 resource_type: &ga::ResourceType::Placed,
             })?;
+        let bytes = resource.size;
+        let host = location != MemoryLocation::GpuOnly;
+        self.tally.add(bytes, host);
         Ok(Allocation {
             owner: self.clone(),
             resource: ManuallyDrop::new(resource),
+            bytes,
+            host,
         })
     }
 

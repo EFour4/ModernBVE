@@ -79,6 +79,9 @@ struct Native {
     material: RefCell<Option<(Vec<u8>, ID3D12PipelineState)>>,
     caps: BackendCapabilities,
     info: crate::AdapterInfo,
+    // Loader queues share the tally but not the adapter interface.
+    adapter: Option<IDXGIAdapter3>,
+    tally: std::sync::Arc<crate::memory::Tally>,
 }
 
 fn output<T>(v: Option<T>) -> Result<T> {
@@ -192,7 +195,14 @@ impl Dx12Device {
                 info.hardware.host_visible_device_local_bytes = info.vram_bytes;
             }
         }
-        Self::queue_context(device, caps, info, validation, settings)
+        Self::queue_context(
+            device,
+            caps,
+            info,
+            validation,
+            settings,
+            (adapter.cast::<IDXGIAdapter3>().ok(), Default::default()),
+        )
     }
 
     // Each loader has its own queue, serial, descriptor heap and allocator.
@@ -203,6 +213,7 @@ impl Dx12Device {
         info: crate::AdapterInfo,
         validation: Option<validation::Messages>,
         settings: crate::GraphicsSettings,
+        (adapter, tally): (Option<IDXGIAdapter3>, std::sync::Arc<crate::memory::Tally>),
     ) -> Result<Self> {
         let allocator = ga::Allocator::new(&ga::AllocatorCreateDesc {
             device: ga::ID3D12DeviceVersion::Device(device.clone()),
@@ -278,6 +289,8 @@ impl Dx12Device {
                 ray_pipeline: Default::default(),
                 material: Default::default(),
                 caps,
+                adapter,
+                tally,
             }),
             Default::default(),
             Default::default(),
@@ -518,6 +531,13 @@ impl Device for Dx12Device {
 
     fn adapter_info(&self) -> crate::AdapterInfo {
         self.0.info.clone()
+    }
+    fn memory_report(&self) -> Option<crate::MemoryReport> {
+        let mut report = crate::MemoryReport::from_tally(&self.0.tally);
+        if let Some(adapter) = &self.0.adapter {
+            crate::dxgi::query_memory(adapter, &mut report);
+        }
+        Some(report)
     }
 
     fn upload_part(&self, part: crate::ArrayPart<'_, Dx12Array>) -> Result<()> {
