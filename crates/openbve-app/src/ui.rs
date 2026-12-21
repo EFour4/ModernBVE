@@ -93,7 +93,9 @@ impl TemporalSupport {
 
 fn assets_in(dir: &Path) -> PathBuf {
     let bundled = dir.join("assets");
-    if bundled.is_dir() {
+    // Require Languages/ before overriding a Cargo target/ build tree so a partial
+    // target/<profile>/assets/shaders-bin directory never shadows the reference assets.
+    if bundled.join("Languages").is_dir() {
         return bundled;
     }
     if dir.ends_with("Contents/MacOS")
@@ -113,11 +115,14 @@ fn assets_in(dir: &Path) -> PathBuf {
     {
         return repo.join("../reference/OpenBVE-master/assets");
     }
-    #[cfg(any(test, debug_assertions))]
-    if !bundled.is_dir() {
-        return Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../../../reference/OpenBVE-master/assets");
+    if bundled.is_dir() {
+        return bundled;
     }
+    #[cfg(any(test, debug_assertions))]
+    {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../reference/OpenBVE-master/assets")
+    }
+    #[cfg(not(any(test, debug_assertions)))]
     bundled
 }
 
@@ -183,6 +188,23 @@ fn portable_layout_uses_the_executable_directory() -> Result<()> {
     );
     std::fs::write(dir.join("OpenBveApi.dll"), [])?;
     assert_eq!(openbve_plugin_host::worker_for(&exe), Some(dir.join(name)));
+    Ok(())
+}
+
+#[test]
+fn partial_shaders_bin_dir_in_target_does_not_shadow_reference_assets() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let repo = temp.path().join("openbve-rs");
+    let release = repo.join("target/release");
+    std::fs::create_dir_all(release.join("assets/shaders-bin"))?;
+    std::fs::write(repo.join("Cargo.toml"), "[workspace]\n")?;
+    assert_eq!(
+        assets_in(&release),
+        repo.join("../reference/OpenBVE-master/assets")
+    );
+    // Once Languages/ exists (e.g. a real packaged layout), bundled assets win.
+    std::fs::create_dir_all(release.join("assets/Languages"))?;
+    assert_eq!(assets_in(&release), release.join("assets"));
     Ok(())
 }
 pub use openbve_rhi::desktop::controller_states as gamepads;
