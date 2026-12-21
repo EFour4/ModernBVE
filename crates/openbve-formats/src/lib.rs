@@ -11,6 +11,7 @@
 pub mod animated;
 pub mod cab;
 pub mod common;
+pub mod derived_cache;
 pub mod encoding;
 pub mod interface;
 pub mod mesh;

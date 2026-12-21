@@ -4,13 +4,13 @@
 //! (LICENSE-Studio-MIT). Keep the simulator's +Z and original winding since our
 //! projection is left-handed. Material and controller identity stay with the
 //! source batches, including Face2 culling overrides (BaseRenderer.cs 1602).
+mod derived;
 mod optimize;
 mod spline;
 #[cfg(test)]
 mod tests;
 
-use std::collections::HashMap;
-
+pub use derived::*;
 use glam::Vec3;
 use openbve_formats::{MeshVertex, StaticMesh32};
 use openbve_rhi::{BufferKind, Device, IndexedIndirect, RhiError};
@@ -37,16 +37,18 @@ pub const VERTEX_WORDS: usize = 9;
 pub const MAX_MESHLET_VERTICES: usize = 64;
 pub const MAX_MESHLET_TRIANGLES: usize = 126;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Meshlet {
     pub first_index: u32,
     pub index_count: u32,
     pub vertex_count: u32,
     pub min: Vec3,
     pub max: Vec3,
+    pub center: Vec3,
+    pub radius: f32,
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Lod {
     pub first_index: u32,
     pub index_count: u32,
@@ -66,7 +68,7 @@ impl Lod {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Batch {
     /// Index into the source mesh's material batches, or zero for bare triangles.
     pub source_batch: usize,
@@ -157,102 +159,87 @@ impl MeshAtlas {
     }
 
     pub fn insert(&mut self, mesh: &StaticMesh32) -> Result<Vec<Batch>, GeometryError> {
-        self.insert_levels(mesh, false)
+        self.insert_protected(mesh, MeshRole::General, None)
+    }
+
+    /// Insert a mesh with up to 3 safe edge-collapse LOD tiers while obeying the
+    /// Railway Geometry Protection Whitelist (cab interiors, rails, signals,
+    /// thin <= 3 cm catenary wires/droppers/poles, and coplanar < 15 mm decals).
+    pub fn insert_protected(
+        &mut self,
+        mesh: &StaticMesh32,
+        role: MeshRole,
+        source_hint: Option<&str>,
+    ) -> Result<Vec<Batch>, GeometryError> {
+        let derived = DerivedGeometry::build(mesh, role, source_hint, true, false)?;
+        self.append_derived(&derived)
     }
 
     /// Streaming always uses the original triangles. Avoid generating two
     /// unused simplifications per object, and consolidate adjacent equal
     /// materials like StaticObject.Optimize. Keep controller boundaries intact.
     pub fn insert_full_detail(&mut self, mesh: &StaticMesh32) -> Result<Vec<Batch>, GeometryError> {
-        self.insert_levels(mesh, true)
+        let derived = DerivedGeometry::build(mesh, MeshRole::General, None, false, true)?;
+        self.append_derived(&derived)
     }
 
-    fn insert_levels(
+    /// Append a pre-built or disk-cached `DerivedGeometry` directly into this atlas
+    /// by rebasing vertex and index offsets without re-welding or re-simplifying.
+    pub fn append_derived(
         &mut self,
-        mesh: &StaticMesh32,
-        full_only: bool,
+        derived: &DerivedGeometry,
     ) -> Result<Vec<Batch>, GeometryError> {
         let limit = u32::MAX as usize / 4;
-        if mesh.indices.is_empty()
-            || !mesh.indices.len().is_multiple_of(3)
-            || mesh
-                .indices
-                .iter()
-                .any(|&v| v as usize >= mesh.vertices.len())
+        if derived.indices.is_empty()
+            || !derived.indices.len().is_multiple_of(3)
+            || !derived.vertices.len().is_multiple_of(VERTEX_WORDS)
         {
             return Err(GeometryError::InvalidMesh);
         }
-        // Reserve address space for all three levels before mutating the atlas.
-        if mesh.indices.len() > (limit - self.indices.len()) / 3
-            || mesh.vertices.len() > (limit - self.vertices.len()) / VERTEX_WORDS
+        if derived.indices.len() > limit.saturating_sub(self.indices.len())
+            || derived.vertices.len() > limit.saturating_sub(self.vertices.len())
         {
             return Err(GeometryError::Capacity);
         }
-        let mut ranges: Vec<(usize, std::ops::Range<usize>, bool)> = vec![];
-        let mut cursor = 0;
-        for (index, b) in mesh.batches.iter().enumerate() {
-            let end = b
-                .first_index
-                .checked_add(b.index_count)
-                .ok_or(GeometryError::InvalidMesh)?;
-            if b.first_index != cursor
-                || end as usize > mesh.indices.len()
-                || b.index_count == 0
-                || !b.index_count.is_multiple_of(3)
-            {
-                return Err(GeometryError::InvalidMesh);
-            }
-            if full_only
-                && mesh.controllers.is_empty()
-                && let Some((source, indices, double)) = ranges.last_mut()
-                && *double == b.double_sided
-                && mesh.batches[*source].material == b.material
-            {
-                indices.end = end as usize;
-            } else {
-                ranges.push((index, cursor as usize..end as usize, b.double_sided));
-            }
-            cursor = end;
-        }
-        if ranges.is_empty() {
-            ranges.push((0, 0..mesh.indices.len(), false));
-        } else if cursor as usize != mesh.indices.len() {
-            return Err(GeometryError::InvalidMesh);
-        }
+        let vertex_base = (self.vertices.len() / VERTEX_WORDS) as u32;
+        let index_base = self.indices.len() as u32;
+        let added_verts = derived.vertices.len() / VERTEX_WORDS;
 
-        // Weld only equal packed attributes. Distinct UVs and face-corner
-        // normals can share positions but must never share a vertex fetch.
-        let packed = mesh
-            .vertices
-            .iter()
-            .map(Packed::new)
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut welded = HashMap::new();
-        let mut ids = vec![None; packed.len()];
-        let mut result = Vec::with_capacity(ranges.len());
-        for (source_batch, range, double_sided) in ranges {
-            let mut faces: Vec<[u32; 3]> = mesh.indices[range]
-                .as_chunks::<3>()
-                .0
-                .iter()
-                .map(|a| a.map(|v| *welded.entry(packed[v as usize]).or_insert(v)))
-                .collect();
-            let mut lods = Vec::with_capacity(3);
-            loop {
-                optimize::reorder(&mut faces);
-                lods.push(self.append_level(&faces, &packed, &mut ids));
-                if full_only || lods.len() == 3 {
-                    break;
-                }
-                let coarse = optimize::simplify(&faces, &packed);
-                if coarse.len() >= faces.len() || coarse.is_empty() {
-                    break;
-                }
-                faces = coarse;
+        self.vertices.extend_from_slice(&derived.vertices);
+        match (&mut self.light_uv, &derived.light_uv) {
+            (Some(dst), Some(src)) => dst.extend_from_slice(src),
+            (Some(dst), None) => dst.resize(dst.len() + added_verts * 2, 0),
+            (None, Some(src)) => {
+                let mut uv = vec![0u32; vertex_base as usize * 2 + src.len()];
+                uv[vertex_base as usize * 2..].copy_from_slice(src);
+                self.light_uv = Some(uv);
             }
+            (None, None) => {}
+        }
+        self.indices
+            .extend(derived.indices.iter().map(|&idx| idx + vertex_base));
+
+        let mut result = Vec::with_capacity(derived.batches.len());
+        for batch in &derived.batches {
+            let lods = batch
+                .lods
+                .iter()
+                .map(|lod| Lod {
+                    first_index: lod.first_index + index_base,
+                    index_count: lod.index_count,
+                    meshlets: lod
+                        .meshlets
+                        .iter()
+                        .map(|m| Meshlet {
+                            first_index: m.first_index + index_base,
+                            ..m.clone()
+                        })
+                        .collect(),
+                })
+                .collect();
             result.push(Batch {
-                source_batch,
-                double_sided,
+                source_batch: batch.source_batch,
+                double_sided: batch.double_sided,
                 lods,
             });
         }
@@ -270,6 +257,7 @@ impl MeshAtlas {
         let mut rest = faces;
         while !rest.is_empty() {
             let mut set = Vec::with_capacity(MAX_MESHLET_VERTICES);
+            let mut positions = Vec::with_capacity(MAX_MESHLET_VERTICES);
             let start = self.indices.len() as u32;
             let mut min = Vec3::splat(f32::INFINITY);
             let mut max = -min;
@@ -281,9 +269,11 @@ impl MeshAtlas {
                 for &v in tri {
                     let vertex = packed[v as usize];
                     if !set.contains(&v) {
+                        let p = vertex.position();
                         set.push(v);
-                        min = min.min(vertex.position());
-                        max = max.max(vertex.position());
+                        positions.push(p);
+                        min = min.min(p);
+                        max = max.max(p);
                     }
                     // First-use order keeps the vertex fetch stream contiguous.
                     let id = ids[v as usize].get_or_insert_with(|| {
@@ -299,6 +289,12 @@ impl MeshAtlas {
                     self.indices.push(*id);
                 }
             }
+            let center = (min + max) * 0.5;
+            let radius = positions
+                .iter()
+                .map(|p| p.distance_squared(center))
+                .fold(0.0f32, f32::max)
+                .sqrt();
             let index_count = self.indices.len() as u32 - start;
             meshlets.push(Meshlet {
                 first_index: start,
@@ -306,6 +302,8 @@ impl MeshAtlas {
                 vertex_count: set.len() as u32,
                 min,
                 max,
+                center,
+                radius,
             });
             rest = &rest[index_count as usize / 3..];
         }
@@ -315,4 +313,17 @@ impl MeshAtlas {
             meshlets,
         }
     }
+}
+
+fn compute_inferred_wrap(mesh: &StaticMesh32) -> [bool; 2] {
+    let mut inferred = [false; 2];
+    for v in mesh
+        .indices
+        .iter()
+        .filter_map(|&i| mesh.vertices.get(i as usize))
+    {
+        inferred[0] |= !(0.0..=1.0).contains(&v.uv.x);
+        inferred[1] |= !(0.0..=1.0).contains(&v.uv.y);
+    }
+    inferred
 }

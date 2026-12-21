@@ -966,6 +966,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "lz4_flex"
+version = "0.14.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1443,6 +1449,7 @@ dependencies = [
  "ab_glyph",
  "anyhow",
  "arboard",
+ "blake3",
  "getrandom",
  "glam",
  "image",
@@ -1477,13 +1484,16 @@ dependencies = [
 name = "openbve-formats"
 version = "1.14.1-rs.4.beta.4.hotfix.1"
 dependencies = [
+ "blake3",
  "chardetng",
  "encoding_rs",
  "flate2",
  "glam",
  "image",
+ "lz4_flex",
  "openbve-math",
  "roxmltree",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 
@@ -1528,11 +1538,14 @@ name = "openbve-render"
 version = "1.14.1-rs.4.beta.4.hotfix.1"
 dependencies = [
  "anyhow",
+ "blake3",
  "glam",
  "image",
+ "lz4_flex",
  "openbve-formats",
  "openbve-math",
  "openbve-rhi",
+ "tempfile",
  "thiserror 2.0.21",
 ]
 

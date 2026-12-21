@@ -515,6 +515,8 @@ fn ray_volume_keeps_offscreen_casters_and_reflections() -> anyhow::Result<()> {
     let point = |p| Meshlet {
         min: p,
         max: p,
+        center: p,
+        radius: 0.,
         first_index: 0,
         index_count: 3,
         vertex_count: 3,

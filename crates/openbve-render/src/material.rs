@@ -3,9 +3,243 @@
 //! uploads the level-zero image and generates mips. Keep keyed alpha intact
 //! and store premultiplied color so hardware filtering never mixes hidden RGB.
 use crate::{Draw, RenderError::Invalid, Surface, frame::Result, texture::mips};
-use openbve_formats::{BlendMode, GlowAttenuation, Material, RawImageRgba8, TransparencyClass};
+use openbve_formats::{
+    BlendMode, GlowAttenuation, Material, RawImageRgba8, TransparencyClass,
+    derived_cache::{self, DerivedBucket, DerivedKey, DerivedStore},
+};
 use openbve_rhi::{BufferKind, Device, Shader, TextureArray};
 use std::collections::VecDeque;
+
+/// Schema version for encoded `DerivedMipBlob` binary payloads.
+pub const DERIVED_MIP_SCHEMA_VERSION: u32 = 1;
+const DERIVED_MIP_MAGIC: [u8; 4] = *b"MBVM";
+
+/// Inputs configuring ranked texture array allocation and optional derived mip caching.
+pub struct TexturePreparePlan<'a> {
+    pub target: u64,
+    pub budget: u64,
+    pub pinned: &'a [ImageId],
+    pub focus: &'a [ImageId],
+    pub detail: &'a [ImageId],
+    pub foreground: bool,
+    pub cache_keys: Option<&'a [Option<TextureCacheKey>]>,
+    pub store: Option<&'a DerivedStore>,
+}
+
+/// Content-addressed texture key combining source file BLAKE3 with color-key/mask/BC7 parameters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct TextureCacheKey {
+    pub content_blake3: [u8; 32],
+    pub decode_params_hash: [u8; 32],
+}
+
+impl TextureCacheKey {
+    /// Build a key from metadata-indexed source file hashes and color-key/mask/BC7 settings.
+    pub fn from_source(
+        content_blake3: [u8; 32],
+        mask_blake3: Option<[u8; 32]>,
+        transparent_color: Option<[u8; 3]>,
+        bc7: bool,
+    ) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(b"MBVEDRV1-TEX-SRC");
+        match mask_blake3 {
+            Some(m) => {
+                h.update(&[1]);
+                h.update(&m);
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+        match transparent_color {
+            Some(rgb) => {
+                h.update(&[1]);
+                h.update(&rgb);
+            }
+            None => {
+                h.update(&[0]);
+            }
+        }
+        h.update(&[u8::from(bc7)]);
+        Self {
+            content_blake3,
+            decode_params_hash: *h.finalize().as_bytes(),
+        }
+    }
+
+    /// Fallback content key directly from decoded RGBA8 pixels (used when no source path exists).
+    pub fn from_image(image: &RawImageRgba8, bc7: bool) -> Self {
+        let mut h = blake3::Hasher::new();
+        h.update(&image.width.to_le_bytes());
+        h.update(&image.height.to_le_bytes());
+        h.update(&[transparency_tag(image.transparency)]);
+        h.update(&image.rgba);
+        let content_blake3 = *h.finalize().as_bytes();
+        let mut ph = blake3::Hasher::new();
+        ph.update(b"MBVEDRV1-TEX-MEM");
+        ph.update(&[u8::from(bc7)]);
+        Self {
+            content_blake3,
+            decode_params_hash: *ph.finalize().as_bytes(),
+        }
+    }
+}
+
+/// Cached RGBA8 premultiplied mip chain + reflection tile + alpha-coverage cutout mask.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivedMipBlob {
+    pub native_width: u32,
+    pub native_height: u32,
+    pub extent_width: u32,
+    pub extent_height: u32,
+    pub mip_levels: u32,
+    pub transparency: TransparencyClass,
+    pub reflection_tile: Option<Vec<u32>>,
+    pub cutout_mask: Vec<u32>,
+    pub mip_rgba: Vec<u8>,
+}
+
+impl DerivedMipBlob {
+    pub fn encode(&self) -> Vec<u8> {
+        let tile_len = self.reflection_tile.as_ref().map_or(0, Vec::len);
+        let mut out = Vec::with_capacity(
+            40 + tile_len * 4 + self.cutout_mask.len() * 4 + self.mip_rgba.len(),
+        );
+        out.extend_from_slice(&DERIVED_MIP_MAGIC);
+        out.extend_from_slice(&DERIVED_MIP_SCHEMA_VERSION.to_le_bytes());
+        out.extend_from_slice(&self.native_width.to_le_bytes());
+        out.extend_from_slice(&self.native_height.to_le_bytes());
+        out.extend_from_slice(&self.extent_width.to_le_bytes());
+        out.extend_from_slice(&self.extent_height.to_le_bytes());
+        out.extend_from_slice(&self.mip_levels.to_le_bytes());
+        out.push(transparency_tag(self.transparency));
+        out.push(u8::from(self.reflection_tile.is_some()));
+        out.extend_from_slice(&[0, 0]);
+        out.extend_from_slice(&(self.cutout_mask.len() as u32).to_le_bytes());
+        out.extend_from_slice(&(self.mip_rgba.len() as u32).to_le_bytes());
+        if let Some(tile) = &self.reflection_tile {
+            for &w in tile {
+                out.extend_from_slice(&w.to_le_bytes());
+            }
+        }
+        for &w in &self.cutout_mask {
+            out.extend_from_slice(&w.to_le_bytes());
+        }
+        out.extend_from_slice(&self.mip_rgba);
+        out
+    }
+
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < 40 || bytes[0..4] != DERIVED_MIP_MAGIC {
+            return None;
+        }
+        let u32_at = |off: usize| -> Option<u32> {
+            let s = bytes.get(off..off + 4)?;
+            Some(u32::from_le_bytes([s[0], s[1], s[2], s[3]]))
+        };
+        if u32_at(4)? != DERIVED_MIP_SCHEMA_VERSION {
+            return None;
+        }
+        let native_width = u32_at(8)?;
+        let native_height = u32_at(12)?;
+        let extent_width = u32_at(16)?;
+        let extent_height = u32_at(20)?;
+        let mip_levels = u32_at(24)?;
+        let transparency = transparency_from_tag(*bytes.get(28)?)?;
+        let has_tile = *bytes.get(29)? != 0;
+        let mask_words = u32_at(32)? as usize;
+        let mip_bytes = u32_at(36)? as usize;
+
+        let mut cursor = 40usize;
+        let reflection_tile = if has_tile {
+            let tile_bytes = 256usize * 4;
+            let raw = bytes.get(cursor..cursor.checked_add(tile_bytes)?)?;
+            cursor += tile_bytes;
+            Some(
+                raw.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| u32::from_le_bytes(*c))
+                    .collect(),
+            )
+        } else {
+            None
+        };
+        let mask_byte_len = mask_words.checked_mul(4)?;
+        let raw_mask = bytes.get(cursor..cursor.checked_add(mask_byte_len)?)?;
+        cursor += mask_byte_len;
+        let cutout_mask = raw_mask
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
+            .collect();
+        let mip_rgba = bytes.get(cursor..cursor.checked_add(mip_bytes)?)?.to_vec();
+        cursor += mip_bytes;
+        if cursor != bytes.len() {
+            return None;
+        }
+        Some(Self {
+            native_width,
+            native_height,
+            extent_width,
+            extent_height,
+            mip_levels,
+            transparency,
+            reflection_tile,
+            cutout_mask,
+            mip_rgba,
+        })
+    }
+}
+
+fn transparency_tag(class: TransparencyClass) -> u8 {
+    match class {
+        TransparencyClass::Opaque => 0,
+        TransparencyClass::PartialCutout => 1,
+        TransparencyClass::SmoothAlpha => 2,
+    }
+}
+
+fn transparency_from_tag(tag: u8) -> Option<TransparencyClass> {
+    match tag {
+        0 => Some(TransparencyClass::Opaque),
+        1 => Some(TransparencyClass::PartialCutout),
+        2 => Some(TransparencyClass::SmoothAlpha),
+        _ => None,
+    }
+}
+
+fn derived_mip_key(
+    cache_key: TextureCacheKey,
+    native: [u32; 2],
+    extent: [u32; 2],
+    mip_levels: u32,
+    transparency: TransparencyClass,
+    want_tile: bool,
+    want_mask: bool,
+) -> DerivedKey {
+    let mut h = blake3::Hasher::new();
+    h.update(b"MBVEDRV1-MIP-PARAMS");
+    h.update(&cache_key.decode_params_hash);
+    h.update(&native[0].to_le_bytes());
+    h.update(&native[1].to_le_bytes());
+    h.update(&extent[0].to_le_bytes());
+    h.update(&extent[1].to_le_bytes());
+    h.update(&mip_levels.to_le_bytes());
+    h.update(&[
+        transparency_tag(transparency),
+        u8::from(want_tile),
+        u8::from(want_mask),
+    ]);
+    DerivedKey {
+        schema_version: DERIVED_MIP_SCHEMA_VERSION,
+        asset_content_blake3: cache_key.content_blake3,
+        params_hash: *h.finalize().as_bytes(),
+        lod_policy_version: crate::geometry::LOD_POLICY_VERSION,
+    }
+}
 
 mod groups;
 
@@ -389,15 +623,27 @@ impl PreparedTextures {
         detail: &[ImageId],
         foreground: bool,
     ) -> Result<Self> {
-        let (arrays, layers, masks) = prepare_ranked(
+        let store = derived_cache::global();
+        Self::prioritized_with_plan(
             images,
-            target.min(budget),
-            budget,
-            pinned,
-            focus,
-            detail,
-            foreground,
-        )?;
+            TexturePreparePlan {
+                target,
+                budget,
+                pinned,
+                focus,
+                detail,
+                foreground,
+                cache_keys: None,
+                store: store.as_deref(),
+            },
+        )
+    }
+
+    pub fn prioritized_with_plan(
+        images: Vec<RawImageRgba8>,
+        plan: TexturePreparePlan<'_>,
+    ) -> Result<Self> {
+        let (arrays, layers, masks) = prepare_ranked(images, plan)?;
         let source = material_shader_source(arrays.len());
         let program =
             openbve_rhi::MaterialProgram::new(Shader::new(&source, "shade"), arrays.len())?;
@@ -407,6 +653,39 @@ impl PreparedTextures {
             masks,
             program,
         })
+    }
+
+    /// Deterministic digest over all packed mip arrays, layer metadata, and masks
+    /// for cold-vs-warm derived cache verification.
+    pub fn content_digest(&self) -> [u8; 32] {
+        let mut h = blake3::Hasher::new();
+        h.update(&(self.arrays.len() as u64).to_le_bytes());
+        for a in &self.arrays {
+            h.update(&a.width.to_le_bytes());
+            h.update(&a.height.to_le_bytes());
+            h.update(&a.layers.to_le_bytes());
+            h.update(&a.mip_levels.to_le_bytes());
+            h.update(&(a.rgba.len() as u64).to_le_bytes());
+            h.update(&a.rgba);
+        }
+        h.update(&(self.layers.len() as u64).to_le_bytes());
+        for l in &self.layers {
+            h.update(&l.address.to_le_bytes());
+            h.update(&l.reflection.to_le_bytes());
+            h.update(&l.mask.to_le_bytes());
+            h.update(&[transparency_tag(l.class)]);
+            h.update(&l.residency.native[0].to_le_bytes());
+            h.update(&l.residency.native[1].to_le_bytes());
+            h.update(&l.residency.extent[0].to_le_bytes());
+            h.update(&l.residency.extent[1].to_le_bytes());
+            h.update(&l.residency.first_mip.to_le_bytes());
+            h.update(&l.residency.levels.to_le_bytes());
+        }
+        h.update(&(self.masks.len() as u64).to_le_bytes());
+        for &w in &self.masks {
+            h.update(&w.to_le_bytes());
+        }
+        *h.finalize().as_bytes()
     }
     pub fn bytes(&self) -> u64 {
         self.arrays
@@ -685,17 +964,32 @@ fn prepare(
     budget: u64,
     pinned: &[ImageId],
 ) -> Result<(Vec<TextureArray>, Vec<Layer>, Vec<u32>)> {
-    prepare_ranked(images, target, budget, pinned, &[], &[], false)
+    prepare_ranked(
+        images,
+        TexturePreparePlan {
+            target,
+            budget,
+            pinned,
+            focus: &[],
+            detail: &[],
+            foreground: false,
+            cache_keys: None,
+            store: None,
+        },
+    )
 }
 fn prepare_ranked(
     images: Vec<RawImageRgba8>,
-    target: u64,
-    budget: u64,
-    pinned: &[ImageId],
-    focus: &[ImageId],
-    detail: &[ImageId],
-    foreground: bool,
+    plan: TexturePreparePlan<'_>,
 ) -> Result<(Vec<TextureArray>, Vec<Layer>, Vec<u32>)> {
+    let target = plan.target.min(plan.budget);
+    let budget = plan.budget;
+    let pinned = plan.pinned;
+    let focus = plan.focus;
+    let detail = plan.detail;
+    let foreground = plan.foreground;
+    let cache_keys = plan.cache_keys;
+    let store = plan.store;
     let mut keep = vec![false; images.len()];
     for &ImageId(id) in pinned {
         *keep.get_mut(id).ok_or(Invalid("pinned image index"))? = true;
@@ -748,41 +1042,25 @@ fn prepare_ranked(
         Err(crate::RenderError::MaterialBudget { .. }) if target < budget => allocate(budget)?,
         result => result?,
     };
-    let mut metadata = Vec::with_capacity(images.len());
-    let mut masks = Vec::new();
-    let mut colors = Vec::new();
-    let mut jobs: Vec<Vec<RawImageRgba8>> = (0..arrays.len()).map(|_| Vec::new()).collect();
-    for (image, group) in images.into_iter().zip(assignments) {
+    struct MipJob {
+        index: usize,
+        image: RawImageRgba8,
+        cache_key: Option<TextureCacheKey>,
+        want_tile: bool,
+        want_mask: bool,
+    }
+    let image_count = images.len();
+    let mut metadata = Vec::with_capacity(image_count);
+    let mut jobs: Vec<Vec<MipJob>> = (0..arrays.len()).map(|_| Vec::new()).collect();
+    for (index, (image, group)) in images.into_iter().zip(assignments).enumerate() {
         let array = &mut arrays[group];
         // Zero means no texture. The low eleven bits of address-1
         // select one of up to 2048 layers in the chosen array.
         let address = 1 + ((group as u32) << 11) + array.layers;
         array.layers += 1;
         let class = image.transparency;
-        let reflection = if tiles && image.width >= 16 && image.height >= 16 {
-            let id = colors.len() / 256 + 1;
-            reflection_tile(&image, &mut colors);
-            id as u32
-        } else {
-            0
-        };
-        let mask = if class == TransparencyClass::PartialCutout {
-            let offset = masks.len() as u32 + 1;
-            masks.extend([image.width, image.height]);
-            masks.extend(image.rgba.chunks(32 * 4).map(|chunk| {
-                chunk
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .enumerate()
-                    .fold(0u32, |bits, (i, pixel)| {
-                        bits | (u32::from(pixel[3] >= 128) << i)
-                    })
-            }));
-            offset
-        } else {
-            0
-        };
+        let want_tile = tiles && image.width >= 16 && image.height >= 16;
+        let want_mask = class == TransparencyClass::PartialCutout;
         let mut first_mip = 0;
         if image.width > array.width && image.height > array.height {
             while (image.width >> first_mip) > array.width
@@ -799,18 +1077,36 @@ fn prepare_ranked(
                 levels: array.mip_levels,
                 alpha: class,
             },
-            reflection,
+            reflection: 0,
             class,
-            mask,
+            mask: 0,
             address,
         });
-        jobs[group].push(image);
+        let cache_key = cache_keys.and_then(|slice| slice.get(index).copied().flatten());
+        jobs[group].push(MipJob {
+            index,
+            image,
+            cache_key,
+            want_tile,
+            want_mask,
+        });
     }
     // A large scene can contain billions of expanded texels, often concentrated
     // in one or two large arrays. Pre-size each array and distribute individual
     // layers across all workers (largest first) with disjoint output slices so
     // no single big array bottlenecks mip preparation on one core.
-    let mut tasks: Vec<(u32, u32, RawImageRgba8, &mut [u8])> = Vec::with_capacity(metadata.len());
+    struct MipTask<'a> {
+        index: usize,
+        width: u32,
+        height: u32,
+        mip_levels: u32,
+        image: RawImageRgba8,
+        cache_key: Option<TextureCacheKey>,
+        want_tile: bool,
+        want_mask: bool,
+        dst: &'a mut [u8],
+    }
+    let mut tasks: Vec<MipTask<'_>> = Vec::with_capacity(image_count);
     for (array, job) in arrays.iter_mut().zip(jobs) {
         if job.is_empty() {
             continue;
@@ -829,30 +1125,44 @@ fn prepare_ranked(
         // single-threaded Vec::resize so page faults execute in parallel across
         // the mip worker threads when filling each layer slice.
         array.rgba = vec![0; total];
-        let (width, height) = (array.width, array.height);
-        for (image, dst) in job
+        let (width, height, mip_levels) = (array.width, array.height, array.mip_levels);
+        for (item, dst) in job
             .into_iter()
             .zip(array.rgba.chunks_exact_mut(layer_bytes))
         {
-            tasks.push((width, height, image, dst));
+            tasks.push(MipTask {
+                index: item.index,
+                width,
+                height,
+                mip_levels,
+                image: item.image,
+                cache_key: item.cache_key,
+                want_tile: item.want_tile,
+                want_mask: item.want_mask,
+                dst,
+            });
         }
     }
     tasks.sort_unstable_by(|a, b| {
-        b.3.len()
-            .max(b.2.rgba.len())
-            .cmp(&a.3.len().max(a.2.rgba.len()))
+        b.dst
+            .len()
+            .max(b.image.rgba.len())
+            .cmp(&a.dst.len().max(a.image.rgba.len()))
     });
-    std::thread::scope(|scope| -> Result<()> {
+
+    type AuxResult = (usize, Option<Vec<u32>>, Vec<u32>);
+    let mut aux: Vec<(Option<Vec<u32>>, Vec<u32>)> = vec![(None, Vec::new()); image_count];
+    let collected: Vec<AuxResult> = std::thread::scope(|scope| -> Result<Vec<AuxResult>> {
         let count = if foreground {
             openbve_rhi::hardware::loading_workers()
         } else {
             openbve_rhi::hardware::workers()
         }
         .max(1);
-        let mut batches: Vec<Vec<_>> = (0..count).map(|_| Vec::new()).collect();
+        let mut batches: Vec<Vec<MipTask<'_>>> = (0..count).map(|_| Vec::new()).collect();
         let mut loads = vec![0u64; count];
         for task in tasks {
-            let weight = task.3.len().max(task.2.rgba.len()) as u64;
+            let weight = task.dst.len().max(task.image.rgba.len()) as u64;
             let bin = loads
                 .iter()
                 .enumerate()
@@ -866,24 +1176,113 @@ fn prepare_ranked(
             workers.push(
                 std::thread::Builder::new()
                     .name("page-mips".into())
-                    .spawn_scoped(scope, move || {
+                    .spawn_scoped(scope, move || -> Result<Vec<AuxResult>> {
                         if !foreground {
                             openbve_rhi::hardware::background();
                         }
-                        batch
-                            .into_iter()
-                            .try_for_each(|(w, h, image, dst)| fill_layer(w, h, image, dst))
+                        let mut out = Vec::with_capacity(batch.len());
+                        for task in batch {
+                            let MipTask {
+                                index,
+                                width,
+                                height,
+                                mip_levels,
+                                image,
+                                cache_key,
+                                want_tile,
+                                want_mask,
+                                dst,
+                            } = task;
+                            let native = [image.width, image.height];
+                            let class = image.transparency;
+                            let derived_key = store.map(|_| {
+                                let ck = cache_key
+                                    .unwrap_or_else(|| TextureCacheKey::from_image(&image, false));
+                                derived_mip_key(
+                                    ck,
+                                    native,
+                                    [width, height],
+                                    mip_levels,
+                                    class,
+                                    want_tile,
+                                    want_mask,
+                                )
+                            });
+                            if let (Some(store), Some(dkey)) = (store, derived_key)
+                                && let Some(bytes) = store.get(DerivedBucket::Mips, &dkey)
+                                && let Some(blob) = DerivedMipBlob::decode(&bytes)
+                                && blob.mip_rgba.len() == dst.len()
+                                && blob.extent_width == width
+                                && blob.extent_height == height
+                                && blob.mip_levels == mip_levels
+                                && blob.transparency == class
+                                && blob.reflection_tile.is_some() == want_tile
+                                && blob.cutout_mask.is_empty() != want_mask
+                            {
+                                dst.copy_from_slice(&blob.mip_rgba);
+                                out.push((index, blob.reflection_tile, blob.cutout_mask));
+                                continue;
+                            }
+
+                            let tile = want_tile.then(|| {
+                                let mut buf = Vec::with_capacity(256);
+                                reflection_tile(&image, &mut buf);
+                                buf
+                            });
+                            let mask = if want_mask {
+                                cutout_mask_words(&image)
+                            } else {
+                                Vec::new()
+                            };
+                            fill_layer(width, height, image, dst)?;
+                            if let (Some(store), Some(dkey)) = (store, derived_key) {
+                                let blob = DerivedMipBlob {
+                                    native_width: native[0],
+                                    native_height: native[1],
+                                    extent_width: width,
+                                    extent_height: height,
+                                    mip_levels,
+                                    transparency: class,
+                                    reflection_tile: tile.clone(),
+                                    cutout_mask: mask.clone(),
+                                    mip_rgba: dst.to_vec(),
+                                };
+                                let encoded = blob.encode();
+                                let _ = store.put(DerivedBucket::Mips, &dkey, &encoded);
+                            }
+                            out.push((index, tile, mask));
+                        }
+                        Ok(out)
                     })
                     .map_err(|_| Invalid("starting texture worker"))?,
             );
         }
+        let mut results = Vec::with_capacity(image_count);
         for worker in workers {
-            worker
+            let chunk = worker
                 .join()
                 .map_err(|_| Invalid("texture worker interrupted"))??;
+            results.extend(chunk);
         }
-        Ok(())
+        Ok(results)
     })?;
+    for (index, tile, mask) in collected {
+        aux[index] = (tile, mask);
+    }
+    let mut colors = Vec::new();
+    let mut masks = Vec::new();
+    for (layer, (tile, mask)) in metadata.iter_mut().zip(aux) {
+        if let Some(tile) = tile {
+            let id = colors.len() / 256 + 1;
+            colors.extend(tile);
+            layer.reflection = id as u32;
+        }
+        if !mask.is_empty() {
+            let offset = masks.len() as u32 + 1;
+            masks.extend(mask);
+            layer.mask = offset;
+        }
+    }
     if !colors.is_empty() {
         for layer in &mut metadata {
             if layer.mask != 0 {
@@ -894,6 +1293,22 @@ fn prepare_ranked(
         masks = colors;
     }
     Ok((arrays, metadata, masks))
+}
+
+fn cutout_mask_words(image: &RawImageRgba8) -> Vec<u32> {
+    let mut out = Vec::with_capacity(2 + image.rgba.len().div_ceil(128));
+    out.extend([image.width, image.height]);
+    out.extend(image.rgba.chunks(32 * 4).map(|chunk| {
+        chunk
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .enumerate()
+            .fold(0u32, |bits, (i, pixel)| {
+                bits | (u32::from(pixel[3] >= 128) << i)
+            })
+    }));
+    out
 }
 
 fn reflection_tile(image: &RawImageRgba8, output: &mut Vec<u32>) {
@@ -1033,12 +1448,16 @@ mod tests {
         for (limit, full) in [(1 << 19, true), (1 << 17, false)] {
             let (_, layers, _) = prepare_ranked(
                 vec![sheet.clone()],
-                limit,
-                limit,
-                &[],
-                &[],
-                &[ImageId(0)],
-                false,
+                TexturePreparePlan {
+                    target: limit,
+                    budget: limit,
+                    pinned: &[],
+                    focus: &[],
+                    detail: &[ImageId(0)],
+                    foreground: false,
+                    cache_keys: None,
+                    store: None,
+                },
             )?;
             assert_eq!(layers[0].residency.first_mip == 0, full);
         }
@@ -1194,6 +1613,134 @@ mod tests {
             &[0, 0, 0, 0, 255, 0, 254, 255, 128, 0, 127, 128]
         );
         assert_eq!(&by_id(1)[..], &[0, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[test]
+    fn derived_mip_cache_roundtrip_is_byte_identical_and_self_heals() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let store = DerivedStore::open(dir.path().join("derived"));
+        let make_images = || -> anyhow::Result<Vec<RawImageRgba8>> {
+            let mut cutout = RawImageRgba8 {
+                width: 32,
+                height: 32,
+                rgba: (0..32 * 32)
+                    .flat_map(|i| {
+                        if i % 5 == 0 {
+                            [255, 0, 255, 255]
+                        } else {
+                            [(i * 7) as u8, (i * 13) as u8, (i * 19) as u8, 255]
+                        }
+                    })
+                    .collect(),
+                transparency: TransparencyClass::Opaque,
+            };
+            cutout.apply_color_key([255, 0, 255])?;
+            let opaque = RawImageRgba8 {
+                width: 32,
+                height: 16,
+                rgba: (0..32 * 16)
+                    .flat_map(|i| [(i * 3) as u8, (i * 5) as u8, (i * 11) as u8, 255])
+                    .collect(),
+                transparency: TransparencyClass::Opaque,
+            };
+            let smooth = RawImageRgba8 {
+                width: 16,
+                height: 16,
+                rgba: (0..16 * 16)
+                    .flat_map(|i| [200, 140, 80, ((i * 17) & 0xff) as u8])
+                    .collect(),
+                transparency: TransparencyClass::SmoothAlpha,
+            };
+            Ok(vec![cutout, opaque, smooth])
+        };
+
+        let keys: Vec<Option<TextureCacheKey>> = (0..3u8)
+            .map(|i| {
+                Some(TextureCacheKey::from_source(
+                    [i + 10; 32],
+                    None,
+                    (i == 0).then_some([255, 0, 255]),
+                    false,
+                ))
+            })
+            .collect();
+
+        // Uncached baseline.
+        let baseline = PreparedTextures::prioritized_with_plan(
+            make_images()?,
+            TexturePreparePlan {
+                target: 64 << 20,
+                budget: 64 << 20,
+                pinned: &[ImageId(0)],
+                focus: &[],
+                detail: &[],
+                foreground: true,
+                cache_keys: None,
+                store: None,
+            },
+        )?;
+
+        // Cold cached run: 3 misses, populates disk cache.
+        let cold = PreparedTextures::prioritized_with_plan(
+            make_images()?,
+            TexturePreparePlan {
+                target: 64 << 20,
+                budget: 64 << 20,
+                pinned: &[ImageId(0)],
+                focus: &[],
+                detail: &[],
+                foreground: true,
+                cache_keys: Some(&keys),
+                store: Some(&store),
+            },
+        )?;
+        assert_eq!(store.stats().mip_misses, 3);
+        assert_eq!(store.stats().mip_hits, 0);
+        assert_eq!(cold.content_digest(), baseline.content_digest());
+
+        // Warm cached run: 3 hits, byte-identical arrays, layers, tiles, and cutout masks.
+        let warm = PreparedTextures::prioritized_with_plan(
+            make_images()?,
+            TexturePreparePlan {
+                target: 64 << 20,
+                budget: 64 << 20,
+                pinned: &[ImageId(0)],
+                focus: &[],
+                detail: &[],
+                foreground: true,
+                cache_keys: Some(&keys),
+                store: Some(&store),
+            },
+        )?;
+        assert_eq!(store.stats().mip_hits, 3);
+        assert_eq!(warm.content_digest(), baseline.content_digest());
+
+        // Corrupt every cached mip file -> self-heals cleanly and stays byte-identical.
+        let mips_dir = store.root().join("mips");
+        for shard in std::fs::read_dir(&mips_dir)? {
+            let shard = shard?.path();
+            if shard.is_dir() {
+                for entry in std::fs::read_dir(shard)? {
+                    std::fs::write(entry?.path(), b"MBVEDRV1-broken")?;
+                }
+            }
+        }
+        let healed = PreparedTextures::prioritized_with_plan(
+            make_images()?,
+            TexturePreparePlan {
+                target: 64 << 20,
+                budget: 64 << 20,
+                pinned: &[ImageId(0)],
+                focus: &[],
+                detail: &[],
+                foreground: true,
+                cache_keys: Some(&keys),
+                store: Some(&store),
+            },
+        )?;
+        assert_eq!(healed.content_digest(), baseline.content_digest());
+        assert!(store.stats().corrupt_heals >= 3);
         Ok(())
     }
 

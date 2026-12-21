@@ -1352,6 +1352,19 @@ impl Engine<'_> {
             .clamp(2, 100) as f64;
         self.cab_sway = config.get("simulation", "cabSway") != Some("false");
         self.ui.console.disabled = config.get("verbosity", "terminal") == Some("false");
+        let cache_enabled = config
+            .get("cache", "enabled")
+            .is_none_or(|v| !v.eq_ignore_ascii_case("false"));
+        let cache_max_mib = config
+            .get("cache", "maxMib")
+            .and_then(|v| v.parse::<u64>().ok())
+            .map_or(4096, |v| v.clamp(256, 65_536));
+        openbve_rhi::cache::update(|c| {
+            c.enabled = cache_enabled;
+            c.max_mib = cache_max_mib;
+        });
+        crate::sync_derived_cache();
+        crate::prune_cache_quota("live-apply");
         self.label = format!(
             "{} {mode}",
             self.label.split_whitespace().next().unwrap_or_default()

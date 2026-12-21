@@ -25,8 +25,15 @@ pub(super) fn populate(
                 .settings
                 .structures
                 .get(&(kind.to_owned(), model, subtype))?;
+            let role = match kind {
+                "rail" => MeshRole::Rail,
+                "pole" => MeshRole::CatenaryOrPole,
+                _ => MeshRole::General,
+            };
             match vfs.file(Path::new("."), name) {
-                Ok(file) => assets.cache(atlas, &file.0).then_some(file.0),
+                Ok(file) => assets
+                    .cache_with_role(atlas, &file.0, role)
+                    .then_some(file.0),
                 Err(error) => {
                     assets.textures.report.failed(name, &error);
                     eprintln!("Skipping {kind} {name}: {error}");

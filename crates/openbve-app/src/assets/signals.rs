@@ -304,7 +304,13 @@ fn numbered_textures(
                 m.glow_half_distance = 200;
             }
         }
-        let mut parts = assets.textures.parts(atlas, &mesh, [false; 2])?;
+        let mut parts = assets.textures.parts_with_role(
+            atlas,
+            &mesh,
+            [false; 2],
+            MeshRole::Signal,
+            Some(&file),
+        )?;
         assets.textures.remember(&parts, &file);
         if glow {
             // LoadAllTextures registers an inverted copy. Keep the regular
@@ -321,8 +327,7 @@ fn numbered_textures(
                     }
                 }
             }
-            let id = ImageId(assets.textures.images.len());
-            assets.textures.images.push(image);
+            let id = assets.textures.push_image(image, None);
             for part in &mut parts {
                 part.material.day = Some(id);
             }

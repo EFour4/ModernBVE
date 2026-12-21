@@ -405,7 +405,9 @@ fn prepare<D: AccelerationDevice>(
     }
     update(35)?;
     let started = std::time::Instant::now();
+    let stats_before = openbve_formats::derived_cache::global_stats();
     let mut images = assets.take_images();
+    let mut image_keys = assets.take_image_keys();
     let mut fixed = pinned
         .iter()
         .chain(&focus)
@@ -417,20 +419,28 @@ fn prepare<D: AccelerationDevice>(
         for (i, image) in images.iter_mut().enumerate() {
             if !fixed.contains(&i) {
                 openbve_render::texture::preview_bc7(image)?;
+                if let Some(slot) = image_keys.get_mut(i) {
+                    *slot = Some(openbve_render::TextureCacheKey::from_image(image, true));
+                }
                 compressed.insert(i);
             }
         }
     }
     let _ = assets.finish_sources();
     let count = images.len();
-    let textures = match PreparedTextures::prioritized_with_focus_mode(
+    let derived_store = openbve_formats::derived_cache::global();
+    let textures = match PreparedTextures::prioritized_with_plan(
         images,
-        sources.page_target,
-        sources.budget,
-        &pinned,
-        &focus,
-        &detail,
-        request.foreground,
+        openbve_render::TexturePreparePlan {
+            target: sources.page_target,
+            budget: sources.budget,
+            pinned: &pinned,
+            focus: &focus,
+            detail: &detail,
+            foreground: request.foreground,
+            cache_keys: Some(&image_keys),
+            store: derived_store.as_deref(),
+        },
     ) {
         Err(
             error @ (openbve_render::RenderError::MaterialBudget { .. }
@@ -456,8 +466,16 @@ fn prepare<D: AccelerationDevice>(
         }
         result => result?,
     };
+    if let Some(store) = &derived_store {
+        let _ = store.flush_index();
+    }
 
     update(50)?;
+    let stats_after = openbve_formats::derived_cache::global_stats();
+    let mip_hits = stats_after.mip_hits.saturating_sub(stats_before.mip_hits);
+    let mip_misses = stats_after
+        .mip_misses
+        .saturating_sub(stats_before.mip_misses);
     let residency = textures.residency();
     fixed.retain(|&id| {
         residency
@@ -467,7 +485,7 @@ fn prepare<D: AccelerationDevice>(
     crate::debug::info(
         "texture",
         format!(
-            "page {:.1} m, {count} RGBA8 images, {} MiB, {} pinned, {} reduced, BC7 roundtrip={}, mip preparation {:.2} ms",
+            "page {:.1} m, {count} RGBA8 images, {} MiB, {} pinned, {} reduced, BC7 roundtrip={}, mip preparation {:.2} ms (derived mip cache hits={mip_hits} misses={mip_misses})",
             request.center,
             textures.bytes() >> 20,
             fixed.len(),

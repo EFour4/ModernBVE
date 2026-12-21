@@ -143,8 +143,15 @@ fn load_collection(
             };
             // Interior geometry is local to the cab camera. Keep it out of
             // world shadow passes and reuse the page's decoded texture cache.
-            let parts = textures.parts_no_shadow(atlas, mesh, repeat)?;
-            if let Some(Some(source)) = object.sources.get(index) {
+            let source = object.sources.get(index).and_then(|s| s.as_deref());
+            let parts = textures.parts_no_shadow(
+                atlas,
+                mesh,
+                repeat,
+                openbve_render::geometry::MeshRole::CabInterior,
+                source,
+            )?;
+            if let Some(source) = source {
                 textures.remember(&parts, source);
             }
             states.push(parts);

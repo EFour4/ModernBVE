@@ -5,7 +5,9 @@ edition.workspace = true
 publish.workspace = true
 
 [dependencies]
+blake3.workspace = true
 glam.workspace = true
+lz4_flex.workspace = true
 thiserror.workspace = true
 openbve-formats.workspace = true
 openbve-math.workspace = true
@@ -14,6 +16,7 @@ openbve-rhi = { path = "../openbve-rhi" }
 [dev-dependencies]
 anyhow.workspace = true
 image.workspace = true
+tempfile = "3.27"
 
 [lints]
 workspace = true

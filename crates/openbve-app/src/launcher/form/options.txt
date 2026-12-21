@@ -101,6 +101,10 @@ quality.rrPreset;auto|D|E|F;RR model;光線重建模型;レイ再構成モデル
 quality.frameGeneration;off|dlss|fsr3;Frame generation;幀生成;フレーム生成
 quality.multiplier;2|3|4;FG multiplier;幀生成倍率;生成倍率
 quality.reflex;off|on|boost;NVIDIA Reflex;NVIDIA Reflex 低延遲;NVIDIA Reflex 低遅延
+@30;Shader and derived asset cache;著色器與衍生資源快取;シェーダー・派生キャッシュ
+cache.enabled;+;Shader & derived asset cache;著色器與衍生資源快取;シェーダー・派生アセットキャッシュ
+cache.maxMib;n256:65536:256:4096;Max cache size (MiB);快取上限（MiB）;最大キャッシュ容量（MiB）
+action.clearCache;action;Cache size;快取大小;キャッシュ容量
 @31;Lighting and ray tracing;光照與光線追蹤;照明とレイトレーシング
 quality.Graphics Mode;Auto|Classic|Enhanced|Ray Traced|Path Traced;Lighting pipeline;光照管線;照明方式
 quality.rtSun;+;RT sun shadows;光追日照陰影;太陽光の影を追跡

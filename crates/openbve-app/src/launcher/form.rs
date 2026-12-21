@@ -361,6 +361,7 @@ pub struct Form {
     pub apply: bool,
     inspect: Option<usize>,
     hw: openbve_rhi::HardwareCapabilities,
+    cache_usage: Option<(std::time::Instant, u64)>,
     popup: Option<Hit>,
     status: String,
 }
@@ -407,6 +408,7 @@ impl Form {
             apply: false,
             inspect: None,
             hw: crate::hardware::current(),
+            cache_usage: None,
             graphics: String::new(),
             panes: [
                 Browser::new(&options, 0, !live)?,

@@ -49,7 +49,10 @@ pub(crate) fn apply_mode(key: &str) -> &'static str {
         | "viewingDistance"
         | "interpolation"
         | "nearclipscenery"
-        | "nearclipcab" => "live",
+        | "nearclipcab"
+        | "enabled"
+        | "maxMib"
+        | "clearCache" => "live",
         _ if key.starts_with("shadow") => "live",
         _ => "routeReload",
     }

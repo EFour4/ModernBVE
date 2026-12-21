@@ -7,7 +7,8 @@
 mod frame;
 mod material;
 pub use material::{
-    Finish, ImageId, MaterialState, ParkedMaterials, PreparedTextures, Residency, TextureUpload,
+    DERIVED_MIP_SCHEMA_VERSION, DerivedMipBlob, Finish, ImageId, MaterialState, ParkedMaterials,
+    PreparedTextures, Residency, TextureCacheKey, TexturePreparePlan, TextureUpload,
     default_texture_budget,
 };
 pub mod geometry;

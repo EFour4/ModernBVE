@@ -261,11 +261,11 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
 
-## Planned roadmap after Beta 4
+## Implemented after Beta 4 (Stage F)
 
-- Precompile shaders offline and cache pipeline state objects (PSOs) locally for the active GPU driver.
-- Cache derived assets and levels of detail (LODs) outside the content tree, keeping the originals read-only.
-- Use Resizable BAR (ReBAR) and DX12 `GPU_UPLOAD` buffers on supported systems to reduce transfer overhead.
+- **Offline precompiled shaders & local driver PSO cache:** Static WGSL shaders and material variants are precompiled ahead of time (`assets/shaders-bin/` via `modernbve-shader-bake`, with automatic source-compile fallback via `--shader-from-source`), and native GPU driver pipelines are cached atomically under `%LOCALAPPDATA%\ModernBVE\cache\pso` (`ID3D12PipelineLibrary1` on DX12, `VkPipelineCache` on Vulkan 1.3). On RTX 5070 Ti (`TMLDN 20144` / `SP1900 ver2022`), Vulkan lighting PSO init drops from `703.7 ms` cold to `14.1 ms` warm (`17/17` hits), and DX12 stays at `50.7 ms` (`17/17` hits, `0.15 ms` material shader).
+- **Out-of-tree read-only derived asset & LOD cache:** Derived 64-vertex / 126-triangle meshlets, bounding spheres/AABBs, safe edge-collapse LODs (with a Railway Geometry Protection Whitelist exempting 3D cab interiors, rails, signals, `<= 3 cm` catenary wires/poles, and `< 15 mm` coplanar station decals), and color-key-resolved RGBA8 mip chains are cached outside `LegacyContent` in LZ4-compressed, BLAKE3-verified `MBVEDRV1` containers with bounded LRU disk quota (`default 4096 MiB`), localized Options Page 4 cache controls, and `cache.status` / `cache.clear` commands (`TMLDN 20144` mip preparation `2.62 s -> 1.00 s` on DX12 and `2.39 s -> 1.00 s` on Vulkan with `2,639/2,639` warm hits).
+- **Resizable BAR (ReBAR) & DX12 `GPU_UPLOAD` fast-path:** Supported GPUs (`> 4 GiB` VRAM on DX12 with `D3D12_FEATURE_D3D12_OPTIONS16`, `> 1 GiB` host-visible device-local heap on Vulkan 1.3) route linear GPU buffers through write-combine-safe ring buffers (`--rebar auto|on|off`) deducted from the active VRAM residency budget while keeping 2D texture arrays on hardware-tiled staging copies and falling back transparently on smaller-BAR systems.
 
 ## Reference Codebase Attribution
 

@@ -740,7 +740,10 @@ fn main() -> Result<()> {
 fn start(args: Vec<std::ffi::OsString>) -> Result<()> {
     if args == ["--help"] {
         println!(
-            "{MODERNBVE_VERSION_DISPLAY}\nModernBVE [/route=<route file>] [/train=<BVE train folder>] [--backend vulkan|dx12|dx11] [--rt auto|on|off]\n  --simulate-hw-profile <id>  Override the hardware policy for testing.\n  --console  Stream JSON logs and read developer commands on stdin.\n  --log-file <path>  Additional log destination.\n  --log-level trace|debug|info|warn|error\n  --mcp-bridge  Enable token-protected local debug tools.\n  --debug-hold  Keep the headless renderer open for commands.\n  --profile-log <csv>  Record desktop CPU and DX12 GPU frame timings.\n  --cab-offset <metres>  Move the cab camera longitudinally.\n  --profile-run <end-metres> <kmh>  Controlled desktop sweep from --start-position.\n  --msts-engine <steam.eng>  Add cylinder-cock controls from a text SIMISA steam engine to the specified /train. Uses BVE train.dat physics. Does not load .con consists, MSTS models or sounds."
+            "{MODERNBVE_VERSION_DISPLAY}\nModernBVE [/route=<route file>] [/train=<BVE train folder>] [--backend vulkan|dx12|dx11] [--rt auto|on|off]\n  --simulate-hw-profile <id>  Override the hardware policy for testing.\n  --console  Stream JSON logs and read developer commands on stdin.\n  --log-file <path>  Additional log destination.\n  --log-level trace|debug|info|warn|error\n  --mcp-bridge  Enable token-protected local debug tools.\n  --debug-hold  Keep the headless renderer open for commands.\n  --profile-log <csv>  Record desktop CPU and DX12 GPU frame timings.\n  --cab-offset <metres>  Move the cab camera longitudinally.\n  --profile-run <end-metres> <kmh>  Controlled desktop sweep from --start-position.\n  --cache-dir <path>  Store shader, PSO, and derived caches outside the OS default cache directory.
+  --shader-from-source  Bypass precompiled assets/shaders-bin/ and disk shader cache.
+  --rebar auto|on|off  Control Resizable BAR / DX12 GPU_UPLOAD linear buffer uploads.
+  --msts-engine <steam.eng>  Add cylinder-cock controls from a text SIMISA steam engine to the specified /train. Uses BVE train.dat physics. Does not load .con consists, MSTS models or sounds."
         );
         return Ok(());
     }
@@ -774,6 +777,7 @@ fn start(args: Vec<std::ffi::OsString>) -> Result<()> {
         customize = false;
         match transition {
             Next::Exit => {
+                shutdown_cache();
                 event_slot.updates.finish();
                 return Ok(());
             }
@@ -812,6 +816,46 @@ fn configure_cache(opts: &Options, config: &Config) {
         shader_bin_dir: None,
         max_mib,
     });
+    sync_derived_cache();
+    prune_cache_quota("startup");
+}
+
+#[cfg(test)]
+pub(crate) static CACHE_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+pub(crate) fn sync_derived_cache() {
+    openbve_formats::derived_cache::configure_global(openbve_rhi::cache::derived_dir());
+}
+
+pub(crate) fn prune_cache_quota(phase: &str) {
+    let cfg = openbve_rhi::cache::config();
+    if !cfg.enabled {
+        return;
+    }
+    let Some(root) = openbve_rhi::cache::cache_root() else {
+        return;
+    };
+    let max_bytes = cfg.max_mib.saturating_mul(1 << 20);
+    if let Ok(report) = openbve_formats::derived_cache::prune_lru(&root, max_bytes)
+        && report.evicted_files > 0
+    {
+        debug::info(
+            "cache",
+            format!(
+                "{phase} LRU prune: evicted {} files ({:.1} MiB), {:.1} -> {:.1} MiB (quota {} MiB)",
+                report.evicted_files,
+                report.evicted_bytes as f64 / (1024. * 1024.),
+                report.before_bytes as f64 / (1024. * 1024.),
+                report.after_bytes as f64 / (1024. * 1024.),
+                cfg.max_mib,
+            ),
+        );
+    }
+}
+
+fn shutdown_cache() {
+    let _ = openbve_formats::derived_cache::flush_global();
+    prune_cache_quota("shutdown");
 }
 
 // A saved device can disappear after undocking or a driver change. A device

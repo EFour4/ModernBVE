@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{bail, ensure};
 use serde_json::{Value, json};
 
-const HELP: &str = "help status where fps jump <station or metres> pause step <ticks> dump_frame [aov] [path] filter <channel> view cab|saloon|stickers|<yaw pitch zoom>|world <x y z yaw pitch> quit (debug hold) | r.anisotropy 1..16, r.mip_bias -2..2, r.force_mip0 r.scenery_bc7 r.taa light.legacy_glow_fix light.capsule_fit on|off, light.mode classic|enhanced|rt|pt, debug.aov final|albedo|normal|roughness|mip|clusters|gi";
+const HELP: &str = "help status where fps jump <station or metres> pause step <ticks> dump_frame [aov] [path] filter <channel> view cab|saloon|stickers|<yaw pitch zoom>|world <x y z yaw pitch> cache.status cache.clear quit (debug hold) | r.anisotropy 1..16, r.mip_bias -2..2, r.force_mip0 r.scenery_bc7 r.taa light.legacy_glow_fix light.capsule_fit on|off, light.mode classic|enhanced|rt|pt, debug.aov final|albedo|normal|roughness|mip|clusters|gi";
 #[derive(Default)]
 pub struct Session {
     pub hold: bool,
@@ -21,6 +21,32 @@ enum Answer {
     Now(Value),
     Frame(Query),
 }
+fn cache_status_json() -> Value {
+    let cfg = openbve_rhi::cache::config();
+    let usage = openbve_rhi::cache::disk_usage();
+    let derived = openbve_formats::derived_cache::global_stats();
+    let total_bytes = usage.as_ref().map_or(0, |u| u.total_bytes());
+    json!({
+        "enabled": cfg.enabled,
+        "root": usage.as_ref().map(|u| u.root.display().to_string()),
+        "max_mib": cfg.max_mib,
+        "total_bytes": total_bytes,
+        "total_mib": (total_bytes as f64) / (1024.0 * 1024.0),
+        "shaders_bytes": usage.as_ref().map_or(0, |u| u.shaders_bytes),
+        "pso_bytes": usage.as_ref().map_or(0, |u| u.pso_bytes),
+        "derived_bytes": usage.as_ref().map_or(0, |u| u.derived_bytes),
+        "geom_hits": derived.geom_hits,
+        "geom_misses": derived.geom_misses,
+        "mip_hits": derived.mip_hits,
+        "mip_misses": derived.mip_misses,
+        "index_hits": derived.index_hits,
+        "index_misses": derived.index_misses,
+        "corrupt_heals": derived.corrupt_heals,
+        "evicted_files": derived.evicted_files,
+        "evicted_bytes": derived.evicted_bytes,
+    })
+}
+
 fn memory_json(r: &openbve_rhi::MemoryReport) -> Value {
     json!({"local_usage_mib":r.local_usage>>20,"local_budget_mib":r.local_budget>>20,
     "nonlocal_usage_mib":r.nonlocal_usage>>20,"tracked_device_mib":r.tracked_device>>20,
@@ -126,6 +152,7 @@ impl Engine<'_> {
         v["contacts"] = json!(self.world.contacts());
         v["door_interlock"] = json!(self.plugin.as_ref().map(|p| format!("{:?}", p.interlock)));
         v["ats"] = json!({"worker":self.plugin.as_ref().map(|p|p.name()),"error":self.fault});
+        v["derived_cache"] = cache_status_json();
         Ok(v)
     }
     pub fn service_debug(&mut self, wait: bool) -> bool {
@@ -325,6 +352,24 @@ impl Engine<'_> {
                 }
                 return self.capture(key, path);
             }
+            "cache.status" => {
+                let mut payload = cache_status_json();
+                let state = self.display.state();
+                payload["pipeline_cache"] = state["pipeline_cache"].clone();
+                payload["rebar"] = state["rebar"].clone();
+                payload.to_string()
+            }
+            "cache.clear" => {
+                let freed = openbve_rhi::cache::clear()?;
+                openbve_formats::derived_cache::clear_global_index();
+                openbve_formats::derived_cache::reset_global_stats();
+                json!({
+                    "cleared": true,
+                    "freed_bytes": freed,
+                    "freed_mib": (freed as f64) / (1024.0 * 1024.0),
+                })
+                .to_string()
+            }
             "quit" if self.debug.hold => {
                 self.debug.hold = false;
                 "leaving debug hold".into()
@@ -347,5 +392,44 @@ impl Engine<'_> {
             }
         };
         Ok(Answer::Now(json!(response)))
+    }
+}
+
+#[cfg(test)]
+mod cache_command_tests {
+    use super::*;
+
+    #[test]
+    fn cache_status_json_reflects_active_root_and_usage() -> Result<()> {
+        let _guard = crate::CACHE_TEST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        struct RestoreCache(openbve_rhi::cache::CacheConfig);
+        impl Drop for RestoreCache {
+            fn drop(&mut self) {
+                openbve_rhi::cache::configure(self.0.clone());
+                crate::sync_derived_cache();
+            }
+        }
+        let _restore = RestoreCache(openbve_rhi::cache::config());
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().join("cache");
+        openbve_rhi::cache::write_atomic(&root.join("derived").join("a.mbvedrv"), &[7u8; 4096])?;
+        openbve_rhi::cache::configure(openbve_rhi::cache::CacheConfig {
+            root: Some(root.clone()),
+            enabled: true,
+            max_mib: 1024,
+            ..Default::default()
+        });
+        openbve_formats::derived_cache::configure_global(None);
+        let status = cache_status_json();
+        assert_eq!(status["enabled"], json!(true));
+        assert_eq!(status["max_mib"], json!(1024));
+        assert_eq!(status["derived_bytes"], json!(4096));
+        assert_eq!(status["total_bytes"], json!(4096));
+        let freed = openbve_rhi::cache::clear()?;
+        assert_eq!(freed, 4096);
+        assert_eq!(cache_status_json()["total_bytes"], json!(0));
+        Ok(())
     }
 }

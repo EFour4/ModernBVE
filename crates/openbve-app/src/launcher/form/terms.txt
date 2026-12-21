@@ -17,6 +17,7 @@ tab3;Modern graphics, upscaling and RT;現代圖形、超解析度與光線追�
 folder;Choose…;選擇…;選択…
 calibration;Launch;啟動;起動
 logs;Open;開啟;開く
+clearCache;Clear Cache;清除快取;キャッシュ削除
 devices;Input device plugins;輸入裝置插件;入力機器プラグイン
 conflict;Input plugins may conflict with assigned controls.;輸入裝置插件可能與已設定的控制鍵衝突。;既存のキー割り当てと競合することがあります。
 active;Enable this input device plugin;啟用此輸入裝置插件;このプラグインを有効化

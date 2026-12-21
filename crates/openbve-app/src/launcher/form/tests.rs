@@ -922,6 +922,101 @@ fn optional_signals_are_local_to_a_route() -> Result<()> {
     Ok(())
 }
 
+#[test]
+fn options_page4_cache_controls_localize_and_clear_cache_root() -> Result<()> {
+    let _guard = crate::CACHE_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    struct RestoreCache(openbve_rhi::cache::CacheConfig);
+    impl Drop for RestoreCache {
+        fn drop(&mut self) {
+            openbve_rhi::cache::configure(self.0.clone());
+            crate::sync_derived_cache();
+        }
+    }
+    let _restore = RestoreCache(openbve_rhi::cache::config());
+    let temp = tempfile::tempdir()?;
+    let cache_root = temp.path().join("cache");
+    let content_file = temp.path().join("LegacyContent_readonly.b3d");
+    fs::write(&content_file, b"CreateMeshBuilder\n")?;
+    let content_mtime = fs::metadata(&content_file)?.modified()?;
+
+    openbve_rhi::cache::write_atomic(&cache_root.join("shaders").join("s.bin"), &[1u8; 2048])?;
+    openbve_rhi::cache::write_atomic(&cache_root.join("pso").join("p.pso"), &[2u8; 4096])?;
+    openbve_rhi::cache::write_atomic(
+        &cache_root
+            .join("derived")
+            .join("geom")
+            .join("ab")
+            .join("g.mbvedrv"),
+        &[3u8; 8192],
+    )?;
+    openbve_rhi::cache::configure(openbve_rhi::cache::CacheConfig {
+        root: Some(cache_root.clone()),
+        enabled: true,
+        max_mib: 4096,
+        ..Default::default()
+    });
+    // Keep the global derived store detached during this UI test so parallel asset tests
+    // cannot write extra files into this isolated temporary cache directory.
+    openbve_formats::derived_cache::configure_global(None);
+
+    let mut form = Form::new(
+        Options::parse("[quality]\npreset = Ultra\n[cache]\nenabled = true\nmaxMib = 4096\n"),
+        Controls::default(),
+    )?;
+    let mut ui = Ui::new()?;
+    for code in ["en-US", "zh-HK", "zh-TW", "ja-JP"] {
+        form.lang = pages::language(code)?;
+        form.options_preview(3);
+        ui.begin([859, 661]);
+        form.draw(&mut ui, 859, 661)?;
+        for &(r, _) in &form.widgets.hits {
+            assert!(
+                r[0] >= 0 && r[0] + r[2] <= 859 && r[1] + r[3] <= 661,
+                "{code} overflow {r:?}"
+            );
+        }
+    }
+
+    let enabled_idx = form
+        .fields
+        .iter()
+        .position(|f| f.section == "cache" && f.key == "enabled")
+        .context("missing cache.enabled")?;
+    let max_idx = form
+        .fields
+        .iter()
+        .position(|f| f.section == "cache" && f.key == "maxMib")
+        .context("missing cache.maxMib")?;
+    let clear_idx = form
+        .fields
+        .iter()
+        .position(|f| f.section == "action" && f.key == "clearCache")
+        .context("missing action.clearCache")?;
+
+    // Toggling cache settings preserves the active graphics preset.
+    form.select_setting(enabled_idx, "false")?;
+    form.select_setting(max_idx, "2048")?;
+    assert_eq!(form.options.get("quality", "preset"), Some("Ultra"));
+    assert_eq!(form.options.get("cache", "enabled"), Some("false"));
+    assert_eq!(form.options.get("cache", "maxMib"), Some("2048"));
+
+    // Live readout reflects disk usage and Clear Cache removes only cache subdirectories.
+    assert_eq!(
+        openbve_rhi::cache::disk_usage_at(&cache_root).total_bytes(),
+        2048 + 4096 + 8192
+    );
+    click_control(&mut form, Hit::Setting(clear_idx))?;
+    assert_eq!(
+        openbve_rhi::cache::disk_usage_at(&cache_root).total_bytes(),
+        0
+    );
+    assert_eq!(fs::read(&content_file)?, b"CreateMeshBuilder\n");
+    assert_eq!(fs::metadata(&content_file)?.modified()?, content_mtime);
+    Ok(())
+}
+
 #[cfg(windows)]
 #[test]
 fn reversed_start_uses_checked_train_page_and_front_cab() -> Result<()> {

@@ -66,3 +66,6 @@
 110;reflex;Reduces the queue between input and display.;縮短輸入與顯示之間的排隊時間。;入力から表示までの待ち時間を抑えます。
 111;capsuleFit|legacyGlow;Adjusts tube lighting and legacy glow sheets.;調整管狀燈光與舊式光暈。;蛍光灯と旧式の発光表現を調整します。
 000;autoUpdate;Windows ZIP only. Check GitHub at startup and install on exit, including betas.;限 Windows ZIP 版。啟動時檢查 GitHub，退出時安裝更新（包括測試版）。;Windows ZIP 版のみ。起動時に GitHub を確認し、終了時にベータ版を含む更新を適用します。
+010;enabled;Cache compiled shaders, GPU PSOs, meshlets and mipmaps outside LegacyContent for faster warm loads.;在 LegacyContent 外部快取已編譯著色器、GPU PSO、網格塊與多級貼圖，大幅加快再次載入速度。;LegacyContent 外にシェーダー・PSO・メッシュレット・ミップマップを保存し、次回読込を高速化します。
+000;maxMib;Maximum disk space used by the local cache before older entries are automatically pruned.;本機快取可使用的最大磁碟空間，超出上限時會自動清除最舊項目。;ローカルキャッシュの最大容量。上限を超えると古い項目から自動削除されます。
+000;clearCache;Deletes all cached shaders, PSOs and derived assets without touching routes, trains or settings.;刪除所有已快取的著色器、PSO 與衍生資源，不會影響路線、列車或設定。;路線・車両・設定には触れず、キャッシュ済みのシェーダー・PSO・派生アセットを削除します。

@@ -14,8 +14,11 @@ use openbve_formats::{
 };
 use openbve_math::{BlockIndex, Orientation64, Radians64, WorldPos64};
 use openbve_render::{
-    Draw, ImageId, MaterialState, Placement, Pose, Surface,
-    geometry::{MeshAtlas, Meshlet},
+    Draw, ImageId, MaterialState, Placement, Pose, Surface, TextureCacheKey,
+    geometry::{
+        DerivedGeometry, MeshAtlas, MeshRole, Meshlet, build_or_load_derived_geometry,
+        derived_geometry_key,
+    },
 };
 mod background;
 mod cab;
@@ -190,6 +193,7 @@ struct Textures {
     report: LoadReport,
     missing_states: std::collections::BTreeMap<(PathBuf, String), Vec<usize>>,
     images: Vec<RawImageRgba8>,
+    image_keys: Vec<Option<TextureCacheKey>>,
     ids: HashMap<TextureKey, Option<ImageId>>,
     cache: PageCache,
     prototypes: HashMap<(PathBuf, [bool; 2]), Vec<Part>>,
@@ -412,6 +416,7 @@ struct ExteriorCache {
     cars: Vec<Option<(PathBuf, bool)>>,
     ids: HashMap<TextureKey, Option<ImageId>>,
     images: Option<Vec<RawImageRgba8>>,
+    image_keys: Vec<Option<TextureCacheKey>>,
     report: LoadReport,
 }
 
@@ -497,6 +502,17 @@ impl Textures {
         }
     }
 
+    pub(super) fn push_image(
+        &mut self,
+        image: RawImageRgba8,
+        key: Option<TextureCacheKey>,
+    ) -> ImageId {
+        let id = ImageId(self.images.len());
+        self.images.push(image);
+        self.image_keys.push(key);
+        id
+    }
+
     fn resolve(&mut self, material: &Material, slot: TextureSlot) -> Option<ImageId> {
         let name = match slot {
             TextureSlot::Daytime => material.daytime.as_ref()?,
@@ -528,9 +544,19 @@ impl Textures {
                 if !self.skip_image_cache {
                     self.cache.put_image(key.clone(), image.clone());
                 }
-                let id = ImageId(self.images.len());
-                self.images.push(image);
-                Some(id)
+                let cache_key = openbve_formats::derived_cache::global().and_then(|store| {
+                    let content = store.content_hash_for_file(Path::new(name)).ok()?;
+                    let mask_hash = match &key.mask {
+                        Some(mask_path) => {
+                            Some(store.content_hash_for_file(Path::new(mask_path)).ok()?)
+                        }
+                        None => None,
+                    };
+                    Some(TextureCacheKey::from_source(
+                        content, mask_hash, key.key, false,
+                    ))
+                });
+                Some(self.push_image(image, cache_key))
             }
             Ok(None) => None,
             Err(error) => {
@@ -555,7 +581,18 @@ impl Textures {
         mesh: &StaticMesh32,
         repeat: [bool; 2],
     ) -> Result<Vec<Part>> {
-        self.parts_inner(atlas, mesh, repeat, false)
+        self.parts_inner(atlas, mesh, repeat, false, MeshRole::General, None)
+    }
+
+    pub(super) fn parts_with_role(
+        &mut self,
+        atlas: &mut MeshAtlas,
+        mesh: &StaticMesh32,
+        repeat: [bool; 2],
+        role: MeshRole,
+        source_path: Option<&Path>,
+    ) -> Result<Vec<Part>> {
+        self.parts_inner(atlas, mesh, repeat, false, role, source_path)
     }
 
     pub(super) fn parts_no_shadow(
@@ -563,8 +600,10 @@ impl Textures {
         atlas: &mut MeshAtlas,
         mesh: &StaticMesh32,
         repeat: [bool; 2],
+        role: MeshRole,
+        source_path: Option<&Path>,
     ) -> Result<Vec<Part>> {
-        self.parts_inner(atlas, mesh, repeat, true)
+        self.parts_inner(atlas, mesh, repeat, true, role, source_path)
     }
 
     fn parts_inner(
@@ -573,23 +612,38 @@ impl Textures {
         mesh: &StaticMesh32,
         repeat: [bool; 2],
         no_shadow: bool,
+        role: MeshRole,
+        source_path: Option<&Path>,
     ) -> Result<Vec<Part>> {
         let mut parts = Vec::new();
         // An authored empty prototype (e.g. null.csv) hides just this state.
         if mesh.indices.is_empty() {
             return Ok(parts);
         }
-        let batches = atlas.insert_full_detail(mesh)?;
-        // OpenBveApi/Objects/Mesh.cs:89-126 checks every referenced UV.
-        let mut inferred = [false; 2];
-        for v in mesh
-            .indices
-            .iter()
-            .filter_map(|&i| mesh.vertices.get(i as usize))
-        {
-            inferred[0] |= !(0.0..=1.0).contains(&v.uv.x);
-            inferred[1] |= !(0.0..=1.0).contains(&v.uv.y);
-        }
+        let store = openbve_formats::derived_cache::global();
+        let source_hint = source_path.and_then(|p| p.to_str());
+        let derived_key = match (store.as_deref(), source_path) {
+            (Some(store), Some(path)) => store
+                .content_hash_for_file(path)
+                .ok()
+                .map(|hash| derived_geometry_key(hash, role, self.legacy_lighting, false, true)),
+            _ => None,
+        };
+        let derived = if derived_key.is_some() {
+            build_or_load_derived_geometry(
+                store.as_deref(),
+                derived_key,
+                mesh,
+                role,
+                source_hint,
+                false,
+                true,
+            )?
+        } else {
+            DerivedGeometry::build(mesh, role, source_hint, false, true)?
+        };
+        let inferred = derived.inferred_wrap;
+        let batches = atlas.append_derived(&derived)?;
         for batch in batches {
             let Some(lod) = batch.lods.into_iter().next() else {
                 continue;
@@ -643,7 +697,7 @@ impl Textures {
         Ok(collection)
     }
 
-    fn load(&mut self, atlas: &mut MeshAtlas, path: &Path) -> Result<Vec<Model>> {
+    fn load(&mut self, atlas: &mut MeshAtlas, path: &Path, role: MeshRole) -> Result<Vec<Model>> {
         if !path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("animated"))
@@ -659,7 +713,7 @@ impl Textures {
                     mesh
                 }
             };
-            let parts = self.parts(atlas, &mesh, [false; 2])?;
+            let parts = self.parts_with_role(atlas, &mesh, [false; 2], role, Some(path))?;
             self.remember(&parts, path);
             return Ok(vec![Model {
                 declaration: None,
@@ -718,7 +772,7 @@ impl Textures {
                 if let Some(parts) = self.prototypes.get(&key) {
                     states.push(parts.clone());
                 } else {
-                    let parts = self.parts(atlas, mesh, repeat)?;
+                    let parts = self.parts_with_role(atlas, mesh, repeat, role, Some(&key.0))?;
                     self.remember(&parts, &key.0);
                     self.prototypes.insert(key, parts.clone());
                     states.push(parts);
@@ -766,10 +820,14 @@ impl Assets {
         }
     }
     fn cache(&mut self, atlas: &mut MeshAtlas, path: &Path) -> bool {
+        self.cache_with_role(atlas, path, MeshRole::General)
+    }
+
+    fn cache_with_role(&mut self, atlas: &mut MeshAtlas, path: &Path, role: MeshRole) -> bool {
         !self
             .models
             .entry(path.to_owned())
-            .or_insert_with(|| match self.textures.load(atlas, path) {
+            .or_insert_with(|| match self.textures.load(atlas, path, role) {
                 Ok(model) => model.into_iter().map(Arc::new).collect(),
                 Err(error) => {
                     self.textures
@@ -819,6 +877,7 @@ impl Assets {
             self.cars.clone_from(&cache.cars);
             self.textures.ids.clone_from(&cache.ids);
             self.textures.images = images;
+            self.textures.image_keys.clone_from(&cache.image_keys);
             self.textures.report.clone_from(&cache.report);
             return atlas;
         }
@@ -881,6 +940,7 @@ impl Assets {
                 cars: self.cars.clone(),
                 ids: self.textures.ids.clone(),
                 images,
+                image_keys: self.textures.image_keys.clone(),
                 report: self.textures.report.clone(),
             }));
         }
@@ -968,6 +1028,9 @@ impl Assets {
     }
     pub fn take_images(&mut self) -> Vec<RawImageRgba8> {
         std::mem::take(&mut self.textures.images)
+    }
+    pub fn take_image_keys(&mut self) -> Vec<Option<TextureCacheKey>> {
+        std::mem::take(&mut self.textures.image_keys)
     }
     pub fn pinned_images(&self, center: f64) -> Vec<ImageId> {
         // Walk every cab state, including those currently invisible. An ATS

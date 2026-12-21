@@ -288,8 +288,9 @@ impl Form {
     }
     pub(super) fn select_setting(&mut self, index: usize, val: &str) -> Result<()> {
         self.inspect = Some(index);
-        if self.fields[index].key == "autoUpdate" {
-            self.options.set("interface", "autoUpdate", val)?;
+        if self.fields[index].key == "autoUpdate" || self.fields[index].section == "cache" {
+            let f = &self.fields[index];
+            self.options.set(f.section, f.key, val)?;
             return Ok(());
         }
         self.options.set("quality", "preset", "Custom")?;
@@ -422,7 +423,16 @@ impl Form {
                 self.spawn_option_folder_dialog(index);
                 return Ok(());
             }
-            Kind::Action => return devices::launch(field.key),
+            Kind::Action => {
+                if field.key == "clearCache" {
+                    let _ = openbve_rhi::cache::clear()?;
+                    openbve_formats::derived_cache::clear_global_index();
+                    openbve_formats::derived_cache::reset_global_stats();
+                    self.cache_usage = Some((std::time::Instant::now(), 0));
+                    return Ok(());
+                }
+                return devices::launch(field.key);
+            }
         };
         self.select_setting(index, &val)
     }
@@ -434,7 +444,23 @@ impl Form {
         }
     }
 
+    fn cache_usage_bytes(&mut self) -> u64 {
+        let now = std::time::Instant::now();
+        if let Some((at, bytes)) = self.cache_usage
+            && now.duration_since(at) < std::time::Duration::from_secs(2)
+        {
+            return bytes;
+        }
+        let bytes = openbve_rhi::cache::disk_usage().map_or(0, |u| u.total_bytes());
+        self.cache_usage = Some((now, bytes));
+        bytes
+    }
     pub(super) fn options_page(&mut self, ui: &mut Ui, w: i32, h: i32) {
+        let cache_bytes = if self.options_tab == 3 {
+            self.cache_usage_bytes()
+        } else {
+            0
+        };
         self.bar(ui, w);
         let hw = self.capabilities();
         let h = h - 60;
@@ -481,7 +507,17 @@ impl Form {
                     let key = f.key;
                     let v = f.value(&self.options);
                     let name = f.name(lang, v);
-                    let caption = f.caption.get(lang);
+                    let caption_owned;
+                    let caption = if key == "clearCache" {
+                        caption_owned = format!(
+                            "{} ({:.1} MiB)",
+                            f.caption.get(lang),
+                            cache_bytes as f64 / (1024.0 * 1024.0)
+                        );
+                        caption_owned.as_str()
+                    } else {
+                        f.caption.get(lang)
+                    };
                     let line = [x + 7, y, width - 14, row];
                     let id = Hit::Setting(i);
                     let side = if columns == 1 {
