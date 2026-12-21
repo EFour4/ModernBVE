@@ -127,6 +127,7 @@ impl Soundscape {
             }
         }
         self.pa.cues.sort_by(|a, b| a.at.total_cmp(&b.at));
+        self.load_traffic(route);
         if self.pa.log {
             eprintln!(
                 "Route announcements: {} cues, {} clips",
@@ -149,6 +150,7 @@ impl Soundscape {
         }
         self.cab.reset(&mut self.mixer);
         self.platform.reset(&mut self.mixer);
+        self.traffic.reset(&mut self.mixer);
         self.world.reset(&mut self.mixer);
         self.commands.clear();
         for slot in self.ats.values_mut() {

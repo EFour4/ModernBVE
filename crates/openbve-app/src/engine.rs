@@ -808,6 +808,8 @@ impl<'a> Engine<'a> {
             self.audio
                 .world_tick(page, &host, self.route, eye.position.0)?;
         }
+        self.audio
+            .traffic_tick(self.world.scripted(), self.route, eye.position.0);
         self.audio.tick(t, self.route, eye.position.0)?;
         Ok(())
     }

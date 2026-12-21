@@ -241,7 +241,7 @@ impl Playback {
                 inputs.doors = state.doors;
                 inputs.traffic_target = state.target;
                 inputs.speed = state.speed;
-                inputs.acceleration = 0.;
+                inputs.acceleration = state.acceleration;
                 inputs.cars = train.bodies.len();
                 inputs.length = train.length;
                 inputs.destination = -1;

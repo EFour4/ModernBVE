@@ -8,6 +8,7 @@ mod platform;
 mod platform_tests;
 mod points;
 mod supervision;
+mod traffic;
 pub(crate) mod world;
 use anyhow::{Context, Result};
 use glam::DVec3;
@@ -207,6 +208,7 @@ pub struct Soundscape {
     points: points::Points,
     pa: announcements::Announcements,
     platform: platform::Platform,
+    traffic: traffic::TrafficAudio,
     world: world::Sources,
     mic: microphone::Monitor,
     supervision: supervision::Alerts,
@@ -258,6 +260,7 @@ impl Soundscape {
             door_voices: Vec::new(),
             ats: BTreeMap::new(),
             platform: Default::default(),
+            traffic: Default::default(),
             world: Default::default(),
             commands: Default::default(),
             camera_right: DVec3::X,

@@ -41,15 +41,26 @@ mod tests {
             stops: vec![a, b],
         };
         assert!(sample(&train, 27583.).is_none());
-        assert!(sample(&train, 27611.).is_some_and(|s| s.front.0 == 2874.5 && s.speed == -10.));
-        assert!(sample(&train, 27719.).is_some_and(|s| s.speed < 0. && s.doors == [0.; 2]));
         assert!(
-            sample(&train, 27750.).is_some_and(|s| s.front == b.position
-                && s.doors == [1., 0.]
-                && s.rail == RailId(1))
+            sample(&train, 27611.)
+                .is_some_and(|s| s.front.0 == 2874.5 && s.speed == -10. && s.acceleration == 1.)
         );
         assert!(
-            sample(&train, 27905.).is_some_and(|s| s.front == b.position && s.doors == [0.; 2])
+            sample(&train, 27650.)
+                .is_some_and(|s| (s.speed + 70. / 3.6).abs() < 1e-9 && s.acceleration == 0.)
+        );
+        assert!(
+            sample(&train, 27719.)
+                .is_some_and(|s| s.speed < 0. && s.acceleration == -1. && s.doors == [0.; 2])
+        );
+        assert!(sample(&train, 27750.).is_some_and(|s| s.front == b.position
+            && s.acceleration == 0.
+            && s.doors == [1., 0.]
+            && s.rail == RailId(1)));
+        assert!(
+            sample(&train, 27905.).is_some_and(|s| s.front == b.position
+                && s.acceleration == 0.
+                && s.doors == [0.; 2])
         );
         assert!(sample(&train, 28004.).is_none());
     }
@@ -58,6 +69,9 @@ mod tests {
 pub struct TrafficState {
     pub front: TrackDistance,
     pub speed: f64,
+    /// Signed along the travel direction (> 0 accelerating, < 0 braking),
+    /// matching TrackFollowingObjectAI.Trigger CurrentAverageAcceleration.
+    pub acceleration: f64,
     pub rail: RailId,
     pub doors: [f64; 2],
     pub target: [bool; 2],
@@ -92,10 +106,11 @@ pub fn sample(service: &ScriptedService, seconds: f64) -> Option<TrafficState> {
         if let Some(d) = p.direction {
             direction = f64::from(d)
         }
-        let here = |distance: f64, speed: f64, doors| {
+        let here = |distance: f64, speed: f64, acceleration: f64, doors| {
             Some(TrafficState {
                 front: TrackDistance(p.position.0 + direction * distance),
                 speed: direction * speed,
+                acceleration,
                 rail: p.rail,
                 doors,
                 target: [false; 2],
@@ -115,7 +130,7 @@ pub fn sample(service: &ScriptedService, seconds: f64) -> Option<TrafficState> {
             let fraction = (elapsed / doors.open_seconds)
                 .min((dwell - elapsed) / doors.close_seconds)
                 .clamp(0., 1.);
-            let mut state = here(0., 0., open.map(|v| if v { fraction } else { 0. }))?;
+            let mut state = here(0., 0., 0., open.map(|v| if v { fraction } else { 0. }))?;
             if operate && elapsed <= doors.open_seconds + p.dwell {
                 state.target = open
             }
@@ -123,7 +138,7 @@ pub fn sample(service: &ScriptedService, seconds: f64) -> Option<TrafficState> {
         }
         elapsed -= dwell;
         let Some(next) = service.stops.get(i + 1) else {
-            return here(0., 0., [0.; 2]);
+            return here(0., 0., 0., [0.; 2]);
         };
         let distance = (next.position.0 - p.position.0).abs();
         if distance == 0. {
@@ -131,7 +146,7 @@ pub fn sample(service: &ScriptedService, seconds: f64) -> Option<TrafficState> {
         }
         let v = p.target;
         if v <= 0. {
-            return here(0., 0., [0.; 2]);
+            return here(0., 0., 0., [0.; 2]);
         }
         // SetupTravelData reserves the acceleration and braking distances.
         // For overlapping ramps the reference reassigns half the leg to each.
@@ -149,17 +164,17 @@ pub fn sample(service: &ScriptedService, seconds: f64) -> Option<TrafficState> {
         }
         let total = rise + fall + (distance - up - down) / v;
         if elapsed < total {
-            let (x, speed) = if elapsed < rise {
+            let (x, speed, acceleration) = if rise > 0. && elapsed < rise {
                 let s = u + (v - u) * elapsed / rise;
-                (0.5 * (s + u) * elapsed, s)
-            } else if elapsed > total - fall {
+                (0.5 * (s + u) * elapsed, s, (v - u) / rise)
+            } else if fall > 0. && elapsed > total - fall {
                 let left = total - elapsed;
                 let s = w + (v - w) * left / fall;
-                (distance - 0.5 * (s + w) * left, s)
+                (distance - 0.5 * (s + w) * left, s, (w - v) / fall)
             } else {
-                (up + v * (elapsed - rise), v)
+                (up + v * (elapsed - rise), v, 0.)
             };
-            return here(x, speed, [0.; 2]);
+            return here(x, speed, acceleration, [0.; 2]);
         }
         elapsed -= total;
         mileage += distance;

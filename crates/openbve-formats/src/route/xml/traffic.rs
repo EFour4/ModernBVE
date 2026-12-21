@@ -158,8 +158,11 @@ fn parse(
 }
 
 impl ScriptedService {
-    /// Resolve the same rolling stock for both occupancy and drawing.
-    pub fn consist(&self) -> Result<crate::train::Consist, FormatError> {
+    /// Resolve train.ai/train.dat and its consist (train.xml, extensions.cfg,
+    /// or default consist), matching TrackFollowingObjectParser.cs.
+    pub fn rolling_stock(
+        &self,
+    ) -> Result<(crate::train::TrainDat, crate::train::Consist), FormatError> {
         use crate::{
             train::{read_extensions_cfg, read_train_dat},
             vfs::AssetVfs,
@@ -171,11 +174,24 @@ impl ScriptedService {
             _ => file("train.dat")?,
         };
         let dat = read_train_dat(&path, None)?;
-        let ext = file("extensions.cfg")?;
-        if ext.is_file() {
-            read_extensions_cfg(&ext, None, &dat)
-        } else {
-            dat.consist()
+        let xml = file("train.xml")?;
+        if xml.is_file() {
+            let mut consist = dat.consist()?;
+            if consist.apply_train_xml(&xml, dat.cab.car).is_ok() {
+                return Ok((dat, consist));
+            }
         }
+        let ext = file("extensions.cfg")?;
+        let consist = if ext.is_file() {
+            read_extensions_cfg(&ext, None, &dat)?
+        } else {
+            dat.consist()?
+        };
+        Ok((dat, consist))
+    }
+
+    /// Resolve the same rolling stock for both occupancy and drawing.
+    pub fn consist(&self) -> Result<crate::train::Consist, FormatError> {
+        self.rolling_stock().map(|(_, consist)| consist)
     }
 }
