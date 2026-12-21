@@ -61,15 +61,6 @@ impl Form {
         {
             let title = tr(&self.lang, &format!("start.{key}"), key);
             bar(ui, [x, top, width, 24], title);
-            let copy = pages::term(&self.lang, "copyDetails");
-            let button_width = ui.width(copy, 12, false) + 20;
-            self.widgets.button(
-                ui,
-                [x + width - button_width - 3, top + 2, button_width, 20],
-                Hit::CopyDetails(i),
-                copy,
-                self.panes[i].selected.is_some(),
-            );
             let left = [x, y, lh, group_height];
             let right = [x + lh + 6, y, lh, group_height];
             group(
@@ -485,17 +476,17 @@ impl Form {
                 false,
                 INK,
             );
-            sunken(ui, [left, ay + 54, width, ah - 59]);
-            let preview = p
-                .detail
-                .as_ref()
-                .map_or(p.error.as_str(), |d| d.text.as_str());
-            paragraph(
+            let preview_rect = [left, ay + 54, width, ah - 59];
+            let preview = self.info_text(index).to_owned();
+            let pointer = self.widgets.pointer;
+            self.info_boxes[index].draw(
                 ui,
-                [left + 4, ay + 57, width - 8, ah - 65],
-                preview,
-                p.scroll,
+                preview_rect,
+                &preview,
+                pointer,
+                text::TextBoxStyle::INFO,
             );
+            self.widgets.hit(preview_rect, Hit::Info(index));
             return;
         }
         let Some(data) = &p.detail else {
@@ -505,21 +496,17 @@ impl Form {
                     &menu(&format!("{key}_error")),
                     [area[0], area[1] + (area[3] - side) / 2, side, side],
                 );
-                sunken(
+                let err_rect = [area[0] + side + 3, area[1], area[2] - side - 3, area[3]];
+                let err_text = self.panes[index].error.clone();
+                let pointer = self.widgets.pointer;
+                self.info_boxes[index].draw(
                     ui,
-                    [area[0] + side + 3, area[1], area[2] - side - 3, area[3]],
+                    err_rect,
+                    &err_text,
+                    pointer,
+                    text::TextBoxStyle::INFO,
                 );
-                paragraph(
-                    ui,
-                    [
-                        area[0] + side + 7,
-                        area[1] + 5,
-                        area[2] - side - 11,
-                        area[3] - 10,
-                    ],
-                    &p.error,
-                    0,
-                );
+                self.widgets.hit(err_rect, Hit::Info(index));
             } else {
                 let side = (area[3] - 10).min(128);
                 let icon = if p.selected.is_some() {
@@ -586,13 +573,17 @@ impl Form {
             );
         }
         if p.detail_tab == 0 {
-            sunken(ui, [ax + iw + 3, ay, aw - iw - 3, ah]);
-            paragraph(
+            let desc_rect = [ax + iw + 3, ay, aw - iw - 3, ah];
+            let desc_text = data.text.clone();
+            let pointer = self.widgets.pointer;
+            self.info_boxes[index].draw(
                 ui,
-                [ax + iw + 7, ay + 3, aw - iw - 10, ah - 6],
-                &data.text,
-                p.scroll,
+                desc_rect,
+                &desc_text,
+                pointer,
+                text::TextBoxStyle::INFO,
             );
+            self.widgets.hit(desc_rect, Hit::Info(index));
         }
     }
 

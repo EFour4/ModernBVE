@@ -337,7 +337,6 @@ pub(super) struct Browser {
     pub selected: Option<PathBuf>,
     pub detail: Option<Preview>,
     pub detail_tab: usize,
-    pub scroll: usize,
     pub scan_error: String,
     pub error: String,
     pub loading: bool,
@@ -401,7 +400,6 @@ impl Browser {
             selected: None,
             detail: None,
             detail_tab: 0,
-            scroll: 0,
             scan_error: String::new(),
             error: String::new(),
             loading: active,
@@ -472,7 +470,6 @@ impl Browser {
     pub fn select(&mut self, path: PathBuf) {
         self.highlighted = None;
         self.error.clear();
-        self.scroll = 0;
         self.detail = None;
         self.selected = Some(path.clone());
         self.preview.queue((path, self.encoding));

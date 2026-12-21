@@ -18,7 +18,9 @@ mod pages;
 mod start;
 #[cfg(test)]
 mod tests;
+mod text;
 mod updates;
+pub(crate) use about::{ABOUT_DEFAULT, ABOUT_MINIMUM, AboutView};
 use browser::{Browser, ENCODINGS, RECENT};
 use controls::{EditAction, Editor};
 use pages::Setting;
@@ -105,7 +107,6 @@ fn group(ui: &mut Ui, [x, y, w, h]: Rect, title: &str, bg: u32) {
 #[derive(Clone, Copy, PartialEq)]
 enum Hit {
     Link(about::Link),
-    DismissAbout,
     Update(updates::Button),
     Page(usize),
     Close,
@@ -116,7 +117,8 @@ enum Hit {
     Encoding(usize, usize),
     Item(usize, usize),
     Detail(usize, usize),
-    CopyDetails(usize),
+    Info(usize),
+    Context(text::ContextAction),
     Location(usize),
     History(usize),
     Signals,
@@ -137,6 +139,12 @@ enum Hit {
     EnablePlugin,
     ConfigPlugin,
     Choice(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum ContextTarget {
+    Address(usize),
+    Info(usize),
 }
 struct Widgets {
     active_page: usize,
@@ -254,6 +262,7 @@ impl Widgets {
 
 pub struct Form {
     pub about: bool,
+    pub about_focus: bool,
     pub(super) updates: crate::update::Updater,
     pub graphics: String,
     pub options: Options,
@@ -264,6 +273,12 @@ pub struct Form {
     panes: [Browser; 2],
     focus: usize,
     address: Option<location::Address>,
+    location_stops: [Vec<(i32, usize)>; 2],
+    location_scroll: [i32; 2],
+    location_rects: [Rect; 2],
+    info_boxes: [text::SelectableText; 2],
+    info_focus: Option<usize>,
+    context: Option<(ContextTarget, text::ContextMenu)>,
     clipboard: Option<arboard::Clipboard>,
     widgets: Widgets,
     lists: [Rect; 2],
@@ -322,6 +337,7 @@ impl Form {
             .collect();
         Ok(Self {
             about: false,
+            about_focus: false,
             updates: Default::default(),
             live,
             apply: false,
@@ -334,6 +350,12 @@ impl Form {
             ],
             focus: 0,
             address: None,
+            location_stops: [vec![], vec![]],
+            location_scroll: [0; 2],
+            location_rects: [[0; 4]; 2],
+            info_boxes: Default::default(),
+            info_focus: None,
+            context: None,
             clipboard: None,
             options,
             controls,
@@ -460,16 +482,23 @@ impl Form {
                 start::paragraph(ui, [12, 352, 136, height - 12], &self.status, 0);
             }
         }
-        if self.about {
-            self.about_dialog(ui, w, h);
-        } else if self.updates.dialog {
+        if let Some((_, menu)) = &self.context {
+            for (r, action) in menu.draw(ui, &self.lang, [w, h], self.widgets.pointer) {
+                self.widgets.hit(r, Hit::Context(action));
+            }
+        }
+        if self.updates.dialog {
             self.update_dialog(ui, w, h);
         }
         Ok(())
     }
 
+    pub fn has_text_focus(&self) -> bool {
+        self.address.is_some() || self.info_focus.is_some()
+    }
+
     pub fn move_to(&mut self, x: i32, y: i32) {
-        if self.page == 2 && !self.about && !self.updates.dialog {
+        if self.page == 2 && !self.updates.dialog {
             self.editor.drag_to(y, self.controls.bindings.len());
         }
         if self.dragging {
@@ -477,6 +506,11 @@ impl Form {
             self.pan[1] += (y - self.widgets.pointer[1]) as f32;
         }
         self.widgets.pointer = [x, y];
+        self.drag_address(x);
+        for i in 0..2 {
+            let source = self.info_text(i).to_owned();
+            self.info_boxes[i].mouse_move([x, y], &source);
+        }
         if let Some((i, start, w)) = self.slider {
             self.slide(i, start, w);
         }
@@ -485,19 +519,75 @@ impl Form {
         self.slider = None;
         self.editor.release();
         self.dragging = false;
+        self.release_address();
+        for b in &mut self.info_boxes {
+            b.release();
+        }
     }
     pub fn press(&mut self) {
         let [x, y] = self.widgets.pointer;
         self.click(x, y, false);
     }
     pub fn click(&mut self, x: i32, y: i32, double: bool) {
+        self.click_with_shift(x, y, double, false);
+    }
+    pub fn click_with_shift(&mut self, x: i32, y: i32, double: bool, shift: bool) {
         self.move_to(x, y);
         self.status.clear();
-        if let Err(e) = self.activate(double) {
+        if let Err(e) = self.activate(double, shift) {
             self.status = format!("{e:#}");
         }
     }
-    fn activate(&mut self, double: bool) -> Result<()> {
+    pub fn right_click(&mut self, x: i32, y: i32) {
+        self.move_to(x, y);
+        self.status.clear();
+        if self.updates.dialog || self.page != 0 {
+            self.context = None;
+            return;
+        }
+        self.popup = None;
+        match self.widgets.hovered() {
+            Some(Hit::Location(i)) => self.right_click_address(i),
+            Some(Hit::Info(i)) => {
+                self.address = None;
+                self.focus = i;
+                self.info_focus = Some(i);
+                self.info_boxes[1 - i].clear_selection();
+                self.info_boxes[i].release();
+                let source = self.info_text(i).to_owned();
+                let has_sel = self.info_boxes[i].has_selection(&source);
+                self.context = Some((
+                    ContextTarget::Info(i),
+                    text::ContextMenu::read_only(has_sel, !source.is_empty(), [x, y]),
+                ));
+            }
+            _ => self.context = None,
+        }
+    }
+    fn apply_context(&mut self, target: ContextTarget, action: text::ContextAction) -> Result<()> {
+        match target {
+            ContextTarget::Address(i) => {
+                if self.focus == i
+                    && let Some(edit) = &mut self.address
+                {
+                    edit.context_action(action, &mut self.clipboard)?;
+                }
+            }
+            ContextTarget::Info(i) => {
+                let source = self.info_text(i).to_owned();
+                match action {
+                    text::ContextAction::SelectAll => self.info_boxes[i].select_all(&source),
+                    text::ContextAction::Copy => {
+                        let selected = self.info_boxes[i].selected_text(&source).to_owned();
+                        text::copy_text(&mut self.clipboard, &selected)?;
+                    }
+                    text::ContextAction::Cut | text::ContextAction::Paste => {}
+                }
+            }
+        }
+        Ok(())
+    }
+    fn activate(&mut self, double: bool, shift: bool) -> Result<()> {
         self.finish_number();
         let hit = self.widgets.hovered();
         if self.updates.dialog {
@@ -506,9 +596,9 @@ impl Form {
             }
             return Ok(());
         }
-        if self.about {
-            if hit == Some(Hit::DismissAbout) {
-                self.about = false;
+        if let Some((target, _)) = self.context.take() {
+            if let Some(Hit::Context(action)) = hit {
+                self.apply_context(target, action)?;
             }
             return Ok(());
         }
@@ -518,6 +608,12 @@ impl Form {
         }
         if !matches!(hit, Some(Hit::Location(_))) {
             self.address = None;
+        }
+        if !matches!(hit, Some(Hit::Info(_))) {
+            self.info_focus = None;
+            for b in &mut self.info_boxes {
+                b.clear_selection();
+            }
         }
         if let Some(i) = self
             .lists
@@ -537,11 +633,11 @@ impl Form {
                 self.release();
                 self.editor.cancel();
                 self.about = true;
+                self.about_focus = true;
             }
             Hit::Link(about::Link::Updates) => self.open_updates(),
-            Hit::Update(_) => {}
+            Hit::Update(_) | Hit::Context(_) => {}
             Hit::Link(link) => link.open()?,
-            Hit::DismissAbout => {}
             Hit::OptionsTab(index) => {
                 self.options_tab = index;
                 self.inspect = None;
@@ -554,6 +650,7 @@ impl Form {
                 self.page = i;
                 self.editor.cancel();
                 self.popup = None;
+                self.context = None;
             }
             Hit::Start => self.launch()?,
             Hit::Reverse => self.reverse_consist = !self.reverse_consist,
@@ -600,14 +697,19 @@ impl Form {
                     }
                 }
             }
-            Hit::Location(i) => self.focus_address(i, double),
+            Hit::Location(i) => self.click_address(i, double, shift),
             Hit::Root(i) => self.navigate(i, self.panes[i].root.clone(), false),
-
-            Hit::CopyDetails(i) => self.copy_details(i)?,
+            Hit::Info(i) => {
+                self.focus = i;
+                self.info_focus = Some(i);
+                self.info_boxes[1 - i].clear_selection();
+                let source = self.info_text(i).to_owned();
+                self.info_boxes[i].mouse_down(self.widgets.pointer, double, shift, &source);
+            }
             Hit::Detail(i, n) => {
                 self.focus = i;
                 self.panes[i].detail_tab = n;
-                self.panes[i].scroll = 0;
+                self.info_boxes[i].reset();
                 self.reset_map();
             }
             Hit::Scroll(i, n) => self.scroll_list(i, n),
@@ -638,9 +740,10 @@ impl Form {
     }
 
     pub fn wheel(&mut self, lines: i32) {
-        if self.about || self.updates.dialog {
+        if self.updates.dialog {
             return;
         }
+        self.context = None;
         let delta = lines.clamp(-10, 10);
         match self.page {
             0 => {
@@ -651,12 +754,8 @@ impl Form {
                     if contains(self.details[i], self.widgets.pointer) {
                         if i == 0 && matches!(self.panes[i].detail_tab, 2 | 3) {
                             self.zoom_by(delta, true);
-                        } else if let Some(data) = &self.panes[i].detail {
-                            let max = data.text.chars().count() / 10 + data.text.lines().count();
-                            self.panes[i].scroll = self.panes[i]
-                                .scroll
-                                .saturating_add_signed((-3 * delta) as isize)
-                                .min(max);
+                        } else {
+                            self.info_boxes[i].wheel(delta);
                         }
                     }
                 }
@@ -690,12 +789,10 @@ impl Form {
             }
             return;
         }
-        if self.about {
-            if matches!(code, KeyCode::Escape | KeyCode::Enter | KeyCode::Space) {
-                self.about = false;
-            }
+        if code == KeyCode::Escape && self.context.take().is_some() {
             return;
         }
+        self.context = None;
         if self.live && code == KeyCode::Enter && modifiers == 2 {
             self.finish_number();
             self.apply = true;

@@ -13,9 +13,10 @@ use crate::{
 use anyhow::{Context, Result};
 use openbve_formats::{
     interface::{HudElement, Language, read_hud},
-    route::{Route, Side, StopMode},
+    route::{Event, Route, Side, Station, Stop, StopMode},
     train::HandleType,
 };
+use openbve_math::TrackDirection;
 use openbve_sim::{Direction, Train};
 pub use options::Interface;
 use options::Notice;
@@ -170,6 +171,78 @@ impl State {
         self.pause || self.menu != Menu::Hidden || self.switch_map.is_some()
     }
 }
+/// RouteManager2/Events/Station.cs + Overlays.HUD.cs:184-267.
+/// OpenBVE enters a station when the train front crosses `StationStartEvent`
+/// (the `.Sta`/`.Station` block at the entry end of the platform) and leaves
+/// when the rear axle clears `StationEndEvent` (`last_stop + forward + block`),
+/// hiding the stop indicator once boarding begins, after completion, or in Expert mode.
+fn active_station<'a>(
+    route: &'a Route,
+    t: &Train,
+    expert: bool,
+) -> Option<(&'a Station, &'a Stop, f64)> {
+    if expert {
+        return None;
+    }
+    let reverse = route.settings.config.direction == TrackDirection::Reverse;
+    let interval = route.settings.config.interval.0.max(0.);
+    let front = t.position();
+    let rear = front - t.length();
+    stops(route, t).into_iter().rev().find_map(|i| {
+        if matches!(
+            t.station(),
+            openbve_sim::StationState::Boarding { station, .. }
+                | openbve_sim::StationState::Completed(station)
+                if station == i
+        ) {
+            return None;
+        }
+        let s = &route.stations[i];
+        if s.dummy {
+            return None;
+        }
+        let stop = t.station_stop(s)?;
+        let start = route
+            .events
+            .iter()
+            .find_map(|e| {
+                matches!(e.kind, Event::StationStart(idx) if idx == i).then_some(e.position.0)
+            })
+            .unwrap_or(s.position.0);
+        let fallback_end = s
+            .stops
+            .last()
+            .map_or(stop.position.0 + stop.forward, |last| {
+                last.position.0 + last.forward
+            })
+            + interval;
+        let end = route
+            .events
+            .iter()
+            .find_map(|e| {
+                matches!(e.kind, Event::StationEnd(idx) if idx == i).then_some(e.position.0)
+            })
+            .unwrap_or(fallback_end);
+        let (lo, hi) = if reverse {
+            (
+                end.min(stop.position.0 - stop.backward),
+                start.max(stop.position.0 + stop.forward),
+            )
+        } else {
+            (
+                start.min(stop.position.0 - stop.backward),
+                end.max(stop.position.0 + stop.forward),
+            )
+        };
+        let inside = if reverse {
+            front <= hi && rear > lo
+        } else {
+            front >= lo && rear < hi
+        };
+        inside.then_some((s, stop, stop.position.0 - front))
+    })
+}
+
 pub fn stops(route: &Route, t: &Train) -> Vec<usize> {
     route
         .stations
@@ -410,13 +483,7 @@ impl Overlay {
             format!("P{}", c.power)
         };
         let single = t.specification().handles.kind == HandleType::Single;
-        let station = stops(route, t).into_iter().find_map(|i| {
-            if matches!(t.station(),openbve_sim::StationState::Boarding{station,..}|openbve_sim::StationState::Completed(station) if station==i){return None;}
-            let s = &route.stations[i];
-            let stop = t.station_stop(s)?;
-            let d = stop.position.0 - t.position();
-            (d >= -stop.forward.max(10.) && d < 100.).then_some((s, stop, d))
-        });
+        let station = active_station(route, t, skin.expert || state.expert);
         for e in skin.elements.iter().filter(|_| normal) {
             let mut dy = 0;
             let mut lit = false;
@@ -927,6 +994,41 @@ fn menu(ui: &mut Ui, skin: &Skin, s: &State, r: &Route, t: &Train, [w, h]: [i32;
         );
     }
     ui.pop();
+}
+
+#[test]
+fn stopping_zone_bar_appears_at_platform_entry_not_mid_platform() -> Result<()> {
+    let csv = "\
+With Track
+27850,.Curve 0
+27875,.Sta MEF;08.0818;08.0848;0;-1
+28099.5,.Stop 0;5;5
+28400,.Curve 0
+";
+    let route = openbve_formats::route::parse_route(Path::new("mef.csv"), csv, 0)?;
+    let dat =
+        || openbve_formats::train::parse_train_dat("OPENBVE1000000\n#CAR\n18\n4\n18\n4\n20\n");
+    let before = Train::new(dat()?, 27874.0, 0.0)?;
+    // Just before stepping onto the platform edge (.Sta MEF at 27875): hidden.
+    assert!(active_station(&route, &before, false).is_none());
+
+    // The instant the train front steps onto the platform entry edge (27875, d = +224.5 m): visible!
+    let at_entry = Train::new(dat()?, 27875.0, 0.0)?;
+    let (st, _, d) = active_station(&route, &at_entry, false)
+        .context("expected stop indicator upon entering platform")?;
+    assert_eq!(st.name, "MEF");
+    assert!((d - 224.5).abs() < 1e-3);
+    // Expert mode suppresses the stopping bar (Overlays.HUD.cs:189).
+    assert!(active_station(&route, &at_entry, true).is_none());
+
+    // Early on the platform (d = +159.5 m, previously hidden by d < 100): still visible.
+    let early = Train::new(dat()?, 27940.0, 0.0)?;
+    assert!(active_station(&route, &early, false).is_some());
+
+    // Once the entire train clears StationEndEvent (28099.5 + 5 + 25 = 28129.5): hidden.
+    let past = Train::new(dat()?, 28129.5 + at_entry.length() + 1.0, 0.0)?;
+    assert!(active_station(&route, &past, false).is_none());
+    Ok(())
 }
 
 #[test]

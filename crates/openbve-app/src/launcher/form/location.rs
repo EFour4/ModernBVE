@@ -3,25 +3,41 @@
 use super::*;
 
 pub(super) struct Address {
-    text: String,
+    pub(super) text: String,
     anchor: usize,
     cursor: usize,
     stops: Vec<(i32, usize)>,
+    scroll_x: i32,
+    box_rect: Rect,
+    pub(super) dragging: bool,
+    pending_drag: Option<(i32, usize)>,
     preedit: String,
 }
 
 impl Address {
-    fn new(text: String) -> Self {
+    fn new(text: String, stops: Vec<(i32, usize)>, scroll_x: i32, box_rect: Rect) -> Self {
         Self {
             cursor: text.len(),
             anchor: 0,
             text,
-            stops: vec![],
+            stops,
+            scroll_x,
+            box_rect,
+            dragging: false,
+            pending_drag: None,
             preedit: String::new(),
         }
     }
-    fn selection(&self) -> std::ops::Range<usize> {
+    pub(super) fn selection(&self) -> std::ops::Range<usize> {
         self.cursor.min(self.anchor)..self.cursor.max(self.anchor)
+    }
+    pub(super) fn selected_text(&self) -> &str {
+        &self.text[self.selection()]
+    }
+    pub(super) fn select_all(&mut self) {
+        self.anchor = 0;
+        self.cursor = self.text.len();
+        self.pending_drag = None;
     }
     fn replace(&mut self, value: &str) {
         let range = self.selection();
@@ -30,11 +46,39 @@ impl Address {
         self.anchor = self.cursor;
         self.text.replace_range(range, &clean);
         self.stops.clear();
+        self.pending_drag = None;
+    }
+    pub(super) fn context_action(
+        &mut self,
+        action: text::ContextAction,
+        clipboard: &mut Option<arboard::Clipboard>,
+    ) -> Result<()> {
+        match action {
+            text::ContextAction::Cut => {
+                let selected = self.selected_text().to_owned();
+                if !selected.is_empty() {
+                    text::copy_text(clipboard, &selected)?;
+                    self.replace("");
+                }
+            }
+            text::ContextAction::Copy => {
+                let selected = self.selected_text().to_owned();
+                if !selected.is_empty() {
+                    text::copy_text(clipboard, &selected)?;
+                }
+            }
+            text::ContextAction::Paste => {
+                let clip = text::paste_text(clipboard)?;
+                self.replace(clip.lines().next().unwrap_or_default());
+            }
+            text::ContextAction::SelectAll => self.select_all(),
+        }
+        Ok(())
     }
     fn edit(
         &mut self,
         key: KeyCode,
-        text: &str,
+        text_input: &str,
         mods: i32,
         clipboard: &mut Option<arboard::Clipboard>,
     ) -> Result<()> {
@@ -42,26 +86,20 @@ impl Address {
         let ctrl = mods & 6 == 2;
         let selection = self.selection();
         if ctrl && key == KeyCode::KeyA {
-            self.anchor = 0;
-            self.cursor = self.text.len();
+            self.select_all();
             return Ok(());
         }
         if (ctrl && matches!(key, KeyCode::KeyV | KeyCode::KeyC | KeyCode::KeyX))
             || (shift && key == KeyCode::Insert)
         {
-            if clipboard.is_none() {
-                *clipboard = Some(arboard::Clipboard::new()?);
-            }
-            let clip = clipboard.as_mut().context("Clipboard unavailable")?;
-            if matches!(key, KeyCode::KeyV | KeyCode::Insert) {
-                self.replace(clip.get_text()?.lines().next().unwrap_or_default());
-            } else if !selection.is_empty() {
-                clip.set_text(self.text[selection].to_owned())?;
-                if key == KeyCode::KeyX {
-                    self.replace("");
-                }
-            }
-            return Ok(());
+            let action = if matches!(key, KeyCode::KeyV | KeyCode::Insert) {
+                text::ContextAction::Paste
+            } else if key == KeyCode::KeyX {
+                text::ContextAction::Cut
+            } else {
+                text::ContextAction::Copy
+            };
+            return self.context_action(action, clipboard);
         }
         let left = self.text[..self.cursor]
             .char_indices()
@@ -99,8 +137,8 @@ impl Address {
                 self.replace("");
             }
             _ => {
-                if !ctrl && text.chars().any(|c| !c.is_control()) {
-                    self.replace(text);
+                if !ctrl && text_input.chars().any(|c| !c.is_control()) {
+                    self.replace(text_input);
                 }
                 return Ok(());
             }
@@ -108,17 +146,51 @@ impl Address {
         if !shift {
             self.anchor = self.cursor;
         }
+        self.pending_drag = None;
         Ok(())
     }
+    fn drag_to(&mut self, x: i32) {
+        if !self.dragging {
+            return;
+        }
+        let Some(pos) = text::nearest_stop(&self.stops, x) else {
+            return;
+        };
+        if let Some((start_x, start_pos)) = self.pending_drag {
+            if (x - start_x).abs() < 2 && pos == start_pos {
+                return;
+            }
+            self.anchor = start_pos;
+            self.pending_drag = None;
+        }
+        self.cursor = pos;
+        let left = self.box_rect[0] + 4;
+        let right = self.box_rect[0] + self.box_rect[2] - 4;
+        if x < left {
+            self.scroll_x = (self.scroll_x - 12).max(0);
+        } else if x > right {
+            self.scroll_x += 12;
+        }
+    }
     fn draw(&mut self, ui: &mut Ui, x: i32, y: i32, w: i32) {
+        let total = ui.width(&self.text, 12, false);
         let before = ui.width(&self.text[..self.cursor], 12, false);
         let preedit = ui.width(&self.preedit, 12, false);
-        let origin = x - (before + preedit - w + 1).max(0);
+        let max_scroll = (total + preedit - w + 2).max(0);
+        if before < self.scroll_x {
+            self.scroll_x = before;
+        } else if before + preedit > self.scroll_x + w - 2 {
+            self.scroll_x = before + preedit - w + 2;
+        }
+        self.scroll_x = self.scroll_x.clamp(0, max_scroll);
+        let origin = x - self.scroll_x;
         let caret = origin + before;
         let range = self.selection();
         let a = origin + ui.width(&self.text[..range.start], 12, false);
         let b = origin + ui.width(&self.text[..range.end], 12, false);
-        ui.rect([a, y, b - a, 17], SELECT);
+        if b > a {
+            ui.rect([a, y, b - a, 17], SELECT);
+        }
         ui.text(origin, y, &self.text[..range.start], 12, false, INK);
         ui.text(a, y, &self.text[range.clone()], 12, false, WHITE);
         ui.text(b + preedit, y, &self.text[range.end..], 12, false, INK);
@@ -140,18 +212,25 @@ fn display(dir: &Path) -> String {
 
 impl Form {
     pub(super) fn location_bar(&mut self, ui: &mut Ui, i: usize, [x, y, w, h]: Rect) {
-        let pane = &self.panes[i];
         let r = [x, y, w - 22, h];
         sunken(ui, r);
         self.widgets.hit(r, Hit::Location(i));
+        self.location_rects[i] = r;
         let width = r[2] - 8;
         ui.push([x + 4, y + 2, width, h - 4]);
         if let Some(edit) = self.address.as_mut().filter(|_| self.focus == i) {
+            edit.box_rect = r;
             edit.draw(ui, x + 4, y + 3, width);
+            self.location_stops[i].clone_from(&edit.stops);
+            self.location_scroll[i] = edit.scroll_x;
         } else {
-            let text = display(&pane.dir);
+            let text = display(&self.panes[i].dir);
             let shift = (ui.width(&text, 12, false) - width).max(0);
-            ui.text(x + 4 - shift, y + 3, &text, 12, false, INK);
+            let origin = x + 4 - shift;
+            ui.text(origin, y + 3, &text, 12, false, INK);
+            self.location_stops[i].clear();
+            self.location_stops[i].extend(ui.text_stops(origin, &text, 12, false));
+            self.location_scroll[i] = shift;
         }
         ui.pop();
         if self.focus == i && self.address.is_some() {
@@ -160,26 +239,98 @@ impl Form {
         self.widgets
             .button(ui, [x + w - 22, y, 22, h], Hit::History(i), "▾", true);
     }
-    pub(super) fn focus_address(&mut self, i: usize, all: bool) {
+    pub(super) fn focus_address(&mut self, i: usize, select_all: bool) {
         self.panes[i].tab = 0;
+        self.info_focus = None;
         if i == self.focus
             && let Some(edit) = &mut self.address
         {
-            if all {
-                edit.anchor = 0;
-                edit.cursor = edit.text.len();
-            } else if let Some(&(_, pos)) = edit
-                .stops
-                .iter()
-                .min_by_key(|(x, _)| (x - self.widgets.pointer[0]).abs())
-            {
-                edit.cursor = pos;
-                edit.anchor = pos;
+            if select_all {
+                edit.select_all();
             }
         } else {
-            self.address = Some(Address::new(display(&self.panes[i].dir)));
+            self.address = Some(Address::new(
+                display(&self.panes[i].dir),
+                self.location_stops[i].clone(),
+                self.location_scroll[i],
+                self.location_rects[i],
+            ));
         }
         self.focus = i;
+    }
+    pub(super) fn click_address(&mut self, i: usize, double: bool, shift: bool) {
+        self.panes[i].tab = 0;
+        self.info_focus = None;
+        let px = self.widgets.pointer[0];
+        if i == self.focus
+            && let Some(edit) = &mut self.address
+        {
+            if let Some(pos) = text::nearest_stop(&edit.stops, px) {
+                if double {
+                    let (a, b) = text::word_bounds(&edit.text, pos);
+                    edit.anchor = a;
+                    edit.cursor = b;
+                    edit.dragging = false;
+                    edit.pending_drag = None;
+                } else if shift {
+                    edit.cursor = pos;
+                    edit.dragging = true;
+                    edit.pending_drag = None;
+                } else {
+                    edit.anchor = pos;
+                    edit.cursor = pos;
+                    edit.dragging = true;
+                    edit.pending_drag = None;
+                }
+            }
+        } else {
+            let mut edit = Address::new(
+                display(&self.panes[i].dir),
+                self.location_stops[i].clone(),
+                self.location_scroll[i],
+                self.location_rects[i],
+            );
+            if let Some(pos) = text::nearest_stop(&edit.stops, px) {
+                if double {
+                    let (a, b) = text::word_bounds(&edit.text, pos);
+                    edit.anchor = a;
+                    edit.cursor = b;
+                } else {
+                    // Single click without drag selects the full path (Explorer style),
+                    // while dragging immediately switches to exact character selection.
+                    edit.dragging = true;
+                    edit.pending_drag = Some((px, pos));
+                }
+            }
+            self.address = Some(edit);
+        }
+        self.focus = i;
+    }
+    pub(super) fn drag_address(&mut self, x: i32) {
+        if let Some(edit) = &mut self.address {
+            edit.drag_to(x);
+        }
+    }
+    pub(super) fn release_address(&mut self) {
+        if let Some(edit) = &mut self.address {
+            edit.dragging = false;
+            edit.pending_drag = None;
+        }
+    }
+    pub(super) fn right_click_address(&mut self, i: usize) {
+        if self.focus != i || self.address.is_none() {
+            self.focus_address(i, true);
+        } else {
+            self.info_focus = None;
+            self.release_address();
+        }
+        let (has_sel, has_text) = self.address.as_ref().map_or((false, false), |e| {
+            (!e.selection().is_empty(), !e.text.is_empty())
+        });
+        self.context = Some((
+            ContextTarget::Address(i),
+            text::ContextMenu::editable(has_sel, has_text, self.widgets.pointer),
+        ));
     }
     fn prepare_navigation(&mut self, i: usize) {
         self.focus = i;
@@ -207,7 +358,7 @@ impl Form {
         }
     }
     pub fn mouse_back(&mut self) {
-        if self.page == 0 && !self.about && !self.updates.dialog {
+        if self.page == 0 && !self.updates.dialog {
             let i = self
                 .lists
                 .iter()
@@ -233,37 +384,27 @@ impl Form {
             }
         }
     }
-    pub(super) fn detail_text(&self, i: usize) -> Option<String> {
+    pub(super) fn info_text(&self, i: usize) -> &str {
         let pane = &self.panes[i];
-        let mut text = pane.selected.as_ref()?.display().to_string();
-        let info = pane
-            .detail
+        pane.detail
             .as_ref()
-            .map_or(pane.error.as_str(), |d| d.text.as_str());
-        if !info.is_empty() {
-            text.push_str("\r\n");
-            text.push_str(info);
-        }
-        Some(text)
-    }
-    pub(super) fn copy_details(&mut self, i: usize) -> Result<()> {
-        self.focus = i;
-        if let Some(text) = self.detail_text(i) {
-            if self.clipboard.is_none() {
-                self.clipboard = Some(arboard::Clipboard::new()?);
-            }
-            self.clipboard
-                .as_mut()
-                .context("Clipboard unavailable")?
-                .set_text(text)?;
-        }
-        Ok(())
+            .map_or(pane.error.as_str(), |d| d.text.as_str())
     }
     pub(super) fn browser_key(&mut self, code: KeyCode, text: &str, mods: i32) -> bool {
         let i = self.focus;
-        if self.address.is_none() && code == KeyCode::KeyC && mods & 6 == 2 {
-            if let Err(error) = self.copy_details(i) {
-                self.status = error.to_string();
+        if self.address.is_none()
+            && let Some(info_idx) = self.info_focus
+            && mods & 6 == 2
+            && matches!(code, KeyCode::KeyC | KeyCode::KeyA)
+        {
+            let source = self.info_text(info_idx).to_owned();
+            if code == KeyCode::KeyA {
+                self.info_boxes[info_idx].select_all(&source);
+            } else {
+                let selected = self.info_boxes[info_idx].selected_text(&source).to_owned();
+                if let Err(error) = text::copy_text(&mut self.clipboard, &selected) {
+                    self.status = error.to_string();
+                }
             }
         } else if code == KeyCode::KeyL && mods & 6 == 2 {
             self.focus_address(i, true);

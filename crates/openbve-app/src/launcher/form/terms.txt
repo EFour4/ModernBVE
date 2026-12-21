@@ -121,7 +121,10 @@ restart;Restart required;需重啟模擬器;再起動が必要
 overBudget;Over safe budget;超出安全預算;予算超過
 apply;Apply;套用;適用
 cancel;Cancel;取消;キャンセル
-copyDetails;Copy details;複製詳細資料;詳細をコピー
+ctx.cut;Cut;剪下;切り取り
+ctx.copy;Copy;複製;コピー
+ctx.paste;Paste;貼上;貼り付け
+ctx.selectAll;Select all;全選;すべて選択
 update.title;ModernBVE updates;ModernBVE 更新;ModernBVE の更新
 update.checking;Checking GitHub for updates…;正在檢查 GitHub 更新…;GitHub で更新を確認中…
 update.current;ModernBVE is up to date.;ModernBVE 已是最新版本。;ModernBVE は最新です。

@@ -69,12 +69,25 @@ impl<D: Device> Screen<D> {
         Ok(target)
     }
 }
+struct AboutWindow<D: PresentDevice> {
+    // Drop swapchain before the OS window handle it presents to.
+    chain: D::Swapchain,
+    screen: Screen<D>,
+    window: Arc<Window>,
+    view: form::AboutView,
+    mouse: [f64; 2],
+    mods: ModifiersState,
+    requested_scale: ui::Scale,
+    click: Option<(Instant, [i32; 2])>,
+}
+
 struct Launcher<'a, D: PresentDevice> {
     device: &'a D,
     screen: Screen<D>,
     form: Form,
     chain: Option<D::Swapchain>,
     window: Option<Arc<Window>>,
+    about: Option<AboutWindow<D>>,
     error: Option<anyhow::Error>,
     mods: ModifiersState,
     mouse: [f64; 2],
@@ -84,9 +97,10 @@ struct Launcher<'a, D: PresentDevice> {
 }
 const MINIMUM: [u32; 2] = [859, 661];
 
-fn launcher_size(
+fn window_size(
     window: &Window,
     requested: ui::Scale,
+    minimum_logical: [u32; 2],
     logical: [u32; 2],
 ) -> (PhysicalSize<u32>, PhysicalSize<u32>) {
     let available = window.current_monitor().map_or([8192, 8192], |monitor| {
@@ -97,14 +111,22 @@ fn launcher_size(
             size.height.saturating_sub((88. * dpi) as u32),
         ]
     });
-    let scale = requested.fit(available, MINIMUM);
+    let scale = requested.fit(available, minimum_logical);
     let scaled = |i: usize, n: u32| (scale.physical(n as i32) as u32).min(available[i]).max(1);
-    let minimum = PhysicalSize::new(scaled(0, MINIMUM[0]), scaled(1, MINIMUM[1]));
+    let minimum = PhysicalSize::new(scaled(0, minimum_logical[0]), scaled(1, minimum_logical[1]));
     let size = PhysicalSize::new(
         scaled(0, logical[0]).max(minimum.width),
         scaled(1, logical[1]).max(minimum.height),
     );
     (minimum, size)
+}
+
+fn launcher_size(
+    window: &Window,
+    requested: ui::Scale,
+    logical: [u32; 2],
+) -> (PhysicalSize<u32>, PhysicalSize<u32>) {
+    window_size(window, requested, MINIMUM, logical)
 }
 
 impl<D: PresentDevice> Launcher<'_, D> {
@@ -143,6 +165,215 @@ impl<D: PresentDevice> Launcher<'_, D> {
         window.set_visible(true);
         window.request_redraw();
         self.window = Some(window);
+        Ok(())
+    }
+    fn sync_about(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        if !self.form.about {
+            if self.about.take().is_some()
+                && let Some(main) = &self.window
+            {
+                main.focus_window();
+            }
+            return Ok(());
+        }
+        if let Some(about) = &mut self.about {
+            if about.view.lang_code() != self.form.lang_code() {
+                about.view.set_language(self.form.lang_clone());
+                about.window.set_title(&about.view.title());
+                about.window.request_redraw();
+            }
+            if std::mem::take(&mut self.form.about_focus) {
+                about.window.set_minimized(false);
+                about.window.focus_window();
+                about.window.request_redraw();
+            }
+            return Ok(());
+        }
+        self.form.about_focus = false;
+        let view = self.form.about_view();
+        let window = Arc::new(
+            events.create_window(
+                Window::default_attributes()
+                    .with_title(view.title())
+                    .with_window_icon(Some(crate::ui::window_icon()?))
+                    .with_visible(false),
+            )?,
+        );
+        let requested_scale =
+            ui::ScaleChoice::read(&self.form.options).resolve(window.scale_factor());
+        let (min, size) = window_size(
+            &window,
+            requested_scale,
+            form::ABOUT_MINIMUM,
+            form::ABOUT_DEFAULT,
+        );
+        window.set_min_inner_size(Some(min));
+        let _ = window.request_inner_size(size);
+        if let Some(main) = &self.window
+            && let Ok(pos) = main.outer_position()
+        {
+            let outer = main.outer_size();
+            let dx = outer.width.saturating_sub(size.width) as i32 / 2;
+            let dy = outer.height.saturating_sub(size.height) as i32 / 2;
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(
+                (pos.x + dx).max(0),
+                (pos.y + dy).max(0),
+            ));
+        }
+        let mut screen = Screen::new()?;
+        screen.ui.scale = requested_scale.fit([size.width, size.height], form::ABOUT_MINIMUM);
+        let chain = self
+            .device
+            .create_swapchain(WindowHandle::new(window.clone())?, crate::desktop::FRAGMENT)?;
+        window.set_visible(true);
+        window.focus_window();
+        window.request_redraw();
+        self.about = Some(AboutWindow {
+            chain,
+            screen,
+            window,
+            view,
+            mouse: [0.; 2],
+            mods: ModifiersState::empty(),
+            requested_scale,
+            click: None,
+        });
+        Ok(())
+    }
+    fn about_event(&mut self, e: WindowEvent) -> Result<()> {
+        let Some(about) = &mut self.about else {
+            return Ok(());
+        };
+        let [x, y] = about.screen.ui.scale.pointer(about.mouse);
+        let redraw = matches!(
+            &e,
+            WindowEvent::CursorMoved { .. }
+                | WindowEvent::MouseInput { .. }
+                | WindowEvent::MouseWheel { .. }
+                | WindowEvent::KeyboardInput { .. }
+                | WindowEvent::Resized(_)
+                | WindowEvent::Focused(_)
+                | WindowEvent::Occluded(false)
+        );
+        match e {
+            WindowEvent::CloseRequested => about.view.close_requested = true,
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                mut inner_size_writer,
+            } => {
+                let current = about.window.inner_size();
+                let logical = about
+                    .screen
+                    .ui
+                    .scale
+                    .extent([current.width, current.height])
+                    .map(|n| n as u32);
+                about.requested_scale =
+                    ui::ScaleChoice::read(&self.form.options).resolve(scale_factor);
+                let (min, new_size) = window_size(
+                    &about.window,
+                    about.requested_scale,
+                    form::ABOUT_MINIMUM,
+                    logical,
+                );
+                about.window.set_min_inner_size(Some(min));
+                if !about.window.is_maximized() {
+                    let _ = inner_size_writer.request_inner_size(new_size);
+                }
+                about.click = None;
+                about.window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                let size = about.window.inner_size();
+                let extent = [size.width, size.height];
+                if extent.contains(&0) {
+                    return Ok(());
+                }
+                let ui = &mut about.screen.ui;
+                let requested =
+                    ui::ScaleChoice::read(&self.form.options).resolve(about.window.scale_factor());
+                if about.requested_scale != requested {
+                    let logical = ui.scale.extent(extent).map(|n| n as u32);
+                    about.requested_scale = requested;
+                    let (min, new_size) =
+                        window_size(&about.window, requested, form::ABOUT_MINIMUM, logical);
+                    about.window.set_min_inner_size(Some(min));
+                    if !about.window.is_maximized() {
+                        let _ = about.window.request_inner_size(new_size);
+                    }
+                    about.click = None;
+                    about.window.request_redraw();
+                    return Ok(());
+                }
+                ui.begin(extent);
+                ui.scale = requested.fit(extent, form::ABOUT_MINIMUM);
+                let [width, height] = ui.scale.extent(extent);
+                let [px, py] = ui.scale.pointer(about.mouse);
+                about.view.move_to(px, py);
+                about.view.draw(ui, width, height);
+                let buf = about.screen.upload(self.device)?;
+                about.window.pre_present_notify();
+                self.device.present(&mut about.chain, buf, extent)?;
+            }
+            WindowEvent::CursorMoved { position, .. } => {
+                about.mouse = [position.x, position.y];
+                let [px, py] = about.screen.ui.scale.pointer(about.mouse);
+                about.view.move_to(px, py);
+            }
+            WindowEvent::MouseInput {
+                button: MouseButton::Left,
+                state,
+                ..
+            } => {
+                if state.is_pressed() {
+                    let double = about.click.take().is_some_and(|(time, [a, b])| {
+                        time.elapsed().as_millis() < 450 && (a - x).abs() + (b - y).abs() < 6
+                    });
+                    if !double {
+                        about.click = Some((Instant::now(), [x, y]));
+                    }
+                    about.view.click(x, y, double, about.mods.shift_key());
+                } else {
+                    about.view.release();
+                }
+            }
+            WindowEvent::MouseInput {
+                button: MouseButton::Right,
+                state,
+                ..
+            } if state.is_pressed() => about.view.right_click(x, y),
+            WindowEvent::MouseWheel { delta, .. } => about.view.wheel(match delta {
+                MouseScrollDelta::LineDelta(_, v) => v.round() as i32,
+                MouseScrollDelta::PixelDelta(p) if p.y == 0. => 0,
+                MouseScrollDelta::PixelDelta(p) => p.y.signum() as i32,
+            }),
+            WindowEvent::Focused(false) => {
+                about.mods = ModifiersState::empty();
+                about.view.release();
+                about.click = None;
+            }
+            WindowEvent::ModifiersChanged(m) => about.mods = m.state(),
+            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+                if let PhysicalKey::Code(code) = event.physical_key {
+                    about.view.key(
+                        code,
+                        crate::desktop::modifier_bits(about.mods)
+                            | if cfg!(target_os = "macos")
+                                && about.mods.super_key()
+                                && about.view.has_text_focus()
+                            {
+                                2
+                            } else {
+                                0
+                            },
+                    );
+                }
+            }
+            _ => {}
+        }
+        if redraw && !about.view.close_requested {
+            about.window.request_redraw();
+        }
         Ok(())
     }
     fn event(&mut self, e: WindowEvent) -> Result<()> {
@@ -239,11 +470,17 @@ impl<D: PresentDevice> Launcher<'_, D> {
                     if !double {
                         self.click = Some((Instant::now(), [x, y]));
                     }
-                    self.form.click(x, y, double);
+                    self.form
+                        .click_with_shift(x, y, double, self.mods.shift_key());
                 } else {
                     self.form.release();
                 }
             }
+            WindowEvent::MouseInput {
+                button: MouseButton::Right,
+                state,
+                ..
+            } if state.is_pressed() => self.form.right_click(x, y),
             WindowEvent::MouseInput {
                 button: MouseButton::Back,
                 state,
@@ -270,7 +507,7 @@ impl<D: PresentDevice> Launcher<'_, D> {
                         crate::desktop::modifier_bits(self.mods)
                             | if cfg!(target_os = "macos")
                                 && self.mods.super_key()
-                                && (self.form.ime_rect().is_some()
+                                && (self.form.has_text_focus()
                                     || code == winit::keyboard::KeyCode::KeyL)
                             {
                                 2
@@ -310,14 +547,42 @@ impl<D: PresentDevice> ApplicationHandler for Launcher<'_, D> {
         }
     }
     fn window_event(&mut self, events: &ActiveEventLoop, id: WindowId, event: WindowEvent) {
-        if events.exiting() || self.window.as_ref().is_none_or(|w| w.id() != id) {
+        if events.exiting() {
+            return;
+        }
+        if self.about.as_ref().is_some_and(|a| a.window.id() == id) {
+            if let Err(e) = self.about_event(event) {
+                self.error = Some(e);
+                self.about = None;
+                events.exit();
+                return;
+            }
+            if self.about.as_ref().is_some_and(|a| a.view.close_requested) {
+                self.about = None;
+                self.form.about = false;
+                if let Some(main) = &self.window {
+                    main.focus_window();
+                }
+            }
+            return;
+        }
+        if self.window.as_ref().is_none_or(|w| w.id() != id) {
             return;
         }
         if let Err(e) = self.event(event) {
             self.error = Some(e);
+            self.about = None;
             events.exit();
+            return;
         }
         if self.form.action.is_some() {
+            self.about = None;
+            events.exit();
+            return;
+        }
+        if let Err(e) = self.sync_about(events) {
+            self.error = Some(e);
+            self.about = None;
             events.exit();
         }
     }
@@ -359,6 +624,7 @@ pub fn run<D: PresentDevice>(
         form,
         chain: None,
         window: None,
+        about: None,
         error: None,
         mods: Default::default(),
         mouse: [0.; 2],
@@ -424,13 +690,20 @@ pub fn preview<D: Device>(
         )?;
     }
     let mut screen = Screen::new()?;
-    let size = if kind.starts_with("options") {
+    let size = if kind == "about" {
+        form::ABOUT_DEFAULT
+    } else if kind.starts_with("options") {
         [859, 661]
     } else {
         [1200, 800]
     };
     screen.ui.begin(size);
-    form.draw(&mut screen.ui, size[0] as i32, size[1] as i32)?;
+    if kind == "about" {
+        let mut about = form.about_view();
+        about.draw(&mut screen.ui, size[0] as i32, size[1] as i32);
+    } else {
+        form.draw(&mut screen.ui, size[0] as i32, size[1] as i32)?;
+    }
     let data = screen.upload(device)?;
     let pixels = ui::capture(device, data, size, 0)?;
     let bytes: Vec<_> = pixels.into_iter().flat_map(u32::to_le_bytes).collect();

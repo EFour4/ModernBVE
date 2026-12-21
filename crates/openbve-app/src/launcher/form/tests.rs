@@ -438,36 +438,116 @@ fn modes_encodings_and_adapter_map_to_classic_sections() -> Result<()> {
 }
 
 #[test]
-fn copy_details_preserves_the_selected_path_and_unicode_description() -> Result<()> {
+fn folder_path_and_info_boxes_support_character_drag_selection_and_context_menu() -> Result<()> {
     let mut form = Form::new(Options::default(), Controls::default())?;
     let mut ui = Ui::new()?;
     settle_browser(&mut form, &mut ui)?;
-    for (i, name) in ["港鐵東鐵線\\南行.csv", "JR 225-100"]
-        .into_iter()
-        .enumerate()
-    {
-        let path = form.panes[i].dir.join(name);
-        form.panes[i].selected = Some(path.clone());
+    let sample_dir = PathBuf::from(r"C:\Routes\港鐵東鐵線");
+    for i in 0..2 {
+        form.panes[i].dir = sample_dir.clone();
+        form.panes[i].selected = Some(sample_dir.join("test"));
         form.panes[i].detail = Some(browser::Preview {
-            text: "運転台\n列車".into(),
+            text: "OpenBVE 港鐵屯馬綫\nSP1900 EMU".into(),
             ..Default::default()
         });
-        assert_eq!(
-            form.detail_text(i),
-            Some(format!("{}\r\n運転台\n列車", path.display()))
-        );
     }
-    ui.begin([859, 661]);
-    form.draw(&mut ui, 859, 661)?;
+    ui.begin([1000, 720]);
+    form.draw(&mut ui, 1000, 720)?;
+
+    // Copy details button is removed; right-click & mouse drag select individual characters.
+    assert!(
+        !form
+            .widgets
+            .hits
+            .iter()
+            .any(|(_, hit)| matches!(hit, Hit::Context(_)))
+    );
+
+    // 1. Folder path: press-and-drag directly on an unfocused path selects exact Unicode letters.
+    let loc_rect = form.location_rects[0];
+    let loc_y = loc_rect[1] + loc_rect[3] / 2;
+    let stops = form.location_stops[0].clone();
+    assert!(stops.len() > 6);
+    let (start_x, start_off) = stops[stops.len() - 4];
+    let (end_x, end_off) = stops[stops.len() - 1];
+    form.click(start_x, loc_y, false);
+    form.move_to(end_x, loc_y);
+    form.release();
+    let expected_path_slice = &sample_dir
+        .to_string_lossy()
+        .replace('/', std::path::MAIN_SEPARATOR_STR)[start_off..end_off];
+    assert_eq!(
+        form.address.as_ref().map(|a| a.selected_text()),
+        Some(expected_path_slice)
+    );
+    // Right-click on the path preserves the selected characters and opens Cut/Copy/Paste/Select All.
+    form.right_click(start_x, loc_y);
+    assert!(form.context.is_some());
+    assert_eq!(
+        form.address.as_ref().map(|a| a.selected_text()),
+        Some(expected_path_slice)
+    );
+    ui.begin([1000, 720]);
+    form.draw(&mut ui, 1000, 720)?;
+    assert!(
+        form.widgets
+            .hits
+            .iter()
+            .any(|(_, h)| *h == Hit::Context(text::ContextAction::Copy))
+    );
+    click_control(&mut form, Hit::Context(text::ContextAction::SelectAll))?;
+    assert_eq!(
+        form.address.as_ref().map(|a| a.selected_text()),
+        Some(
+            sample_dir
+                .to_string_lossy()
+                .replace('/', std::path::MAIN_SEPARATOR_STR)
+                .as_str()
+        )
+    );
+
+    // 2. Route & Train info boxes: press-and-drag selects individual characters across lines,
+    //    and right-click opens Copy / Select All without clearing the selection.
     for i in 0..2 {
+        ui.begin([1000, 720]);
+        form.draw(&mut ui, 1000, 720)?;
+        let (x0, off0) = form.info_boxes[i]
+            .line_stop(0, 8)
+            .context("missing first line char stop")?;
+        let y0 = form.info_boxes[i].row_y(0);
+        let (x1, off1) = form.info_boxes[i]
+            .line_stop(1, 6)
+            .context("missing second line char stop")?;
+        let y1 = form.info_boxes[i].row_y(1);
+        form.click(x0, y0, false);
+        form.move_to(x1, y1);
+        form.release();
+        let source = form.info_text(i).to_owned();
+        assert_eq!(
+            form.info_boxes[i].selected_text(&source),
+            &source[off0..off1]
+        );
+        assert_eq!(
+            form.info_boxes[i].selected_text(&source),
+            "港鐵屯馬綫\nSP1900"
+        );
+
+        form.right_click(x0, y0);
+        assert!(form.context.is_some());
+        assert_eq!(
+            form.info_boxes[i].selected_text(&source),
+            "港鐵屯馬綫\nSP1900"
+        );
+        ui.begin([1000, 720]);
+        form.draw(&mut ui, 1000, 720)?;
         assert!(
             form.widgets
                 .hits
                 .iter()
-                .any(|(_, hit)| *hit == Hit::CopyDetails(i))
+                .any(|(_, h)| *h == Hit::Context(text::ContextAction::Copy))
         );
-        click_control(&mut form, Hit::Detail(i, 4))?;
-        assert_eq!(form.focus, i);
+        click_control(&mut form, Hit::Context(text::ContextAction::SelectAll))?;
+        assert_eq!(form.info_boxes[i].selected_text(&source), source.as_str());
     }
     Ok(())
 }

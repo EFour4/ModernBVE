@@ -628,8 +628,7 @@ impl Form {
             })
             .unwrap_or_default();
         let pad = gamepads().get(slot).copied().flatten();
-        if !self.about
-            && let Some((buttons, axes)) = pad
+        if let Some((buttons, axes)) = pad
             && let Some(b) = selected.and_then(|i| self.controls.bindings.get_mut(i))
         {
             self.editor.capture_pad(b, buttons, axes);
@@ -922,7 +921,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn about_interrupts_grab_and_blocks_controls_input() -> Result<()> {
+    fn about_interrupts_grab_without_blocking_launcher() -> Result<()> {
         let controls = Controls::read(&asset().join("Controls/Default.controls"))?;
         let mut f = Form::new(Options::default(), controls.clone())?;
         f.customize();
@@ -933,12 +932,10 @@ mod tests {
         f.draw(&mut ui, 859, 661)?;
         f.edit(Grab, false)?;
         f.click(10, 661 - 142 + 76, false);
-        assert!(f.about && !f.editor.grab);
+        assert!(f.about && f.about_focus && !f.editor.grab);
+        // About opens as an independent OS window so main launcher controls stay responsive.
         f.key(KeyCode::End, "", 0);
-        f.wheel(-2);
-        f.click(203, 100, false);
-        assert_eq!(f.editor.selected, Some(0));
-        assert_eq!(f.editor.offset, 0);
+        assert_eq!(f.editor.selected, Some(f.controls.bindings.len() - 1));
         assert_eq!(f.controls, controls);
         Ok(())
     }
