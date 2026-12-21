@@ -3,6 +3,11 @@
 //! number used unchanged for the SPIR-V binding and HLSL register index.
 
 mod dxc;
+pub mod precompiled;
+pub use precompiled::{
+    BakeSummary, ShaderKind, StaticShaderSpec, active_manifest_digest, bake_all, static_shaders,
+    stats_snapshot, verify_bundle,
+};
 pub(crate) const FULLSCREEN: &str = "
 @vertex fn fullscreen(@builtin(vertex_index) v:u32) -> @builtin(position) vec4f {
     return vec4f(select(-1.,3.,v==1u),select(-1.,3.,v==2u),0.,1.);
@@ -130,6 +135,162 @@ pub(crate) fn translate_sampled(input: crate::Shader<'_>) -> Result<Translation,
         .unwrap_or_else(|e| e.into_inner())
         .insert(key, translated.clone());
     Ok(translated)
+}
+
+pub(crate) fn resolve_spirv(
+    kind: ShaderKind,
+    stage: Stage,
+    input: crate::Shader<'_>,
+) -> crate::Result<(Vec<u32>, [u32; 3])> {
+    if let Some(hit) = precompiled::lookup(
+        precompiled::TargetFormat::Spirv,
+        kind,
+        stage,
+        input.entry,
+        input.wgsl,
+    ) && let Some((words, wg, bindings)) = hit.into_spirv_words()
+    {
+        let valid = match kind {
+            ShaderKind::Presentation => crate::validate::presentation_bindings_valid(&bindings),
+            ShaderKind::Standard | ShaderKind::Dx12Vertex => {
+                crate::validate::layout_bindings_valid(&bindings, stage)
+            }
+            ShaderKind::Sampled | ShaderKind::Ray => true,
+        };
+        if valid {
+            return Ok((words, wg));
+        }
+    }
+    let translated = match kind {
+        ShaderKind::Presentation => crate::validate::presentation(input)?,
+        ShaderKind::Standard => crate::validate::shader(input, stage)?,
+        ShaderKind::Sampled => translate_sampled(input)?,
+        ShaderKind::Dx12Vertex => translate(input.wgsl, stage, input.entry)?,
+        ShaderKind::Ray => {
+            return Ok((ray::ray_spirv()?, [8, 8, 1]));
+        }
+    };
+    precompiled::record_source_compile();
+    let mut bytes = Vec::with_capacity(translated.spirv.len() * 4);
+    for w in &translated.spirv {
+        bytes.extend_from_slice(&w.to_le_bytes());
+    }
+    precompiled::store_disk(
+        precompiled::DiskShaderDesc {
+            target: precompiled::TargetFormat::Spirv,
+            kind,
+            stage,
+            entry: input.entry,
+            source: input.wgsl,
+            workgroup_size: translated.workgroup_size,
+            bindings: &translated.bindings,
+        },
+        &bytes,
+    );
+    Ok((translated.spirv, translated.workgroup_size))
+}
+
+#[cfg(windows)]
+pub(crate) fn resolve_dxil(
+    kind: ShaderKind,
+    stage: Stage,
+    input: crate::Shader<'_>,
+) -> crate::Result<Vec<u8>> {
+    if let Some(hit) = precompiled::lookup(
+        precompiled::TargetFormat::Dxil,
+        kind,
+        stage,
+        input.entry,
+        input.wgsl,
+    ) {
+        let valid = match kind {
+            ShaderKind::Presentation => crate::validate::presentation_bindings_valid(&hit.bindings),
+            ShaderKind::Standard | ShaderKind::Dx12Vertex => {
+                crate::validate::layout_bindings_valid(&hit.bindings, stage)
+            }
+            ShaderKind::Sampled | ShaderKind::Ray => true,
+        };
+        if valid && dxc::has_dxil_program(&hit.bytes) {
+            return Ok(hit.bytes);
+        }
+    }
+    let translated = match kind {
+        ShaderKind::Presentation => crate::validate::presentation(input)?,
+        ShaderKind::Dx12Vertex => translate_dx12_vertex(input)?,
+        ShaderKind::Standard => crate::validate::shader(input, stage)?,
+        ShaderKind::Sampled => translate_sampled(input)?,
+        ShaderKind::Ray => return ray::ray_dxil(),
+    };
+    let dxc = find_dxc()
+        .ok_or_else(|| crate::RhiError::Compile("DXC not found, set DXC to dxc.exe".into()))?;
+    let bytes = translated.compile_dxil(&dxc)?;
+    precompiled::record_source_compile();
+    precompiled::store_disk(
+        precompiled::DiskShaderDesc {
+            target: precompiled::TargetFormat::Dxil,
+            kind,
+            stage,
+            entry: input.entry,
+            source: input.wgsl,
+            workgroup_size: translated.workgroup_size,
+            bindings: &translated.bindings,
+        },
+        &bytes,
+    );
+    Ok(bytes)
+}
+
+#[cfg(windows)]
+pub(crate) fn resolve_sm5(
+    kind: ShaderKind,
+    stage: Stage,
+    input: crate::Shader<'_>,
+) -> crate::Result<Vec<u8>> {
+    if let Some(hit) = precompiled::lookup(
+        precompiled::TargetFormat::Sm5,
+        kind,
+        stage,
+        input.entry,
+        input.wgsl,
+    ) {
+        let valid = match kind {
+            ShaderKind::Presentation => crate::validate::presentation_bindings_valid(&hit.bindings),
+            ShaderKind::Standard | ShaderKind::Dx12Vertex => {
+                crate::validate::layout_bindings_valid(&hit.bindings, stage)
+            }
+            ShaderKind::Sampled | ShaderKind::Ray => true,
+        };
+        if valid && hit.bytes.starts_with(b"DXBC") {
+            return Ok(hit.bytes);
+        }
+    }
+    let translated = match kind {
+        ShaderKind::Presentation => crate::validate::presentation(input)?,
+        ShaderKind::Standard | ShaderKind::Dx12Vertex => crate::validate::shader(input, stage)?,
+        ShaderKind::Sampled => translate_sampled(input)?,
+        ShaderKind::Ray => {
+            return Err(crate::RhiError::Invalid(
+                "SM 5.0 does not support ray queries",
+            ));
+        }
+    };
+    let wg = translated.workgroup_size;
+    let bindings = translated.bindings.clone();
+    let bytes = compile_sm5(translated, stage)?;
+    precompiled::record_source_compile();
+    precompiled::store_disk(
+        precompiled::DiskShaderDesc {
+            target: precompiled::TargetFormat::Sm5,
+            kind,
+            stage,
+            entry: input.entry,
+            source: input.wgsl,
+            workgroup_size: wg,
+            bindings: &bindings,
+        },
+        &bytes,
+    );
+    Ok(bytes)
 }
 
 fn translate_stage(

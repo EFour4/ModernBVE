@@ -35,7 +35,7 @@ impl Pipeline for Dx11Pipeline {
 }
 
 fn compile(input: Shader<'_>, stage: Stage) -> Result<Vec<u8>> {
-    shader::compile_sm5(crate::validate::shader(input, stage)?, stage)
+    shader::resolve_sm5(shader::ShaderKind::Standard, stage, input)
 }
 
 impl Native {

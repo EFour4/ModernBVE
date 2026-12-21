@@ -25,6 +25,7 @@ export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$root=ModernBVE"$'\x1f'"--re
 cargo build --release --locked -p openbve-app --message-format=json-render-diagnostics > "$tmp/build.json"
 install -m755 "${CARGO_TARGET_DIR:-target}/release/ModernBVE" "$exe"
 python3 scripts/stage-unix-assets.py "$resources"
+"${CARGO_TARGET_DIR:-target}/release/modernbve-shader-bake" --spirv-only --out "$resources/assets/shaders-bin"
 
 # Use the same white-frame alpha coverage as the launcher. Cargo reports the
 # exact build directory, including when it reused a previous build.

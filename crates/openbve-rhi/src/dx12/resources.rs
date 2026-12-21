@@ -274,6 +274,91 @@ impl Native {
         self.write(&target, words, 0)?;
         Ok(target)
     }
+    pub(super) fn vram_over_budget(&self) -> bool {
+        self.adapter.as_ref().is_some_and(|adapter| {
+            let mut report = crate::MemoryReport::default();
+            crate::dxgi::query_memory(adapter, &mut report);
+            report.over_budget()
+        })
+    }
+
+    pub(super) fn rebar_copy_to_buffer(
+        self: &Rc<Self>,
+        target: &Dx12Buffer,
+        words: &[u32],
+        offset: u32,
+        enqueue_only: bool,
+    ) -> Result<Option<Submission>> {
+        if self.rebar.borrow().is_none() {
+            return Ok(None);
+        }
+        if self.vram_over_budget() {
+            if let Some(ring) = self.rebar.borrow_mut().as_mut() {
+                ring.record_fallback();
+            }
+            return Ok(None);
+        }
+        // SAFETY: `self.fence` belongs to this live device context.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        super::rebar::RebarRing::check_device_ok(completed)?;
+        let slice = {
+            let mut guard = self.rebar.borrow_mut();
+            let Some(ring) = guard.as_mut() else {
+                return Ok(None);
+            };
+            let Some(slice) = ring.write_words(completed, words, 16) else {
+                return Ok(None);
+            };
+            slice
+        };
+        let resource = {
+            let guard = self.rebar.borrow();
+            guard
+                .as_ref()
+                .ok_or(RhiError::Driver("missing GPU_UPLOAD ring"))?
+                .resource()
+                .clone()
+        };
+        if enqueue_only {
+            let submission = self.enqueue(|list| {
+                // SAFETY: `slice` is exclusively owned in the persistent GPU_UPLOAD ring
+                // until `submission.value` completes; destination lives through completion.
+                unsafe {
+                    list.CopyBufferRegion(
+                        &**target.allocation,
+                        offset.into(),
+                        &resource,
+                        slice.offset,
+                        slice.size,
+                    );
+                }
+                Ok(())
+            })?;
+            if let Some(ring) = self.rebar.borrow_mut().as_mut() {
+                ring.commit(submission.value, &slice);
+            }
+            Ok(Some(submission))
+        } else {
+            self.execute(|list| {
+                // SAFETY: `slice` stays valid through synchronous queue completion.
+                unsafe {
+                    list.CopyBufferRegion(
+                        &**target.allocation,
+                        offset.into(),
+                        &resource,
+                        slice.offset,
+                        slice.size,
+                    );
+                }
+                Ok(())
+            })?;
+            if let Some(ring) = self.rebar.borrow_mut().as_mut() {
+                ring.reclaim(self.serial.get());
+            }
+            Ok(None)
+        }
+    }
+
     pub(super) fn write(
         self: &Rc<Self>,
         target: &Dx12Buffer,
@@ -281,6 +366,12 @@ impl Native {
         at: u32,
     ) -> Result<()> {
         self.check(&target.allocation.owner)?;
+        if self.rebar.borrow().is_some()
+            && !self.vram_over_budget()
+            && self.rebar_write_sync(target, words, at)?
+        {
+            return Ok(());
+        }
         let upload = self.upload(words)?;
         self.execute(|list| {
             // SAFETY: validated range and both allocations live through completion.
@@ -296,6 +387,52 @@ impl Native {
             }
             Ok(())
         })
+    }
+
+    fn rebar_write_sync(
+        self: &Rc<Self>,
+        target: &Dx12Buffer,
+        words: &[u32],
+        at: u32,
+    ) -> Result<bool> {
+        // SAFETY: `self.fence` belongs to this live device context.
+        let completed = unsafe { self.fence.GetCompletedValue() };
+        super::rebar::RebarRing::check_device_ok(completed)?;
+        let slice = {
+            let mut guard = self.rebar.borrow_mut();
+            let Some(ring) = guard.as_mut() else {
+                return Ok(false);
+            };
+            let Some(slice) = ring.write_words(completed, words, 16) else {
+                return Ok(false);
+            };
+            slice
+        };
+        let resource = {
+            let guard = self.rebar.borrow();
+            guard
+                .as_ref()
+                .ok_or(RhiError::Driver("missing GPU_UPLOAD ring"))?
+                .resource()
+                .clone()
+        };
+        self.execute(|list| {
+            // SAFETY: `slice` stays valid through synchronous queue execution.
+            unsafe {
+                list.CopyBufferRegion(
+                    &**target.allocation,
+                    at.into(),
+                    &resource,
+                    slice.offset,
+                    slice.size,
+                );
+            }
+            Ok(())
+        })?;
+        if let Some(ring) = self.rebar.borrow_mut().as_mut() {
+            ring.reclaim(self.serial.get());
+        }
+        Ok(true)
     }
     pub(super) fn reserve(self: &Rc<Self>, kind: BufferKind, size: u32) -> Result<Dx12Buffer> {
         self.reserve_with(kind, size, false)

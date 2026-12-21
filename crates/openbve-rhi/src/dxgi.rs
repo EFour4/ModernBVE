@@ -91,13 +91,15 @@ pub(crate) fn info(adapter: &IDXGIAdapter1, validation: bool) -> Result<AdapterI
             let _ = local.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut memory);
         }
     }
+    let mut hardware = crate::HardwareCapabilities::probe(
+        desc.VendorId,
+        &name,
+        desc.DedicatedVideoMemory as u64,
+        memory.Budget,
+    );
+    hardware.device_id = desc.DeviceId;
     Ok(AdapterInfo {
-        hardware: crate::HardwareCapabilities::probe(
-            desc.VendorId,
-            &name,
-            desc.DedicatedVideoMemory as u64,
-            memory.Budget,
-        ),
+        hardware,
         name,
         driver,
         vram_bytes: desc.DedicatedVideoMemory as u64,

@@ -29,14 +29,80 @@ pub fn background() {
         }
     }
 }
+/// User-requested ReBAR / DX12 `GPU_UPLOAD` policy (`--rebar auto|on|off`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RebarMode {
+    #[default]
+    Auto,
+    On,
+    Off,
+}
+
+impl RebarMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::On => "on",
+            Self::Off => "off",
+        }
+    }
+}
+
+impl std::str::FromStr for RebarMode {
+    type Err = &'static str;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "on" => Ok(Self::On),
+            "off" => Ok(Self::Off),
+            _ => Err("--rebar requires auto, on, or off"),
+        }
+    }
+}
+
+/// Active linear-buffer upload path chosen for a device.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RebarUploadMode {
+    #[default]
+    StagingCopy,
+    Dx12GpuUpload,
+    VulkanRebar,
+}
+
+impl RebarUploadMode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::StagingCopy => "staging_copy",
+            Self::Dx12GpuUpload => "dx12_gpu_upload",
+            Self::VulkanRebar => "vulkan_rebar",
+        }
+    }
+}
+
+/// Live telemetry for the ReBAR / DX12 `GPU_UPLOAD` linear-buffer ring.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RebarStats {
+    pub requested: RebarMode,
+    pub mode: RebarUploadMode,
+    pub ring_bytes: u64,
+    pub uploaded_bytes: u64,
+    pub uploads: u64,
+    pub fallbacks: u64,
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct HardwareCapabilities {
     pub vendor_id: u32,
+    pub device_id: u32,
     pub architecture: &'static str,
     pub dedicated: u64,
     pub local_budget: u64,
     /// Zero is unknown, treated conservatively like a small BAR.
     pub host_visible_device_local_bytes: u64,
+    /// True when DX12 reports `D3D12_FEATURE_DATA_D3D12_OPTIONS16::GPUUploadHeapSupported`.
+    pub gpu_upload_heap: bool,
+    /// Reserved linear-buffer ring size deducted from `pool()` when ReBAR / `GPU_UPLOAD` is active.
+    pub rebar_ring_bytes: u64,
     pub total_ram: u64,
     pub available_ram: u64,
     pub logical: usize,
@@ -178,8 +244,61 @@ impl HardwareCapabilities {
             || (1..=8 * GIB).contains(&self.total_ram)
             || (1..3 * GIB).contains(&self.available_ram)
     }
+    pub const REBAR_MIN_HEAP_BYTES: u64 = GIB;
+    pub const REBAR_MIN_DEDICATED_VRAM: u64 = 4 * GIB;
+    pub const REBAR_RING_BYTES_SMALL: u64 = 32 << 20;
+    pub const REBAR_RING_BYTES_LARGE: u64 = 64 << 20;
+
+    /// Ring buffer size reserved for ReBAR / DX12 `GPU_UPLOAD` linear uploads.
+    pub fn rebar_ring_size(self) -> u64 {
+        if self.dedicated >= 12 * GIB {
+            Self::REBAR_RING_BYTES_LARGE
+        } else {
+            Self::REBAR_RING_BYTES_SMALL
+        }
+    }
+
+    /// Resolve whether DX12 `GPU_UPLOAD` or Vulkan ReBAR should be enabled for
+    /// linear GPU buffers, returning `(upload_mode, reserved_ring_bytes)`.
+    pub fn resolve_rebar(
+        self,
+        backend: crate::FeatureLevel,
+        mode: RebarMode,
+        over_budget: bool,
+    ) -> (RebarUploadMode, u64) {
+        if mode == RebarMode::Off || over_budget {
+            return (RebarUploadMode::StagingCopy, 0);
+        }
+        let vram_ok = self.dedicated > Self::REBAR_MIN_DEDICATED_VRAM
+            && self.local_budget > Self::REBAR_MIN_DEDICATED_VRAM;
+        if !vram_ok {
+            return (RebarUploadMode::StagingCopy, 0);
+        }
+        match backend {
+            crate::FeatureLevel::Fl12_0
+            | crate::FeatureLevel::Fl12_1
+            | crate::FeatureLevel::Fl12_2 => {
+                if self.gpu_upload_heap {
+                    (RebarUploadMode::Dx12GpuUpload, self.rebar_ring_size())
+                } else {
+                    (RebarUploadMode::StagingCopy, 0)
+                }
+            }
+            crate::FeatureLevel::Vulkan13 => {
+                if self.host_visible_device_local_bytes > Self::REBAR_MIN_HEAP_BYTES {
+                    (RebarUploadMode::VulkanRebar, self.rebar_ring_size())
+                } else {
+                    (RebarUploadMode::StagingCopy, 0)
+                }
+            }
+            crate::FeatureLevel::Fl11_0 | crate::FeatureLevel::Fl11_1 => {
+                (RebarUploadMode::StagingCopy, 0)
+            }
+        }
+    }
+
     pub fn pool(self) -> u64 {
-        // Leave headroom for desktop apps, driver heaps and two-page overlap.
+        // Leave headroom for desktop apps, driver heaps, ReBAR ring, and two-page overlap.
         let gpu = self.local_budget / 100 * 52;
         let ram = if self.total_ram == 0 {
             u64::MAX
@@ -191,7 +310,10 @@ impl HardwareCapabilities {
         } else {
             self.available_ram / 2
         };
-        gpu.min(ram).min(spare).max(64 << 20)
+        gpu.min(ram)
+            .min(spare)
+            .saturating_sub(self.rebar_ring_bytes)
+            .max(64 << 20)
     }
     pub fn texture_budget(self) -> u64 {
         self.pool() * 10 / 11
@@ -208,16 +330,25 @@ impl HardwareCapabilities {
         let total_ram = [8, 8, 16, 16, 64, 32, 16, 16, 16, 32, 64][i] * GIB;
         let dlss = i >= 7;
         let arch = generation(vendor_id, id);
+        let device_id = [
+            0x9a49u32, 0x67df, 0x731f, 0x73df, 0x744c, 0x7550, 0x1c03, 0x1f08, 0x2484, 0x2786,
+            0x2c05,
+        ][i];
+        let rebar_heap = if matches!(i, 1 | 2 | 6 | 7) {
+            256 << 20
+        } else {
+            dedicated
+        };
+        let gpu_upload_heap = matches!(i, 3..=5 | 8..=10);
         Some(Self {
             vendor_id,
+            device_id,
             architecture: arch,
             dedicated,
             local_budget: dedicated,
-            host_visible_device_local_bytes: if matches!(i, 1 | 2 | 6 | 7) {
-                256 << 20
-            } else {
-                dedicated
-            },
+            host_visible_device_local_bytes: rebar_heap,
+            gpu_upload_heap,
+            rebar_ring_bytes: 0,
             logical,
             physical: logical.min(4).max(logical / 2),
             total_ram,
@@ -237,5 +368,62 @@ impl HardwareCapabilities {
             fsr: true,
             fsr_fg: true,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FeatureLevel;
+
+    #[test]
+    fn rebar_policy_gates_small_bar_deducts_8g_pool_and_activates_16g() {
+        let rx580 = HardwareCapabilities::simulated("rx580_4g").unwrap_or_default();
+        assert_eq!(
+            rx580.resolve_rebar(FeatureLevel::Fl12_2, RebarMode::Auto, false),
+            (RebarUploadMode::StagingCopy, 0)
+        );
+        assert_eq!(
+            rx580.resolve_rebar(FeatureLevel::Vulkan13, RebarMode::On, false),
+            (RebarUploadMode::StagingCopy, 0)
+        );
+
+        let mut rtx3070 = HardwareCapabilities::simulated("rtx3070_8g").unwrap_or_default();
+        let base_pool = rtx3070.pool();
+        let (dx12_mode, ring_8g) =
+            rtx3070.resolve_rebar(FeatureLevel::Fl12_2, RebarMode::Auto, false);
+        assert_eq!(dx12_mode, RebarUploadMode::Dx12GpuUpload);
+        assert_eq!(ring_8g, HardwareCapabilities::REBAR_RING_BYTES_SMALL);
+        rtx3070.rebar_ring_bytes = ring_8g;
+        assert_eq!(rtx3070.pool(), base_pool - ring_8g);
+        // Over-budget or explicit off falls back cleanly.
+        assert_eq!(
+            rtx3070.resolve_rebar(FeatureLevel::Fl12_2, RebarMode::Auto, true),
+            (RebarUploadMode::StagingCopy, 0)
+        );
+        assert_eq!(
+            rtx3070.resolve_rebar(FeatureLevel::Fl12_2, RebarMode::Off, false),
+            (RebarUploadMode::StagingCopy, 0)
+        );
+
+        let rtx5070ti = HardwareCapabilities::simulated("rtx5070ti_16g").unwrap_or_default();
+        assert_eq!(
+            rtx5070ti.resolve_rebar(FeatureLevel::Fl12_2, RebarMode::Auto, false),
+            (
+                RebarUploadMode::Dx12GpuUpload,
+                HardwareCapabilities::REBAR_RING_BYTES_LARGE
+            )
+        );
+        assert_eq!(
+            rtx5070ti.resolve_rebar(FeatureLevel::Vulkan13, RebarMode::Auto, false),
+            (
+                RebarUploadMode::VulkanRebar,
+                HardwareCapabilities::REBAR_RING_BYTES_LARGE
+            )
+        );
+        assert_eq!(
+            rtx5070ti.resolve_rebar(FeatureLevel::Fl11_1, RebarMode::On, false),
+            (RebarUploadMode::StagingCopy, 0)
+        );
     }
 }

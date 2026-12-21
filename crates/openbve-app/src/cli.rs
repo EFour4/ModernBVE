@@ -250,6 +250,29 @@ mod tests {
     }
 
     #[test]
+    fn cache_and_rebar_cli_flags_parse_and_persist_in_session_flags() -> Result<()> {
+        let opts = Options::parse(
+            [
+                "--cache-dir",
+                r"D:\Custom Cache",
+                "--shader-from-source",
+                "--rebar",
+                "off",
+            ]
+            .map(OsString::from),
+        )?;
+        assert_eq!(opts.cache_dir, Some(PathBuf::from(r"D:\Custom Cache")));
+        assert!(opts.shader_from_source);
+        assert_eq!(opts.rebar, openbve_rhi::RebarMode::Off);
+        let retained = opts.session_flags();
+        assert_eq!(retained.cache_dir, opts.cache_dir);
+        assert!(retained.shader_from_source);
+        assert_eq!(retained.rebar, openbve_rhi::RebarMode::Off);
+        assert!(Options::parse(["--rebar", "bogus"].map(OsString::from)).is_err());
+        Ok(())
+    }
+
+    #[test]
     fn rejects_invalid_launches() {
         for args in [
             "--capture-size 0 0 --dump-frame a.png",
@@ -324,6 +347,10 @@ pub struct Options {
     pub no_plugins: bool,
     pub start_position: f64,
     pub dump_frame: Option<PathBuf>,
+    pub cache_dir: Option<PathBuf>,
+    pub shader_from_source: bool,
+    pub rebar: openbve_rhi::RebarMode,
+    explicit_rebar: bool,
 }
 
 impl Options {
@@ -358,6 +385,10 @@ impl Options {
             gpu_validation: self.gpu_validation,
             require_hardware_gpu: self.require_hardware_gpu,
             no_plugins: self.no_plugins,
+            cache_dir: self.cache_dir.clone(),
+            shader_from_source: self.shader_from_source,
+            rebar: self.rebar,
+            explicit_rebar: self.explicit_rebar,
             ..Self::default()
         }
     }
@@ -413,6 +444,12 @@ impl Options {
             "conflicting --graphics and --rt settings"
         );
         self.budget.get_or_insert(graphics.vram_mib);
+        if !self.explicit_rebar
+            && let Some(raw) = config.get("quality", "rebar")
+            && let Ok(parsed) = raw.parse()
+        {
+            self.rebar = parsed;
+        }
         // A saved DX12 preference must not block screenshots, probes,
         // another backend, or opening the launcher to change the setting.
         let portable = self.backend != Some(Backend::Dx11)
@@ -606,6 +643,14 @@ impl Options {
                         openbve_rhi::HardwareCapabilities::simulated(&value()?)
                             .context("unknown hardware profile")?,
                     )
+                }
+                "--cache-dir" => out.cache_dir = Some(PathBuf::from(value()?)),
+                "--shader-from-source" => out.shader_from_source = true,
+                "--rebar" => {
+                    out.rebar = value()?
+                        .parse()
+                        .map_err(|msg: &str| anyhow::anyhow!("{msg}"))?;
+                    out.explicit_rebar = true;
                 }
                 "--msts-engine" => {
                     let path = PathBuf::from(value()?);

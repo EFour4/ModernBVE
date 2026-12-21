@@ -247,23 +247,46 @@ impl VulkanDevice {
         if u64::from(count) > rt.max_primitives {
             return Err(RhiError::Invalid("Vulkan primitive limit exceeded"));
         }
-        let v = self.0.input(
-            size_of_val(vertices),
-            vertices.iter().flatten().map(|v| v.to_bits()),
-        )?;
-        let i = self
-            .0
-            .input(size_of_val(indices), indices.iter().copied())?;
+        // Route synchronous dynamic/static BLAS vertex+index inputs through the ReBAR
+        // write-combine ring when active; keep async deferred builds on dedicated buffers.
+        let mut packed = Vec::new();
+        let ring_addresses = if queued.is_none() && self.0.rebar.borrow().is_some() {
+            packed.reserve(vertices.len() * 3 + indices.len());
+            packed.extend(vertices.iter().flatten().map(|v| v.to_bits()));
+            let idx_offset = packed.len() as u64 * 4;
+            packed.extend_from_slice(indices);
+            self.0
+                .rebar
+                .borrow_mut()
+                .as_mut()
+                .and_then(|ring| ring.write_words(&packed, 16))
+                .map(|slice| (slice.device_address, slice.device_address + idx_offset))
+        } else {
+            None
+        };
+        let (fallback_inputs, v_addr, i_addr) = if let Some((v_addr, i_addr)) = ring_addresses {
+            (None, v_addr, i_addr)
+        } else {
+            let v = self.0.input(
+                size_of_val(vertices),
+                vertices.iter().flatten().map(|v| v.to_bits()),
+            )?;
+            let i = self
+                .0
+                .input(size_of_val(indices), indices.iter().copied())?;
+            let addrs = (v.address(), i.address());
+            (Some(vec![v, i]), addrs.0, addrs.1)
+        };
         let triangles = vk::AccelerationStructureGeometryTrianglesDataKHR::default()
             .vertex_format(vk::Format::R32G32B32_SFLOAT)
             .vertex_stride(12)
             .max_vertex(vertices.len() as u32 - 1)
             .vertex_data(vk::DeviceOrHostAddressConstKHR {
-                device_address: v.address(),
+                device_address: v_addr,
             })
             .index_type(vk::IndexType::UINT32)
             .index_data(vk::DeviceOrHostAddressConstKHR {
-                device_address: i.address(),
+                device_address: i_addr,
             });
         let geometry = vk::AccelerationStructureGeometryKHR::default()
             .geometry_type(vk::GeometryTypeKHR::TRIANGLES)
@@ -273,20 +296,23 @@ impl VulkanDevice {
                 vk::GeometryFlagsKHR::OPAQUE
             })
             .geometry(vk::AccelerationStructureGeometryDataKHR { triangles });
-        self.0.build(
+        let (keep_alive, deferred) = if queued.is_some() {
+            (None, fallback_inputs)
+        } else {
+            (fallback_inputs, None)
+        };
+        let result = self.0.build(
             vk::AccelerationStructureTypeKHR::BOTTOM_LEVEL,
             geometry,
             count,
             flags,
             refit,
-            // In the synchronous branch keep v and i on this stack through
-            // build. An Option::map closure would move and drop them early.
-            if queued.is_some() {
-                Some(vec![v, i])
-            } else {
-                None
-            },
-        )
+            deferred,
+        );
+        // Keep `keep_alive` alive until after synchronous `build` completes.
+        drop(keep_alive);
+        drop(packed);
+        result
     }
 }
 

@@ -249,6 +249,8 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         let c = i.camera;
         let temporal = self.sources.temporal;
         let gpu = self.device.adapter_info();
+        let pso = self.device.pipeline_cache_stats();
+        let rebar = self.device.rebar_stats();
         json!({"physical":i.extent,"render":c.map(|v|v.extent),"dpi":i.dpi,
             "camera":c.map(|v|json!({"world":v.eye.position.0.to_array(),"forward":v.eye.orientation.direction.to_array(),"up":v.eye.orientation.up.to_array(),"vertical_fov_deg":(2.0*(1./v.projection.y_axis.y).atan()).to_degrees()})),
             "traffic":self.resident.as_ref().map(|r|r.assets.traffic_state()),
@@ -257,7 +259,10 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             "upscaler":format!("{:?}",temporal.reconstruction),"frame_generation":format!("{:?}",temporal.generation),
             "multiplier":temporal.tuning.multiplier,"ray_reconstruction":temporal.ray_reconstruction(),"lights":i.count,
             "viewing_distance":self.sources.viewing.metres(),"budget_mib":self.sources.budget>>20,"temporal_profile":temporal.tuning.profile,"shadow_resolution":i.resolution,
-            "coverage_samples":i.samples,"native_sampler":i.settings.render.native_anisotropy,"explicit_filter":i.settings.render.anisotropy!=0})
+            "coverage_samples":i.samples,"native_sampler":i.settings.render.native_anisotropy,"explicit_filter":i.settings.render.anisotropy!=0,
+            "rebar_upload_mode":rebar.mode.as_str(),
+            "rebar":{"requested":rebar.requested.as_str(),"mode":rebar.mode.as_str(),"ring_bytes":rebar.ring_bytes,"uploaded_bytes":rebar.uploaded_bytes,"uploads":rebar.uploads,"fallbacks":rebar.fallbacks},
+            "pipeline_cache":{"pso_hits":pso.pso_hits,"pso_misses":pso.pso_misses,"pso_invalidations":pso.pso_invalidations,"pso_bytes":pso.pso_bytes,"init_ms":pso.init_ms,"precompiled_shaders":pso.precompiled_shader_hits,"disk_shaders":pso.disk_shader_hits,"source_compiles":pso.source_shader_compiles}})
     }
     pub(super) fn apply_options(&mut self, c: &crate::Config) -> Result<String> {
         use openbve_render::lighting::{LightingPath, RtMode};

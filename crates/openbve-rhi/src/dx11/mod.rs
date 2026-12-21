@@ -241,9 +241,10 @@ pub struct Dx11Array(Rc<Native>, ID3D11ShaderResourceView);
 impl Device for Dx11Device {
     fn compile_material(program: &crate::MaterialProgram) -> Result<()> {
         if program.sm5.get().is_none() {
-            let bytes = crate::shader::compile_sm5(
-                program.translation.clone(),
+            let bytes = crate::shader::resolve_sm5(
+                crate::shader::ShaderKind::Sampled,
                 crate::shader::Stage::Compute,
+                Shader::new(&program.wgsl, &program.entry),
             )?;
             let _ = program.sm5.set(bytes);
         }

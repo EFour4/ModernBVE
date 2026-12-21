@@ -8,6 +8,7 @@
 /.codex/
 /.codex-attachments/
 /dist/
+/assets/shaders-bin/
 *.log
 run-overnight*.ps1
 AUTONOMOUS_ROADMAP.md

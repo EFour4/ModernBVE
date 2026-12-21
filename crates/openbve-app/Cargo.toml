@@ -8,6 +8,10 @@ publish.workspace = true
 name = "ModernBVE"
 path = "src/main.rs"
 
+[[bin]]
+name = "modernbve-shader-bake"
+path = "src/bin/shader_bake.rs"
+
 [dependencies]
 serde_json.workspace = true
 ureq = { version = "3", default-features = false, features = ["native-tls-no-default"] }

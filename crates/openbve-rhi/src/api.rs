@@ -178,6 +178,19 @@ pub trait ArrayStream<T> {
     fn remaining_bytes(&self) -> u64;
 }
 
+/// Shader precompilation and local driver PSO cache telemetry.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct PipelineCacheStats {
+    pub precompiled_shader_hits: u32,
+    pub disk_shader_hits: u32,
+    pub source_shader_compiles: u32,
+    pub pso_hits: u32,
+    pub pso_misses: u32,
+    pub pso_invalidations: u32,
+    pub pso_bytes: u64,
+    pub init_ms: f64,
+}
+
 /// Associated types keep native handles within a single backend. Implementations
 /// also check device identity when two adapters share a backend.
 pub trait Device: Sized {
@@ -198,6 +211,25 @@ pub trait Device: Sized {
     /// tracks them. Cheap enough to sample every few frames.
     fn memory_report(&self) -> Option<crate::MemoryReport> {
         None
+    }
+    /// Shader precompilation and local GPU driver PSO cache telemetry.
+    fn pipeline_cache_stats(&self) -> PipelineCacheStats {
+        let s = shader::stats_snapshot();
+        PipelineCacheStats {
+            precompiled_shader_hits: s.precompiled_hits,
+            disk_shader_hits: s.disk_hits,
+            source_shader_compiles: s.source_compiles,
+            ..Default::default()
+        }
+    }
+    /// Flush dirty driver PSO cache blobs atomically to disk after pipeline warmup.
+    fn flush_pipeline_cache(&self) {}
+    /// Active ReBAR / DX12 `GPU_UPLOAD` ring buffer mode and transfer counters.
+    fn rebar_stats(&self) -> crate::RebarStats {
+        crate::RebarStats {
+            requested: crate::cache::config().rebar,
+            ..Default::default()
+        }
     }
     /// Immutable material images and the four wrap modes share this pipeline's
     /// lifetime. Dispatch supplies the mutable storage at binding zero.
@@ -439,21 +471,58 @@ pub struct MaterialProgram {
     pub(crate) sm5: std::cell::OnceCell<Vec<u8>>,
     #[cfg(windows)]
     pub(crate) dxil: std::cell::OnceCell<Vec<u8>>,
-    pub(crate) translation: shader::Translation,
+    pub(crate) spirv: std::cell::OnceCell<(Vec<u32>, [u32; 3])>,
+    pub(crate) translation: std::cell::OnceCell<shader::Translation>,
+    pub(crate) wgsl: String,
     pub(crate) entry: String,
     count: usize,
 }
 impl MaterialProgram {
     pub fn new(shader: Shader<'_>, count: usize) -> Result<Self> {
-        Ok(Self {
-            translation: crate::validate::sampled(shader, count)?,
+        if !(1..=crate::MATERIAL_REGISTERS.len()).contains(&count) {
+            return Err(RhiError::Invalid("expected one to sixteen material arrays"));
+        }
+        let program = Self {
             #[cfg(windows)]
             sm5: Default::default(),
             #[cfg(windows)]
             dxil: Default::default(),
+            spirv: Default::default(),
+            translation: Default::default(),
+            wgsl: shader.wgsl.to_owned(),
             entry: shader.entry.into(),
             count,
-        })
+        };
+        // Fast path: if offline/disk precompiled SPIR-V matches the exact WGSL digest
+        // and carries the expected bindings, skip Naga WGSL translation completely.
+        if let Some(cached) = shader::precompiled::lookup(
+            shader::precompiled::TargetFormat::Spirv,
+            shader::ShaderKind::Sampled,
+            shader::Stage::Compute,
+            shader.entry,
+            shader.wgsl,
+        ) && let Some((words, wg, bindings)) = cached.into_spirv_words()
+            && crate::validate::sampled_bindings_match(&bindings, count)
+        {
+            let _ = program.spirv.set((words, wg));
+            return Ok(program);
+        }
+        let translated = crate::validate::sampled(shader, count)?;
+        let _ = program
+            .spirv
+            .set((translated.spirv.clone(), translated.workgroup_size));
+        let _ = program.translation.set(translated);
+        Ok(program)
+    }
+    pub(crate) fn ensure_translation(&self) -> Result<&shader::Translation> {
+        if let Some(tr) = self.translation.get() {
+            return Ok(tr);
+        }
+        let tr = crate::validate::sampled(Shader::new(&self.wgsl, &self.entry), self.count)?;
+        let _ = self.translation.set(tr);
+        self.translation
+            .get()
+            .ok_or(RhiError::Driver("missing material translation"))
     }
     pub(crate) fn check(&self, len: usize) -> Result<()> {
         if len != self.count {

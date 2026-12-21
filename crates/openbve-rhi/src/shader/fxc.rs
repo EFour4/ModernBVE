@@ -18,8 +18,7 @@ use windows::{
 const DISK_CACHE_MAGIC: &[u8; 8] = b"MBVESM51";
 
 fn cache_dir() -> Option<PathBuf> {
-    let base = std::env::var_os("LOCALAPPDATA")?;
-    Some(PathBuf::from(base).join("ModernBVE").join("shader-cache"))
+    crate::cache::shaders_dir()
 }
 
 fn fnv1a64(parts: &[&[u8]]) -> u64 {
@@ -104,6 +103,10 @@ fn write_disk_cache(path: &Path, entry: &str, source: &str, dxbc: &[u8]) {
 
 pub(crate) fn compile_sm5(translation: Translation, stage: Stage) -> Result<Vec<u8>> {
     compile_hlsl(translation.sm5, stage)
+}
+
+pub(crate) fn compile_hlsl_raw(hlsl: &shader::Hlsl, stage: Stage) -> Result<Vec<u8>> {
+    compile_hlsl(hlsl.clone(), stage)
 }
 
 fn bytes(blob: &ID3DBlob) -> &[u8] {

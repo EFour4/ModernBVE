@@ -150,29 +150,43 @@ impl Dx12Device {
     ) -> Result<Rc<Allocation>> {
         let device = self.dxr()?;
         validate::blas(vertices, indices)?;
-        let vertex = self.0.upload(
-            &vertices
-                .iter()
-                .flatten()
-                .map(|v| v.to_bits())
-                .collect::<Vec<_>>(),
-        )?;
-        let index = self.0.upload(indices)?;
-        // SAFETY: input uploads are aligned buffers in GENERIC_READ, which
-        // includes NON_PIXEL_SHADER_RESOURCE. Indices were checked above.
-        let triangles = unsafe {
-            D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
-                Transform3x4: 0,
-                IndexFormat: DXGI_FORMAT_R32_UINT,
-                VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
-                IndexCount: indices.len() as u32,
-                VertexCount: vertices.len() as u32,
-                IndexBuffer: index.GetGPUVirtualAddress(),
-                VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
-                    StartAddress: vertex.GetGPUVirtualAddress(),
-                    StrideInBytes: 12,
-                },
-            }
+        let mut packed = Vec::with_capacity(vertices.len() * 3 + indices.len());
+        packed.extend(vertices.iter().flatten().map(|v| v.to_bits()));
+        let index_offset = packed.len() as u64 * 4;
+        packed.extend_from_slice(indices);
+
+        let ring_slice = if self.0.rebar.borrow().is_some() && !self.0.vram_over_budget() {
+            // SAFETY: `self.0.fence` belongs to this live device context.
+            let completed = unsafe { self.0.fence.GetCompletedValue() };
+            super::rebar::RebarRing::check_device_ok(completed)?;
+            self.0
+                .rebar
+                .borrow_mut()
+                .as_mut()
+                .and_then(|ring| ring.write_words(completed, &packed, 16))
+        } else {
+            None
+        };
+
+        let (fallback_upload, base_va) = if let Some(slice) = &ring_slice {
+            (None, slice.gpu_va)
+        } else {
+            let upload = Rc::new(self.0.upload(&packed)?);
+            // SAFETY: `upload` is a live buffer in GENERIC_READ covering vertices and indices.
+            let va = unsafe { upload.GetGPUVirtualAddress() };
+            (Some(upload), va)
+        };
+        let triangles = D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
+            Transform3x4: 0,
+            IndexFormat: DXGI_FORMAT_R32_UINT,
+            VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
+            IndexCount: indices.len() as u32,
+            VertexCount: vertices.len() as u32,
+            IndexBuffer: base_va + index_offset,
+            VertexBuffer: D3D12_GPU_VIRTUAL_ADDRESS_AND_STRIDE {
+                StartAddress: base_va,
+                StrideInBytes: 12,
+            },
         };
         let geometry = D3D12_RAYTRACING_GEOMETRY_DESC {
             Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
@@ -201,8 +215,17 @@ impl Dx12Device {
             compact_size,
             pending.as_deref_mut(),
         )?;
-        if let Some(Some((_, inputs))) = pending {
-            inputs.extend([Rc::new(vertex), Rc::new(index)]);
+        if let Some(slice) = ring_slice {
+            if let Some(Some((sub, _))) = pending.as_deref() {
+                if let Some(ring) = self.0.rebar.borrow_mut().as_mut() {
+                    ring.commit(sub.value, &slice);
+                }
+            } else if let Some(ring) = self.0.rebar.borrow_mut().as_mut() {
+                ring.reclaim(self.0.serial.get());
+            }
+        }
+        if let (Some(upload), Some(Some((_, inputs)))) = (fallback_upload, pending) {
+            inputs.push(upload);
         }
         Ok(result)
     }
@@ -280,10 +303,27 @@ impl AccelerationDevice for Dx12Device {
             offsets.push((vertex, words.len() as u64 * 4));
             words.extend_from_slice(mesh.indices);
         }
-        let upload = Rc::new(self.0.upload(&words)?);
-        // SAFETY: upload contains the checked vertices and indices in consecutive
-        // 4-byte aligned spans. No input ranges extend outside the resource.
-        let base = unsafe { upload.GetGPUVirtualAddress() };
+        let ring_slice = if self.0.rebar.borrow().is_some() && !self.0.vram_over_budget() {
+            // SAFETY: `self.0.fence` belongs to this live device context.
+            let completed = unsafe { self.0.fence.GetCompletedValue() };
+            super::rebar::RebarRing::check_device_ok(completed)?;
+            self.0
+                .rebar
+                .borrow_mut()
+                .as_mut()
+                .and_then(|ring| ring.write_words(completed, &words, 16))
+        } else {
+            None
+        };
+        let (fallback_upload, base) = if let Some(slice) = &ring_slice {
+            (None, slice.gpu_va)
+        } else {
+            let upload = Rc::new(self.0.upload(&words)?);
+            // SAFETY: upload contains the checked vertices and indices in consecutive
+            // 4-byte aligned spans. No input ranges extend outside the resource.
+            let va = unsafe { upload.GetGPUVirtualAddress() };
+            (Some(upload), va)
+        };
         let geometry: Vec<_> = meshes
             .iter()
             .zip(offsets)
@@ -377,7 +417,17 @@ impl AccelerationDevice for Dx12Device {
             }
             Ok(())
         })?;
-        let pending = Rc::new((submission, vec![upload, scratch]));
+        if let Some(slice) = ring_slice
+            && let Some(ring) = self.0.rebar.borrow_mut().as_mut()
+        {
+            ring.commit(submission.value, &slice);
+        }
+        let mut retained = Vec::with_capacity(2);
+        if let Some(upload) = fallback_upload {
+            retained.push(upload);
+        }
+        retained.push(scratch);
+        let pending = Rc::new((submission, retained));
         Ok(jobs
             .into_iter()
             .map(|(_, offset, _)| {

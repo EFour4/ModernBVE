@@ -2,7 +2,6 @@
 use super::{Native, resources::Image};
 use crate::{Result, RhiError, TextureArray, TextureFormat};
 use ash::vk;
-use gpu_allocator::MemoryLocation;
 use std::rc::Rc;
 
 // Bindings 2 through 5 are immutable wrap/clamp sampler permutations.
@@ -163,11 +162,10 @@ impl Native {
                 .insert(super::VulkanArray(self.allocate_array(images, range)?))
                 .0
         };
-        let mut source = self.raw(
-            part.data.len() as u64,
-            vk::BufferUsageFlags::TRANSFER_SRC,
-            MemoryLocation::CpuToGpu,
-        )?;
+        // Keep 2D texture array uploads on system-memory linear staging +
+        // vkCmdCopyBufferToImage so optimal tiling stays intact and ReBAR stays free.
+        let mut source =
+            self.raw_system_staging(part.data.len() as u64, vk::BufferUsageFlags::TRANSFER_SRC)?;
         source
             .mapped_mut()?
             .get_mut(..part.data.len())

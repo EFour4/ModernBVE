@@ -9,6 +9,8 @@ ash = "0.38"
 raw-window-handle = "0.6"
 gpu-allocator = { version = "0.28", default-features = false, features = ["std", "vulkan"] }
 thiserror.workspace = true
+blake3.workspace = true
+serde_json.workspace = true
 tempfile = "3.27"
 naga = { version = "29.0.4", features = ["wgsl-in", "spv-out", "hlsl-out"] }
 

@@ -1002,6 +1002,19 @@ impl<'a> Engine<'a> {
         }
         if self.ui.interface == crate::overlay::Interface::Debug {
             let t = self.timings;
+            let pso = self.display.pipeline_cache_stats();
+            let rebar = self.display.rebar_stats();
+            diagnostics.push(format!(
+                "PSO cache   hits {}   misses {}   precompiled {}   init {:.1} ms",
+                pso.pso_hits, pso.pso_misses, pso.precompiled_shader_hits, pso.init_ms
+            ));
+            diagnostics.push(format!(
+                "ReBAR {}   ring {} MiB   uploaded {} MiB ({} transfers)",
+                rebar.mode.as_str(),
+                rebar.ring_bytes >> 20,
+                rebar.uploaded_bytes >> 20,
+                rebar.uploads
+            ));
             diagnostics.push(format!(
                 "Async texture copies   CPU {:.2}   GPU {:.2} ms",
                 t.stream_cpu_ms, t.stream_gpu_ms

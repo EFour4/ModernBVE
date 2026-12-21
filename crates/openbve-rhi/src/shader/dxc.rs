@@ -79,6 +79,19 @@ impl super::Hlsl {
         {
             return Ok(hit);
         }
+        let bytes = self.compile_dxil_uncached(compiler, stage)?;
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, bytes.clone());
+        Ok(bytes)
+    }
+
+    pub(crate) fn compile_dxil_uncached(
+        &self,
+        compiler: &Path,
+        stage: Stage,
+    ) -> Result<Vec<u8>, ShaderError> {
         let profile = match stage {
             Stage::Vertex => "vs_6_6",
             Stage::Fragment => "ps_6_6",
@@ -89,17 +102,12 @@ impl super::Hlsl {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
         {
-            let bytes = validate(native::compile(
+            return validate(native::compile(
                 compiler,
                 &self.source,
                 &self.entry,
                 profile,
-            )?)?;
-            cache
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(key, bytes.clone());
-            return Ok(bytes);
+            )?);
         }
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join("shader.hlsl"), &self.source)?;
@@ -128,12 +136,7 @@ impl super::Hlsl {
                 String::from_utf8_lossy(&output.stdout)
             )));
         }
-        let bytes = validate(fs::read(dir.path().join("shader.dxil"))?)?;
-        cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .insert(key, bytes.clone());
-        Ok(bytes)
+        validate(fs::read(dir.path().join("shader.dxil"))?)
     }
 }
 
@@ -149,7 +152,7 @@ fn validate(bytes: Vec<u8>) -> Result<Vec<u8>, ShaderError> {
 #[cfg(windows)]
 mod native;
 
-fn has_dxil_program(bytes: &[u8]) -> bool {
+pub(crate) fn has_dxil_program(bytes: &[u8]) -> bool {
     if !bytes.starts_with(b"DXBC") {
         return false;
     }

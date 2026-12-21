@@ -1,6 +1,9 @@
 use super::Native;
 use super::sampled::Sampled;
-use crate::{Pipeline, PipelineKind, Result, RhiError, Shader, shader::Stage, validate};
+use crate::{
+    Pipeline, PipelineKind, Result, RhiError, Shader,
+    shader::{self, ShaderKind, Stage},
+};
 use ash::vk;
 use std::{ffi::CString, rc::Rc};
 
@@ -29,6 +32,7 @@ struct Module<'a> {
     handle: vk::ShaderModule,
     entry: CString,
     flags: vk::ShaderStageFlags,
+    code_hash: [u8; 32],
 }
 impl Module<'_> {
     fn stage(&self) -> vk::PipelineShaderStageCreateInfo<'_> {
@@ -45,47 +49,59 @@ impl Drop for Module<'_> {
     }
 }
 impl Native {
-    fn module(&self, shader: Shader<'_>, stage: Stage) -> Result<Module<'_>> {
-        let translation = validate::shader(shader, stage)?;
-        self.translated(shader, stage, translation)
+    fn pipeline_cache_handle(&self) -> vk::PipelineCache {
+        self.pso
+            .as_ref()
+            .map_or(vk::PipelineCache::null(), |p| p.borrow().handle)
     }
-    fn translated(
+
+    fn module(&self, shader: Shader<'_>, stage: Stage) -> Result<Module<'_>> {
+        let (words, wg) = shader::resolve_spirv(ShaderKind::Standard, stage, shader)?;
+        self.spirv_module(&words, shader.entry, stage, wg)
+    }
+
+    fn spirv_module(
         &self,
-        shader: Shader<'_>,
+        code: &[u32],
+        entry_name: &str,
         stage: Stage,
-        translation: crate::shader::Translation,
+        workgroup_size: [u32; 3],
     ) -> Result<Module<'_>> {
         if stage == Stage::Compute {
-            let size = translation.workgroup_size;
-            let exceeds_axis = size
+            let exceeds_axis = workgroup_size
                 .into_iter()
                 .zip(self.limits.max_compute_work_group_size)
                 .any(|(dim, max)| dim == 0 || dim > max);
-            let count = size.into_iter().try_fold(1u32, u32::checked_mul);
+            let count = workgroup_size.into_iter().try_fold(1u32, u32::checked_mul);
             if exceeds_axis
                 || count.is_none_or(|n| n > self.limits.max_compute_work_group_invocations)
             {
                 return Err(RhiError::Invalid("Vulkan workgroup limit exceeded"));
             }
         }
-        let code = translation.spirv;
         let entry =
-            CString::new(shader.entry).map_err(|_| RhiError::Invalid("invalid shader entry"))?;
+            CString::new(entry_name).map_err(|_| RhiError::Invalid("invalid shader entry"))?;
         let flags = match stage {
             Stage::Vertex => vk::ShaderStageFlags::VERTEX,
             Stage::Fragment => vk::ShaderStageFlags::FRAGMENT,
             Stage::Compute => vk::ShaderStageFlags::COMPUTE,
         };
-        // SAFETY: validated Naga SPIR-V words remain alive and aligned for creation.
+        // SAFETY: `&[u32]` SPIR-V words are contiguous POD bytes for BLAKE3 hashing.
+        let code_bytes = unsafe {
+            std::slice::from_raw_parts(code.as_ptr().cast::<u8>(), std::mem::size_of_val(code))
+        };
+        let code_hash = crate::pso::pipeline_hash(&[entry.as_bytes(), code_bytes]);
+        // SAFETY: validated Naga/precompiled SPIR-V words remain alive and aligned for creation.
         let handle = unsafe {
             self.device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(&code), None)
+                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None)
         }?;
         Ok(Module {
             device: &self.device,
             handle,
             entry,
             flags,
+            code_hash,
         })
     }
     fn finish(
@@ -121,11 +137,13 @@ impl Native {
         program: &crate::MaterialProgram,
         images: Vec<super::resources::Image>,
     ) -> Result<VulkanPipeline> {
-        let module = self.translated(
-            Shader::new("", &program.entry),
-            Stage::Compute,
-            program.translation.clone(),
-        )?;
+        let (code, wg) = if let Some((words, wg)) = program.spirv.get() {
+            (words.as_slice(), *wg)
+        } else {
+            let tr = program.ensure_translation()?;
+            (tr.spirv.as_slice(), tr.workgroup_size)
+        };
+        let module = self.spirv_module(code, &program.entry, Stage::Compute, wg)?;
         let sampled = self.upload(images)?;
         self.compute_pipeline(module, self.sampled_layout, Some(sampled))
     }
@@ -135,17 +153,10 @@ impl Native {
         entry: &std::ffi::CStr,
         layout: vk::PipelineLayout,
     ) -> Result<VulkanPipeline> {
-        // SAFETY: validated SPIR-V from the internal Naga compiler.
-        let handle = unsafe {
-            self.device
-                .create_shader_module(&vk::ShaderModuleCreateInfo::default().code(code), None)
-        }?;
-        let module = Module {
-            device: &self.device,
-            handle,
-            entry: entry.to_owned(),
-            flags: vk::ShaderStageFlags::COMPUTE,
-        };
+        let entry_str = entry
+            .to_str()
+            .map_err(|_| RhiError::Invalid("invalid shader entry"))?;
+        let module = self.spirv_module(code, entry_str, Stage::Compute, [8, 8, 1])?;
         self.compute_pipeline(module, layout, None)
     }
     fn compute_pipeline(
@@ -157,11 +168,20 @@ impl Native {
         let infos = [vk::ComputePipelineCreateInfo::default()
             .stage(module.stage())
             .layout(layout)];
-        // SAFETY: one live shader module and the matching portable layout.
-        self.finish(PipelineKind::Compute, sampled, unsafe {
-            self.device
-                .create_compute_pipelines(vk::PipelineCache::null(), &infos, None)
-        })
+        let cache = self.pipeline_cache_handle();
+        let hash = crate::pso::pipeline_hash(&[
+            b"vk_cs",
+            &[u8::from(sampled.is_some()), u8::from(self.caps.bindless)],
+            &module.code_hash,
+        ]);
+        // SAFETY: one live shader module, valid pipeline cache (or null), and matching layout.
+        let pipeline = self.finish(PipelineKind::Compute, sampled, unsafe {
+            self.device.create_compute_pipelines(cache, &infos, None)
+        })?;
+        if let Some(pso) = &self.pso {
+            pso.borrow_mut().record_pipeline(hash);
+        }
+        Ok(pipeline)
     }
 
     pub(super) fn render(
@@ -182,11 +202,9 @@ impl Native {
             Shader::new(crate::shader::FULLSCREEN, "fullscreen"),
             Stage::Vertex,
         )?;
-        let fs = self.translated(
-            fragment,
-            Stage::Fragment,
-            crate::validate::presentation(fragment)?,
-        )?;
+        let (fs_words, fs_wg) =
+            shader::resolve_spirv(ShaderKind::Presentation, Stage::Fragment, fragment)?;
+        let fs = self.spirv_module(&fs_words, fragment.entry, Stage::Fragment, fs_wg)?;
         self.graphics(vs, fs, format, false)
     }
     fn graphics(
@@ -235,11 +253,22 @@ impl Native {
             .color_blend_state(&blend)
             .dynamic_state(&dynamic)
             .push_next(&mut rendering)];
+        let cache = self.pipeline_cache_handle();
+        let hash = crate::pso::pipeline_hash(&[
+            b"vk_gs",
+            &format.as_raw().to_le_bytes(),
+            &[u8::from(depth_enabled), u8::from(self.caps.bindless)],
+            &vs.code_hash,
+            &fs.code_hash,
+        ]);
         // SAFETY: all referenced state lives through the call. The attachment
         // formats match dynamic rendering, and shaders use built-in inputs.
-        self.finish(PipelineKind::Render, None, unsafe {
-            self.device
-                .create_graphics_pipelines(vk::PipelineCache::null(), &infos, None)
-        })
+        let pipeline = self.finish(PipelineKind::Render, None, unsafe {
+            self.device.create_graphics_pipelines(cache, &infos, None)
+        })?;
+        if let Some(pso) = &self.pso {
+            pso.borrow_mut().record_pipeline(hash);
+        }
+        Ok(pipeline)
     }
 }

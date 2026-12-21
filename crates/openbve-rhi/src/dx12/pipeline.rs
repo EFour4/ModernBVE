@@ -137,12 +137,6 @@ fn bytecode(bytes: &[u8]) -> D3D12_SHADER_BYTECODE {
     }
 }
 
-pub(super) fn dxil(translation: shader::Translation) -> Result<Vec<u8>> {
-    let dxc = shader::find_dxc()
-        .ok_or_else(|| RhiError::Compile("DXC not found, set DXC to dxc.exe".into()))?;
-    Ok(translation.compile_dxil(&dxc)?)
-}
-
 impl Native {
     pub(super) fn ray_pipeline(self: &Rc<Self>) -> Result<Dx12Pipeline> {
         if let Some(state) = self.ray_pipeline.get() {
@@ -158,12 +152,12 @@ impl Native {
         Ok(pipeline)
     }
     fn compile(&self, input: Shader<'_>, stage: Stage) -> Result<Vec<u8>> {
-        let translated = if stage == Stage::Vertex {
-            shader::translate_dx12_vertex(input)?
+        let kind = if stage == Stage::Vertex {
+            shader::ShaderKind::Dx12Vertex
         } else {
-            validate::shader(input, stage)?
+            shader::ShaderKind::Standard
         };
-        dxil(translated)
+        shader::resolve_dxil(kind, stage, input)
     }
 
     pub(super) fn repack_pipeline(self: &Rc<Self>) -> Result<ID3D12PipelineState> {
@@ -245,13 +239,30 @@ impl Native {
             ..Default::default()
         };
         desc.RTVFormats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
-        // SAFETY: both shader slices and root signature outlive PSO creation.
-        // Balance the explicit COM clone in the ABI field even on failure.
-        let state = unsafe {
-            let result = self.device.CreateGraphicsPipelineState(&desc);
-            ManuallyDrop::drop(&mut desc.pRootSignature);
-            result?
+        let key = crate::pso::pipeline_hash(&[
+            b"dx12_gs",
+            &[
+                u8::from(depth),
+                u8::from(self.caps.bindless),
+                self.settings.sampler_level(),
+            ],
+            vs,
+            ps,
+        ]);
+        let result = if let Some(pso) = &self.pso {
+            pso.borrow_mut()
+                .load_or_create_graphics(&self.device, &mut desc, key)
+        } else {
+            // SAFETY: both shader slices and root signature outlive PSO creation.
+            unsafe {
+                self.device
+                    .CreateGraphicsPipelineState(&desc)
+                    .map_err(Into::into)
+            }
         };
+        // SAFETY: balance the explicit COM clone in `desc.pRootSignature` even on failure.
+        unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
+        let state = result?;
         Ok(Dx12Pipeline {
             owner: self.clone(),
             images: None,
@@ -271,13 +282,25 @@ impl Native {
             CS: bytecode(cs),
             ..Default::default()
         };
-        // SAFETY: bytecode remains live until the synchronous call returns.
-        // Release the one reference owned by this descriptor exactly once.
-        let state = unsafe {
-            let result = self.device.CreateComputePipelineState(&desc);
-            ManuallyDrop::drop(&mut desc.pRootSignature);
-            result?
+        let key = crate::pso::pipeline_hash(&[
+            b"dx12_cs",
+            &[u8::from(self.caps.bindless), self.settings.sampler_level()],
+            cs,
+        ]);
+        let result = if let Some(pso) = &self.pso {
+            pso.borrow_mut()
+                .load_or_create_compute(&self.device, &mut desc, key)
+        } else {
+            // SAFETY: bytecode remains live until the synchronous call returns.
+            unsafe {
+                self.device
+                    .CreateComputePipelineState(&desc)
+                    .map_err(Into::into)
+            }
         };
+        // SAFETY: release the one reference owned by this descriptor exactly once.
+        unsafe { ManuallyDrop::drop(&mut desc.pRootSignature) };
+        let state = result?;
         Ok(Dx12Pipeline {
             owner: self.clone(),
             images: None,

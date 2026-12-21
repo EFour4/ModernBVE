@@ -1185,6 +1185,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         }
         stream.request = None;
         stream.progress.store(100, Ordering::Relaxed);
+        self.device.flush_pipeline_cache();
         Ok(())
     }
 }

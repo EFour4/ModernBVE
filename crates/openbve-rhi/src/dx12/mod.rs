@@ -5,7 +5,9 @@ mod commands;
 mod pipeline;
 mod present;
 pub use present::Dx12Swapchain;
+mod pso;
 mod ray;
+mod rebar;
 mod resources;
 mod stream;
 mod temporal;
@@ -82,6 +84,9 @@ struct Native {
     // Loader queues share the tally but not the adapter interface.
     adapter: Option<IDXGIAdapter3>,
     tally: std::sync::Arc<crate::memory::Tally>,
+    pso: Option<RefCell<pso::Dx12PsoCache>>,
+    rebar: RefCell<Option<rebar::RebarRing>>,
+    rebar_requested: crate::RebarMode,
 }
 
 fn output<T>(v: Option<T>) -> Result<T> {
@@ -192,6 +197,7 @@ impl Dx12Device {
                 .is_ok()
                 && upload.GPUUploadHeapSupported.as_bool()
             {
+                info.hardware.gpu_upload_heap = true;
                 info.hardware.host_visible_device_local_bytes = info.vram_bytes;
             }
         }
@@ -202,6 +208,7 @@ impl Dx12Device {
             validation,
             settings,
             (adapter.cast::<IDXGIAdapter3>().ok(), Default::default()),
+            true,
         )
     }
 
@@ -210,11 +217,35 @@ impl Dx12Device {
     fn queue_context(
         device: ID3D12Device,
         caps: BackendCapabilities,
-        info: crate::AdapterInfo,
+        mut info: crate::AdapterInfo,
         validation: Option<validation::Messages>,
         settings: crate::GraphicsSettings,
         (adapter, tally): (Option<IDXGIAdapter3>, std::sync::Arc<crate::memory::Tally>),
+        primary: bool,
     ) -> Result<Self> {
+        let rebar_requested = crate::cache::config().rebar;
+        let rebar_ring = if primary {
+            let over_budget = adapter.as_ref().is_some_and(|a| {
+                let mut report = crate::MemoryReport::default();
+                crate::dxgi::query_memory(a, &mut report);
+                report.over_budget()
+            });
+            let (mode, ring_bytes) =
+                info.hardware
+                    .resolve_rebar(caps.feature_level, rebar_requested, over_budget);
+            if mode == crate::RebarUploadMode::Dx12GpuUpload {
+                let ring = rebar::RebarRing::try_new(&device, ring_bytes, tally.clone())?;
+                if ring.is_some() {
+                    info.hardware.rebar_ring_bytes = ring_bytes;
+                }
+                ring
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let pso_cache = primary.then(|| RefCell::new(pso::Dx12PsoCache::open(&device, &info)));
         let allocator = ga::Allocator::new(&ga::AllocatorCreateDesc {
             device: ga::ID3D12DeviceVersion::Device(device.clone()),
             debug_settings: Default::default(),
@@ -291,6 +322,9 @@ impl Dx12Device {
                 caps,
                 adapter,
                 tally,
+                pso: pso_cache,
+                rebar: RefCell::new(rebar_ring),
+                rebar_requested,
             }),
             Default::default(),
             Default::default(),
@@ -517,7 +551,11 @@ pub struct Dx12Array(resources::Images);
 impl Device for Dx12Device {
     fn compile_material(program: &crate::MaterialProgram) -> Result<()> {
         if program.dxil.get().is_none() {
-            let bytes = pipeline::dxil(program.translation.clone())?;
+            let bytes = crate::shader::resolve_dxil(
+                crate::shader::ShaderKind::Sampled,
+                crate::shader::Stage::Compute,
+                Shader::new(&program.wgsl, &program.entry),
+            )?;
             let _ = program.dxil.set(bytes);
         }
         Ok(())
@@ -538,6 +576,39 @@ impl Device for Dx12Device {
             crate::dxgi::query_memory(adapter, &mut report);
         }
         Some(report)
+    }
+    fn pipeline_cache_stats(&self) -> crate::PipelineCacheStats {
+        let s = crate::shader::stats_snapshot();
+        let mut out = crate::PipelineCacheStats {
+            precompiled_shader_hits: s.precompiled_hits,
+            disk_shader_hits: s.disk_hits,
+            source_shader_compiles: s.source_compiles,
+            ..Default::default()
+        };
+        if let Some(pso) = &self.0.pso {
+            let pso = pso.borrow();
+            out.pso_hits = pso.hits;
+            out.pso_misses = pso.misses;
+            out.pso_invalidations = pso.invalidations;
+            out.pso_bytes = pso.blob_bytes;
+            out.init_ms = pso.init_ms;
+        }
+        out
+    }
+    fn flush_pipeline_cache(&self) {
+        if let Some(pso) = &self.0.pso {
+            pso.borrow_mut().flush();
+        }
+    }
+    fn rebar_stats(&self) -> crate::RebarStats {
+        if let Some(ring) = self.0.rebar.borrow().as_ref() {
+            ring.stats(self.0.rebar_requested)
+        } else {
+            crate::RebarStats {
+                requested: self.0.rebar_requested,
+                ..Default::default()
+            }
+        }
     }
 
     fn upload_part(&self, part: crate::ArrayPart<'_, Dx12Array>) -> Result<()> {

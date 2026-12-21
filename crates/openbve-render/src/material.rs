@@ -330,6 +330,17 @@ pub struct TextureUpload<D: Device> {
     pub(crate) ready: Option<Materials<D>>,
 }
 
+pub(crate) fn material_shader_source(count: usize) -> String {
+    let lookup = groups::lookup_shader(count);
+    [
+        crate::texture::SAMPLE_WGSL,
+        include_str!("material.wgsl"),
+        &lookup,
+        include_str!("raster.wgsl"),
+    ]
+    .join("\n")
+}
+
 impl PreparedTextures {
     pub fn residency(&self) -> Vec<Residency> {
         self.layers.iter().map(|l| l.residency).collect()
@@ -387,14 +398,7 @@ impl PreparedTextures {
             detail,
             foreground,
         )?;
-        let lookup = groups::lookup_shader(arrays.len());
-        let source = [
-            crate::texture::SAMPLE_WGSL,
-            include_str!("material.wgsl"),
-            &lookup,
-            include_str!("raster.wgsl"),
-        ]
-        .join("\n");
+        let source = material_shader_source(arrays.len());
         let program =
             openbve_rhi::MaterialProgram::new(Shader::new(&source, "shade"), arrays.len())?;
         Ok(Self {

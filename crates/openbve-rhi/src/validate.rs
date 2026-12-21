@@ -64,14 +64,18 @@ pub(crate) fn presentation(fragment: Shader<'_>) -> Result<Translation> {
     Ok(translated)
 }
 
+pub(crate) fn sampled_bindings_match(bindings: &[(u32, naga::AddressSpace)], count: usize) -> bool {
+    let mut slots: Vec<_> = bindings.iter().map(|(slot, _)| *slot).collect();
+    slots.sort_unstable();
+    slots.into_iter().eq(0..5 + count as u32)
+}
+
 pub(crate) fn sampled(input: Shader<'_>, count: usize) -> Result<Translation> {
     if !(1..=crate::MATERIAL_REGISTERS.len()).contains(&count) {
         return Err(RhiError::Invalid("expected one to sixteen material arrays"));
     }
     let translated = shader::translate_sampled(input)?;
-    let mut slots: Vec<_> = translated.bindings.iter().map(|(slot, _)| *slot).collect();
-    slots.sort_unstable();
-    if !slots.into_iter().eq(0..5 + count as u32) {
+    if !sampled_bindings_match(&translated.bindings, count) {
         return Err(RhiError::Invalid(
             "material pipeline bindings do not match the texture arrays and samplers",
         ));
@@ -79,16 +83,30 @@ pub(crate) fn sampled(input: Shader<'_>, count: usize) -> Result<Translation> {
     Ok(translated)
 }
 
-pub(crate) fn layout(translated: Translation, stage: Stage) -> Result<Translation> {
-    match (stage, translated.bindings.as_slice()) {
-        (_, []) => {}
+pub(crate) fn layout_bindings_valid(bindings: &[(u32, naga::AddressSpace)], stage: Stage) -> bool {
+    match (stage, bindings) {
+        (_, []) => true,
         (Stage::Compute, [(0, naga::AddressSpace::Storage { access })])
-            if access.contains(naga::StorageAccess::STORE) => {}
-        _ => {
-            return Err(RhiError::Invalid(
-                "shader resources incompatible with pipeline layout",
-            ));
+            if access.contains(naga::StorageAccess::STORE) =>
+        {
+            true
         }
+        _ => false,
+    }
+}
+
+pub(crate) fn presentation_bindings_valid(bindings: &[(u32, naga::AddressSpace)]) -> bool {
+    matches!(
+        bindings,
+        [(0, naga::AddressSpace::Storage { access })] if *access == naga::StorageAccess::LOAD
+    )
+}
+
+pub(crate) fn layout(translated: Translation, stage: Stage) -> Result<Translation> {
+    if !layout_bindings_valid(&translated.bindings, stage) {
+        return Err(RhiError::Invalid(
+            "shader resources incompatible with pipeline layout",
+        ));
     }
     Ok(translated)
 }

@@ -5,6 +5,8 @@ mod commands;
 mod macos;
 mod pipeline;
 mod present;
+mod pso;
+mod rebar;
 mod resources;
 mod rt;
 mod sampled;
@@ -64,6 +66,11 @@ struct Native {
     counted_draws: bool,
     adapter: AdapterInfo,
     system_upload_types: u32,
+    rebar_requested: crate::RebarMode,
+    rebar: RefCell<Option<rebar::VulkanRebarRing>>,
+    pso: Option<RefCell<pso::VulkanPsoCache>>,
+    tally: std::sync::Arc<crate::memory::Tally>,
+    local_budget: u64,
     presentation: Option<(vk::PhysicalDevice, u32)>,
     limits: vk::PhysicalDeviceLimits,
     allocator: Option<RefCell<Allocator>>,
@@ -92,6 +99,12 @@ impl Drop for Native {
         // initialization. No child resources or pending copies remain.
         unsafe {
             let d = &self.device;
+            if let Some(pso) = self.pso.take() {
+                pso.into_inner().destroy(d);
+            }
+            if let Some(mut ring) = self.rebar.borrow_mut().take() {
+                ring.destroy(d, self.allocator.as_ref());
+            }
             d.destroy_command_pool(self.pool, None);
             d.destroy_semaphore(self.timeline, None);
             d.destroy_pipeline_layout(self.layout, None);
@@ -509,18 +522,29 @@ impl Native {
             .unwrap_or_else(|_| format!("device {:x}", props.device_id));
         let mut hardware =
             crate::HardwareCapabilities::probe(props.vendor_id, &name, vram_bytes, vram_bytes);
+        hardware.device_id = props.device_id;
         hardware.wave = [subgroup.min_subgroup_size, subgroup.max_subgroup_size];
         hardware.bindless = bindless;
         hardware.hardware_rt = rt_enabled;
         let mut system_upload_types = 0;
+        let mut rebar_upload_types = 0;
         for (index, t) in memory.memory_types_as_slice().iter().enumerate() {
             if t.property_flags
                 .contains(vk::MemoryPropertyFlags::HOST_VISIBLE)
             {
                 let heap = memory.memory_heaps[t.heap_index as usize];
                 if heap.flags.contains(vk::MemoryHeapFlags::DEVICE_LOCAL) {
-                    hardware.host_visible_device_local_bytes =
-                        hardware.host_visible_device_local_bytes.max(heap.size);
+                    if t.property_flags.contains(
+                        vk::MemoryPropertyFlags::DEVICE_LOCAL
+                            | vk::MemoryPropertyFlags::HOST_VISIBLE
+                            | vk::MemoryPropertyFlags::HOST_COHERENT,
+                    ) {
+                        hardware.host_visible_device_local_bytes =
+                            hardware.host_visible_device_local_bytes.max(heap.size);
+                        if heap.size > crate::HardwareCapabilities::REBAR_MIN_HEAP_BYTES {
+                            rebar_upload_types |= 1 << index;
+                        }
+                    }
                 } else if t
                     .property_flags
                     .contains(vk::MemoryPropertyFlags::HOST_COHERENT)
@@ -529,8 +553,18 @@ impl Native {
                 }
             }
         }
+        let rebar_requested = crate::cache::config().rebar;
+        let (rebar_mode, rebar_ring_bytes) =
+            hardware.resolve_rebar(FeatureLevel::Vulkan13, rebar_requested, false);
+        let tally = std::sync::Arc::new(crate::memory::Tally::default());
+        let local_budget = hardware.local_budget;
         let mut native = Self {
             system_upload_types,
+            rebar_requested,
+            rebar: RefCell::new(None),
+            pso: None,
+            tally: tally.clone(),
+            local_budget,
             _loader: loader.clone(),
             counted_draws: false,
             adapter: AdapterInfo {
@@ -580,6 +614,26 @@ impl Native {
             debug_settings: Default::default(),
             allocation_sizes: Default::default(),
         })?));
+        if rebar_mode == crate::RebarUploadMode::VulkanRebar
+            && rebar_upload_types != 0
+            && let Some(alloc) = native.allocator.as_ref()
+            && let Some(ring) = rebar::VulkanRebarRing::try_new(
+                d,
+                alloc,
+                rebar_upload_types,
+                rebar_ring_bytes,
+                rt_enabled,
+                tally,
+            )?
+        {
+            native.adapter.hardware.rebar_ring_bytes = rebar_ring_bytes;
+            native.rebar = RefCell::new(Some(ring));
+        }
+        native.pso = Some(RefCell::new(pso::VulkanPsoCache::open(
+            d,
+            &props,
+            &native.adapter.driver,
+        )));
         // SAFETY: one primary command buffer from the chosen queue family.
         // Timeline support was checked and enabled during device creation.
         unsafe {
@@ -625,6 +679,44 @@ impl Device for VulkanDevice {
     fn adapter_info(&self) -> AdapterInfo {
         self.0.adapter.clone()
     }
+    fn memory_report(&self) -> Option<crate::MemoryReport> {
+        let mut report = crate::MemoryReport::from_tally(&self.0.tally);
+        report.local_budget = self.0.local_budget;
+        Some(report)
+    }
+    fn pipeline_cache_stats(&self) -> crate::PipelineCacheStats {
+        let s = crate::shader::stats_snapshot();
+        let mut out = crate::PipelineCacheStats {
+            precompiled_shader_hits: s.precompiled_hits,
+            disk_shader_hits: s.disk_hits,
+            source_shader_compiles: s.source_compiles,
+            ..Default::default()
+        };
+        if let Some(pso) = &self.0.pso {
+            let pso = pso.borrow();
+            out.pso_hits = pso.hits;
+            out.pso_misses = pso.misses;
+            out.pso_invalidations = pso.invalidations;
+            out.pso_bytes = pso.blob_bytes;
+            out.init_ms = pso.init_ms;
+        }
+        out
+    }
+    fn flush_pipeline_cache(&self) {
+        if let Some(pso) = &self.0.pso {
+            pso.borrow_mut().flush(&self.0.device);
+        }
+    }
+    fn rebar_stats(&self) -> crate::RebarStats {
+        if let Some(ring) = self.0.rebar.borrow().as_ref() {
+            ring.stats(self.0.rebar_requested)
+        } else {
+            crate::RebarStats {
+                requested: self.0.rebar_requested,
+                ..Default::default()
+            }
+        }
+    }
     fn upload_part(&self, part: crate::ArrayPart<'_, VulkanArray>) -> Result<()> {
         self.0.upload_part(part)
     }
@@ -648,6 +740,9 @@ impl Device for VulkanDevice {
             *p.target = Some(self.0.reserve(p.kind, p.bytes, p.words)?);
             return Ok(());
         };
+        if b.0.raw.is_gpu_only() {
+            return self.0.copy_words_to_gpu(&b.0.raw, p.words, u64::from(p.at));
+        }
         let raw = &mut Rc::get_mut(&mut b.0)
             .ok_or(RhiError::Invalid("shared upload buffer"))?
             .raw;

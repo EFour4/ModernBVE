@@ -19,6 +19,7 @@ use std::{
 pub(super) struct Transfers {
     // Early drop drains the submission before its transfer and destination.
     pending: VecDeque<(Submission, Allocation, Rc<Allocation>)>,
+    ring_pending: VecDeque<(Submission, Rc<Allocation>)>,
     pool: Vec<(u64, Allocation)>,
 }
 
@@ -28,6 +29,16 @@ impl Transfers {
         let completed = unsafe { owner.fence.GetCompletedValue() };
         if completed == u64::MAX {
             return Err(RhiError::Driver("D3D12 device removed during upload"));
+        }
+        if let Some(ring) = owner.rebar.borrow_mut().as_mut() {
+            ring.reclaim(completed);
+        }
+        while self
+            .ring_pending
+            .front()
+            .is_some_and(|(s, _)| s.value <= completed)
+        {
+            self.ring_pending.pop_front();
         }
         while self
             .pending
@@ -45,7 +56,7 @@ impl Transfers {
         if let Some(validation) = &owner.validation {
             validation.check()?;
         }
-        Ok(self.pending.is_empty())
+        Ok(self.pending.is_empty() && self.ring_pending.is_empty())
     }
 
     pub(super) fn staging(&mut self, owner: &Rc<Native>, size: u64) -> Result<Allocation> {
@@ -81,6 +92,12 @@ impl Transfers {
         offset: u32,
     ) -> Result<()> {
         owner.check(&target.allocation.owner)?;
+        self.poll(owner)?;
+        if let Some(submission) = owner.rebar_copy_to_buffer(target, words, offset, true)? {
+            self.ring_pending
+                .push_back((submission, target.allocation.clone()));
+            return Ok(());
+        }
         let size = size_of_val(words);
         let staging = self.staging(owner, size as u64)?;
         let mut ptr = std::ptr::null_mut();
@@ -192,6 +209,7 @@ impl Loader {
                         None,
                         settings,
                         (None, tally),
+                        false,
                     )?;
                     let mut arrays = Vec::new();
                     let mut clock = timestamps::Clock::default();

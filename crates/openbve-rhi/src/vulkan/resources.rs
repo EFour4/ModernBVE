@@ -123,12 +123,15 @@ impl Native {
         requirements: vk::MemoryRequirements,
         location: MemoryLocation,
         linear: bool,
-    ) -> Result<Allocation> {
+        force_system: bool,
+    ) -> Result<(Allocation, u64, bool)> {
         let mut requirements = requirements;
-        if location == MemoryLocation::CpuToGpu
-            && self.adapter.hardware.host_visible_device_local_bytes <= 512 << 20
+        let use_system = location == MemoryLocation::CpuToGpu
             && self.system_upload_types != 0
-        {
+            && (force_system
+                || self.adapter.hardware.host_visible_device_local_bytes
+                    <= crate::HardwareCapabilities::REBAR_MIN_HEAP_BYTES);
+        if use_system {
             requirements.memory_type_bits &= self.system_upload_types;
             if requirements.memory_type_bits == 0 {
                 return Err(RhiError::Unavailable("no system memory for staging".into()));
@@ -138,17 +141,22 @@ impl Native {
             .allocator
             .as_ref()
             .ok_or(RhiError::Driver("missing Vulkan allocator"))?;
-        Ok(allocator.borrow_mut().allocate(&AllocationCreateDesc {
+        let alloc = allocator.borrow_mut().allocate(&AllocationCreateDesc {
             name: if linear { "RHI buffer" } else { "RHI texture" },
             requirements,
             location,
             linear,
             allocation_scheme: AllocationScheme::GpuAllocatorManaged,
-        })?)
+        })?;
+        let bytes = alloc.size();
+        let host = location != MemoryLocation::GpuOnly;
+        self.tally.add(bytes, host);
+        Ok((alloc, bytes, host))
     }
-    fn free(&self, memory: Option<Allocation>) {
+    fn free(&self, memory: Option<Allocation>, bytes: u64, host: bool) {
         if let (Some(allocator), Some(memory)) = (&self.allocator, memory) {
             let _ = allocator.borrow_mut().free(memory);
+            self.tally.remove(bytes, host);
         }
     }
 
@@ -157,6 +165,24 @@ impl Native {
         size: u64,
         usage: vk::BufferUsageFlags,
         location: MemoryLocation,
+    ) -> Result<Raw> {
+        self.raw_with(size, usage, location, false)
+    }
+
+    pub(super) fn raw_system_staging(
+        self: &Rc<Self>,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+    ) -> Result<Raw> {
+        self.raw_with(size, usage, MemoryLocation::CpuToGpu, true)
+    }
+
+    fn raw_with(
+        self: &Rc<Self>,
+        size: u64,
+        usage: vk::BufferUsageFlags,
+        location: MemoryLocation,
+        force_system: bool,
     ) -> Result<Raw> {
         let desc = vk::BufferCreateInfo::default().size(size).usage(usage);
         // SAFETY: one nonempty, exclusive buffer bound once at the offset
@@ -167,15 +193,79 @@ impl Native {
                 native: self.clone(),
                 handle,
                 memory: None,
+                bytes: 0,
+                host: location != MemoryLocation::GpuOnly,
+                gpu_only: location == MemoryLocation::GpuOnly,
             };
             let requirements = self.device.get_buffer_memory_requirements(handle);
-            let alloc = self.allocate(requirements, location, true)?;
+            let (alloc, bytes, host) = self.allocate(requirements, location, true, force_system)?;
             let memory = alloc.memory();
             let offset = alloc.offset();
             raw.memory = Some(alloc);
+            raw.bytes = bytes;
+            raw.host = host;
             self.device.bind_buffer_memory(handle, memory, offset)?;
             Ok(raw)
         }
+    }
+
+    pub(super) fn copy_words_to_gpu(
+        self: &Rc<Self>,
+        target: &Raw,
+        words: &[u32],
+        dst_offset: u64,
+    ) -> Result<()> {
+        if words.is_empty() {
+            return Ok(());
+        }
+        let ring_slice = self
+            .rebar
+            .borrow_mut()
+            .as_mut()
+            .and_then(|ring| ring.write_words(words, 16));
+        if let Some(slice) = ring_slice {
+            let src_handle = self
+                .rebar
+                .borrow()
+                .as_ref()
+                .ok_or(RhiError::Driver("missing ReBAR ring"))?
+                .handle();
+            return self.execute(|d, cmd| {
+                // SAFETY: ReBAR ring slice and target buffer stay valid through synchronous submit.
+                unsafe {
+                    d.cmd_copy_buffer(
+                        cmd,
+                        src_handle,
+                        target.handle,
+                        &[vk::BufferCopy {
+                            src_offset: slice.offset,
+                            dst_offset,
+                            size: slice.size,
+                        }],
+                    );
+                }
+            });
+        }
+        let mut stage = self.raw_system_staging(
+            size_of_val(words) as u64,
+            vk::BufferUsageFlags::TRANSFER_SRC,
+        )?;
+        stage.write_words(words.iter().copied())?;
+        self.execute(|d, cmd| {
+            // SAFETY: staging buffer and target buffer live through synchronous submit.
+            unsafe {
+                d.cmd_copy_buffer(
+                    cmd,
+                    stage.handle,
+                    target.handle,
+                    &[vk::BufferCopy {
+                        src_offset: 0,
+                        dst_offset,
+                        size: size_of_val(words) as u64,
+                    }],
+                );
+            }
+        })
     }
 
     pub(super) fn buffer(self: &Rc<Self>, kind: BufferKind, words: &[u32]) -> Result<VulkanBuffer> {
@@ -210,15 +300,28 @@ impl Native {
                 }
             }
         }
-        let mut raw = self.raw(size, usage, MemoryLocation::CpuToGpu)?;
-        raw.write_words(words.iter().copied())?;
-        if kind == BufferKind::Indirect {
-            let n = bytes / (IndexedIndirect::WORDS as u32 * 4);
-            raw.mapped_mut()?
-                .get_mut(bytes as usize..size as usize)
-                .ok_or(RhiError::Driver("missing indirect count"))?
-                .copy_from_slice(&n.to_le_bytes());
-        }
+        let raw = if self.rebar.borrow().is_some() {
+            let raw = self.raw(size, usage, MemoryLocation::GpuOnly)?;
+            if !words.is_empty() {
+                self.copy_words_to_gpu(&raw, words, 0)?;
+            }
+            if kind == BufferKind::Indirect {
+                let n = bytes / (IndexedIndirect::WORDS as u32 * 4);
+                self.copy_words_to_gpu(&raw, &[n], u64::from(bytes))?;
+            }
+            raw
+        } else {
+            let mut raw = self.raw(size, usage, MemoryLocation::CpuToGpu)?;
+            raw.write_words(words.iter().copied())?;
+            if kind == BufferKind::Indirect {
+                let n = bytes / (IndexedIndirect::WORDS as u32 * 4);
+                raw.mapped_mut()?
+                    .get_mut(bytes as usize..size as usize)
+                    .ok_or(RhiError::Driver("missing indirect count"))?
+                    .copy_from_slice(&n.to_le_bytes());
+            }
+            raw
+        };
         let mut data = BufferData {
             raw,
             kind,
@@ -256,9 +359,15 @@ pub(super) struct Raw {
     pub(super) native: Rc<Native>,
     pub(super) handle: vk::Buffer,
     memory: Option<Allocation>,
+    bytes: u64,
+    host: bool,
+    gpu_only: bool,
 }
 
 impl Raw {
+    pub(super) fn is_gpu_only(&self) -> bool {
+        self.gpu_only
+    }
     pub(super) fn mapped_mut(&mut self) -> Result<&mut [u8]> {
         self.memory
             .as_mut()
@@ -288,7 +397,7 @@ impl Drop for Raw {
     fn drop(&mut self) {
         // SAFETY: last owner, no pending submissions, buffer dies before its memory.
         unsafe { self.native.device.destroy_buffer(self.handle, None) };
-        self.native.free(self.memory.take())
+        self.native.free(self.memory.take(), self.bytes, self.host)
     }
 }
 
@@ -340,6 +449,8 @@ pub(super) struct Image {
     pub(super) extent: vk::Extent3D,
     format: TextureFormat,
     memory: Option<Allocation>,
+    bytes: u64,
+    host: bool,
 }
 impl Drop for Image {
     fn drop(&mut self) {
@@ -348,7 +459,7 @@ impl Drop for Image {
             self.native.device.destroy_image_view(self.view, None);
             self.native.device.destroy_image(self.handle, None);
         }
-        self.native.free(self.memory.take())
+        self.native.free(self.memory.take(), self.bytes, self.host)
     }
 }
 #[derive(Clone)]
@@ -466,12 +577,17 @@ impl Native {
                 extent: desc.extent,
                 format,
                 memory: None,
+                bytes: 0,
+                host: false,
             };
             let requirements = self.device.get_image_memory_requirements(handle);
-            let alloc = self.allocate(requirements, MemoryLocation::GpuOnly, false)?;
+            let (alloc, bytes, host) =
+                self.allocate(requirements, MemoryLocation::GpuOnly, false, false)?;
             let memory = alloc.memory();
             let offset = alloc.offset();
             image.memory = Some(alloc);
+            image.bytes = bytes;
+            image.host = host;
             self.device.bind_image_memory(handle, memory, offset)?;
             image.view = self.device.create_image_view(
                 &vk::ImageViewCreateInfo::default()

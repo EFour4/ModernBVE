@@ -34,12 +34,12 @@ impl Dx12Device {
         fragment: crate::Shader<'static>,
         temporal: Option<Rc<temporal::Session>>,
     ) -> Result<Dx12Swapchain> {
-        let vs = pipeline::dxil(shader::translate(
-            shader::FULLSCREEN,
+        let vs = shader::resolve_dxil(
+            shader::ShaderKind::Standard,
             Stage::Vertex,
-            "fullscreen",
-        )?)?;
-        let ps = pipeline::dxil(crate::validate::presentation(fragment)?)?;
+            crate::Shader::new(shader::FULLSCREEN, "fullscreen"),
+        )?;
+        let ps = shader::resolve_dxil(shader::ShaderKind::Presentation, Stage::Fragment, fragment)?;
         let pipeline = self.0.graphics_state(&vs, &ps, false)?;
         // SAFETY: CPU-only RTV descriptors are consumed at recording time.
         // Shader-visible SRVs have separate, fence-protected frame slots.

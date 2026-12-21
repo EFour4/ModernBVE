@@ -14,6 +14,7 @@ stage="$tmp/$name"
 export CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$root=ModernBVE"$'\x1f'"--remap-path-prefix=$HOME=build"
 cargo build --release --locked -p openbve-app
 python3 scripts/stage-unix-assets.py "$stage"
+"${CARGO_TARGET_DIR:-target}/release/modernbve-shader-bake" --spirv-only --out "$stage/assets/shaders-bin"
 install -m755 "${CARGO_TARGET_DIR:-target}/release/ModernBVE" "$stage/"
 (
     cd "$tmp"

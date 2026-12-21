@@ -18,11 +18,12 @@ impl PresentDevice for Dx11Device {
         window: WindowHandle,
         fragment: crate::Shader<'static>,
     ) -> Result<Self::Swapchain> {
-        let vs = shader::compile_sm5(
-            shader::translate(shader::FULLSCREEN, Stage::Vertex, "fullscreen")?,
+        let vs = shader::resolve_sm5(
+            shader::ShaderKind::Standard,
             Stage::Vertex,
+            crate::Shader::new(shader::FULLSCREEN, "fullscreen"),
         )?;
-        let ps = shader::compile_sm5(crate::validate::presentation(fragment)?, Stage::Fragment)?;
+        let ps = shader::resolve_sm5(shader::ShaderKind::Presentation, Stage::Fragment, fragment)?;
         let state = self.native.render_state(&vs, &ps, false)?;
         Ok(Dx11Swapchain {
             chain: dxgi::Chain::new(

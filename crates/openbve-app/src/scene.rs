@@ -297,6 +297,12 @@ pub trait Display {
     fn memory(&self) -> Option<openbve_rhi::MemoryReport> {
         None
     }
+    fn pipeline_cache_stats(&self) -> openbve_rhi::PipelineCacheStats {
+        Default::default()
+    }
+    fn rebar_stats(&self) -> openbve_rhi::RebarStats {
+        Default::default()
+    }
     fn recover_temporal(&mut self, _error: &anyhow::Error) -> bool {
         false
     }
@@ -429,6 +435,12 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
     }
     fn memory(&self) -> Option<openbve_rhi::MemoryReport> {
         self.device.memory_report()
+    }
+    fn pipeline_cache_stats(&self) -> openbve_rhi::PipelineCacheStats {
+        self.device.pipeline_cache_stats()
+    }
+    fn rebar_stats(&self) -> openbve_rhi::RebarStats {
+        self.device.rebar_stats()
     }
     fn recover_temporal(&mut self, error: &anyhow::Error) -> bool {
         if !self.sources.temporal.enabled() || !error.to_string().contains("temporal") {

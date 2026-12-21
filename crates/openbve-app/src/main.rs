@@ -199,8 +199,13 @@ fn run<D: AccelerationDevice + desktop::DesktopDevice>(
     }
     let mut opts = opts;
     let info = device.adapter_info();
+    let capabilities = device.capabilities();
     let physical = hardware::native(info.hardware, backend);
-    let hw = hardware::restrict(opts.hw.unwrap_or(physical), backend);
+    let mut hw = hardware::restrict(opts.hw.unwrap_or(physical), backend);
+    if opts.hw.is_some() {
+        let (_, ring_bytes) = hw.resolve_rebar(capabilities.feature_level, opts.rebar, false);
+        hw.rebar_ring_bytes = ring_bytes;
+    }
     hardware::activate(hw);
     let mut config = ui::options()?;
     let first_launch = !ui::settings().join("options.cfg").is_file();
@@ -239,7 +244,6 @@ Settings
         opts.train,
         config.as_str()
     ));
-    let capabilities = device.capabilities();
     anyhow::ensure!(
         !opts.require_hardware_gpu || capabilities.adapter == Adapter::Hardware,
         "software GPU rejected"
@@ -303,11 +307,33 @@ Settings
         opts.rt = openbve_render::lighting::RtMode::Off;
     }
     let mut renderer = LitRenderer::new(&device, opts.rt).context("initializing lighting graph")?;
+    device.flush_pipeline_cache();
+    let pso = device.pipeline_cache_stats();
+    let rebar = device.rebar_stats();
     debug::info(
         "rhi",
         format!(
-            "lighting graph PSO/shaders {:.2} ms",
-            start.elapsed().as_secs_f64() * 1000.
+            "lighting graph PSO/shaders {:.2} ms (pso_hits={}, pso_misses={}, pso_invalidations={}, pso_bytes={}, precompiled_shaders={}, disk_shaders={}, source_compiles={})",
+            start.elapsed().as_secs_f64() * 1000.,
+            pso.pso_hits,
+            pso.pso_misses,
+            pso.pso_invalidations,
+            pso.pso_bytes,
+            pso.precompiled_shader_hits,
+            pso.disk_shader_hits,
+            pso.source_shader_compiles,
+        ),
+    );
+    debug::info(
+        "rhi",
+        format!(
+            "rebar_upload_mode={} requested={} ring={} MiB uploaded={} KiB uploads={} fallbacks={}",
+            rebar.mode.as_str(),
+            rebar.requested.as_str(),
+            rebar.ring_bytes >> 20,
+            rebar.uploaded_bytes >> 10,
+            rebar.uploads,
+            rebar.fallbacks,
         ),
     );
     let classic = opts.graphics == Some(cli::Graphics::Classic);
@@ -741,6 +767,7 @@ fn start(args: Vec<std::ffi::OsString>) -> Result<()> {
         }
         debug::options(&config);
         next.apply_preferences(&config)?;
+        configure_cache(&next, &config);
         let transition = launch(next, &config, &mut event_slot, customize)
             .inspect_err(|e| debug::log(debug::Level::Error, "sim", format!("{e:#}")))?;
         next = flags.session_flags();
@@ -758,6 +785,33 @@ fn start(args: Vec<std::ffi::OsString>) -> Result<()> {
             }
         }
     }
+}
+
+fn configure_cache(opts: &Options, config: &Config) {
+    let enabled = config
+        .get("cache", "enabled")
+        .is_none_or(|v| !v.eq_ignore_ascii_case("false"));
+    let max_mib = config
+        .get("cache", "maxMib")
+        .and_then(|v| v.parse::<u64>().ok())
+        .map_or(4096, |v| v.clamp(256, 65_536));
+    let portable = config
+        .get("cache", "portable")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let root = opts.cache_dir.clone().or_else(|| {
+        let exe_cache = env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|dir| dir.join("Cache")));
+        exe_cache.filter(|dir| portable || dir.is_dir())
+    });
+    openbve_rhi::cache::configure(openbve_rhi::cache::CacheConfig {
+        root,
+        enabled,
+        shader_from_source: opts.shader_from_source,
+        rebar: opts.rebar,
+        shader_bin_dir: None,
+        max_mib,
+    });
 }
 
 // A saved device can disappear after undocking or a driver change. A device

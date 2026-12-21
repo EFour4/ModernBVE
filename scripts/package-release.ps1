@@ -79,7 +79,7 @@ function Test-PortableRelease {
         foreach ($item in 'Settings','logs','LegacyContent','UserData','Railway','Train') {
             if (Test-Path -LiteralPath "$unpacked\$item") { throw "Unexpected $item in ZIP" }
         }
-        foreach ($file in 'modernbve-mcp.exe','worker\openbve-plugin-worker.exe','dxcompiler.dll','dxil.dll','temporal\ModernBVETemporal.dll','install-temporal.ps1') {
+        foreach ($file in 'modernbve-mcp.exe','worker\openbve-plugin-worker.exe','dxcompiler.dll','dxil.dll','temporal\ModernBVETemporal.dll','install-temporal.ps1','assets\shaders-bin\manifest.json') {
             if (!(Test-Path -LiteralPath "$unpacked\$file" -PathType Leaf)) { throw "Missing $file in ZIP" }
         }
         # A forced nonexistent DXC prevents fallback to PATH or the Windows SDK.
@@ -166,6 +166,8 @@ try {
     }
     $assets = "$stage\assets"
     New-ReleaseDirectory $assets
+    & "$root\target\release\modernbve-shader-bake.exe" --out "$assets\shaders-bin" --dxc "$Sdk\Redist\D3D\x64\dxcompiler.dll"
+    if ($LASTEXITCODE) { throw 'Offline shader precompilation failed' }
     Copy-ReleaseFile "$root\crates\openbve-app\branding\ModernBVE-128.png" $assets
     Copy-ReleaseFile "$root\crates\openbve-app\branding\ModernBVE.png" $assets
     $readme = [IO.File]::ReadAllText("$stage\README.md").Replace("crates/openbve-app/branding/", "assets/")
