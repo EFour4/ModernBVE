@@ -787,3 +787,8 @@ All four checks and release build passed with 518 tests. All 108,369 LegacyConte
 - **Localized UI, live CVars & verification:**
   - Added localized (`en-US`, `zh-HK`, `zh-TW`, `ja-JP`) Options Tab 5 (`Environment & realism` / `環境與擬真光影` / `環境・リアル表現`) with live-apply Performance Impact Inspector badges and terminal/MCP CVars (`env.sun_date`, `env.heading`, `env.look`, `env.sky`, `env.weather`, `env.auto_exposure`, `env.tunnel_sky_cut`, `env.far_fade`, `env.headlight`).
   - Re-baked `assets/shaders-bin/` (`44/44` shaders verified: `spv=44`, `dxil=43`, `cso=37`, manifest `7736dc3c7107786e`), confirmed all `108,503` `LegacyContent` files strictly read-only/untouched, passed all four workspace gates with **658 tests** (`0` failed, `0` ignored, `0` warnings), and rebuilt Windows x64 release `ModernBVE.exe`.
+
+## ModernBVE v1.14.1.4rs beta 5 · Windows x64
+
+- Packaged runtime `1088678` as `v1.14.1.4rs-beta.5` (Cargo `1.14.1-rs.4.beta.5`). The [prerelease](https://github.com/EFour4/ModernBVE/releases/tag/v1.14.1.4rs-beta.5) bundles `ModernBVE.exe`, `modernbve-mcp.exe`, the x86 ATS worker, `ModernBVETemporal.dll` + vendor installer, `dxcompiler.dll` / `dxil.dll`, `44/44` offline precompiled shaders (`assets/shaders-bin/`), `InputDevicePlugins`, UI resources, guides, licenses, and SHA-256 checksum.
+- All four workspace gates passed with **659 tests** (`0` failed, `0` ignored, `0` warnings). The extracted portable ZIP reported `ModernBVE v1.14.1.4rs beta 5 (x86_64-windows)` and rendered a verified DX12 smoke frame outside the checkout with SDK fallback disabled. All `108,503` `LegacyContent` files remained untouched.

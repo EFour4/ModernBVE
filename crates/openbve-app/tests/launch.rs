@@ -29,7 +29,7 @@ fn version_identifies_the_built_executable() -> std::io::Result<()> {
     let output = Command::new(APP).arg("--version").output()?;
     assert!(output.status.success(), "{output:?}");
     let expected = format!(
-        "ModernBVE v1.14.1.4rs beta 4 Hotfix 1 ({}-{})\n",
+        "ModernBVE v1.14.1.4rs beta 5 ({}-{})\n",
         env::consts::ARCH,
         env::consts::OS
     );

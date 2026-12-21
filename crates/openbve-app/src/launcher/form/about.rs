@@ -1,7 +1,7 @@
 //! formMain.Designer.cs panelInfo and standalone native formAbout.cs window.
 use super::*;
 
-const VERSION: &str = "v1.14.1.4rs-b4 HF1 64-bit";
+const VERSION: &str = "v1.14.1.4rs-b5 64-bit";
 pub(crate) const ABOUT_DEFAULT: [u32; 2] = [520, 420];
 pub(crate) const ABOUT_MINIMUM: [u32; 2] = [440, 340];
 

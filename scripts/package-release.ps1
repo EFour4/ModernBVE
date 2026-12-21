@@ -8,12 +8,12 @@ param(
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 $root = (Resolve-Path -LiteralPath (Join-Path $PSScriptRoot '..')).Path
-$base = 'ModernBVE-v1.14.1.4rs-beta4-hotfix1-win64'
+$base = 'ModernBVE-v1.14.1.4rs-beta5-win64'
 if ($Preview) {
     # Never replace the published ZIP when testing an unreleased build.
     $base = $base.Replace('-win64', '-preview-win64')
 }
-$display = 'ModernBVE v1.14.1.4rs beta 4 Hotfix 1'
+$display = 'ModernBVE v1.14.1.4rs beta 5'
 $ref = (Resolve-Path -LiteralPath "$root\..\reference\OpenBVE-master").Path
 if (!$Api) { throw 'Supply -Api with the path to the full OpenBVE 1.14.1.4 OpenBveApi.dll.' }
 $Api = (Resolve-Path -LiteralPath $Api).Path

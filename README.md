@@ -9,11 +9,11 @@ ModernBVE is an independent 64-bit Rust train simulator for OpenBVE routes and t
 > [!WARNING]
 > **Public Beta Notice**
 >
-> ModernBVE v1.14.1.4rs beta 4 Hotfix 1 is beta software. Expect bugs, add-on edge cases and driver differences. Please report problems only to [ModernBVE issues](https://github.com/EFour4/ModernBVE/issues). Never file ModernBVE reports with upstream OpenBVE.
+> ModernBVE v1.14.1.4rs beta 5 is beta software. Expect bugs, add-on edge cases and driver differences. Please report problems only to [ModernBVE issues](https://github.com/EFour4/ModernBVE/issues). Never file ModernBVE reports with upstream OpenBVE.
 >
 > ModernBVE treats installed `LegacyContent` and `UserData` as strictly read-only. Install it outside those folders. The x86 ATS worker uses isolated temporary train copies. Plugins still have your account permissions. Only run trusted plugins, or start with `--no-plugins`.
 
-**Windows x64** · [Download Beta 4 Hotfix 1](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.4.hotfix.1/ModernBVE-v1.14.1.4rs-beta4-hotfix1-win64.zip) · [SHA-256](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.4.hotfix.1/ModernBVE-v1.14.1.4rs-beta4-hotfix1-win64.zip.sha256) · [Release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
+**Windows x64** · [Download Beta 5](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.5/ModernBVE-v1.14.1.4rs-beta5-win64.zip) · [SHA-256](https://github.com/EFour4/ModernBVE/releases/download/v1.14.1.4rs-beta.5/ModernBVE-v1.14.1.4rs-beta5-win64.zip.sha256) · [Release notes](RELEASE_NOTES.md) · [Changelog](CHANGELOG.md)
 
 ## Report a problem
 
@@ -21,25 +21,18 @@ ModernBVE is an independent 64-bit Rust train simulator for OpenBVE routes and t
 2. Record the build, route, train, location, settings and steps. Check the same scene in OpenBVE 1.14.1.4 if possible.
 3. Remove private details and attach the reviewed evidence to a [ModernBVE issue](https://github.com/EFour4/ModernBVE/issues/new/choose). See the [error code guide](docs/REPORTING_ISSUES.md).
 
-## Beta 4 Hotfix 1
+## What changed in beta 5
 
-Hotfix 1 restores XML cabs, train models and sound assignments, improves camera limits and keeps audio playing through brief stalls. It also fixes slow 512-pixel shadows with ray tracing off. On GPUs with 8 GiB or less of dedicated memory or available local budget, compute rasterization uses one coverage sample per pixel. This can reduce edge smoothing while preserving texture filtering and output resolution.
+- **Environmental realism.** Added dynamic NOAA solar ephemeris with per-route departure compass heading (`Settings/route-environment.toml`), `Photorealistic` vs `BVE brightness + shadows` look styles, physical Rayleigh/Mie sky & clouds with sunset-tinted fog, tunnel daylight sky-cut, GPU luminance-histogram auto-exposure (protecting 3D cab displays), ~1.8 s smooth far-scenery fade-in, 7-stage weather with wet rail/sleeper/platform/window reflections, wiper-cleared 3D cab windscreen raindrops, asymmetric twin-lamp Low/High beam headlights (`Shift+L` / `Shift+K`), auto-created `Settings/lighting-rules.toml`, and a dedicated localized **Environment & realism** Options page.
+- **Shaders, ReBAR & out-of-tree derived asset cache.** Bundled `44/44` precompiled static WGSL shaders (`assets/shaders-bin/`), atomic native GPU PSO caches (`ID3D12PipelineLibrary1` / `VkPipelineCache`), write-combine-safe ReBAR / DX12 `GPU_UPLOAD` linear buffers (`--rebar auto|on|off`), and an LZ4+BLAKE3 derived meshlet, railway-safe LOD, and color-keyed mipmap cache outside `LegacyContent` (`default 4096 MiB` LRU quota, Options Page 4 cache controls).
+- **Streaming, standby swaps & texture priority.** Added instant `<1 ms` in-page station jumps, VRAM-bounded 1-slot standby GPU page swaps for distant jumps and F3/F4 look-aways, parallel mip preparation, 3-tier `focus` texture priority (`52%` VRAM residency pool) keeping trains, DRMs, PIDS and trackside buildings sharp, `5×` accelerated streaming, `Route.LoadingScreen`, and cached DX11/DX12 material shaders.
+- **Launcher, updater, controls, HUD & audio.** Added verified GitHub self-updater, Input Device Plugin discovery, editable installation directories with native Explorer pickers, OpenBVE-compatible Package Management, independent native OS windows for **About** and clicked preview images, mouse-selectable launcher paths/descriptions, `Event::StationStart` HUD stopping-zone bar parity, simultaneous Windows camera rotate + move keys, and spatial motor/run/loop/door audio for scripted TFO trains.
 
-See the [runtime audit](https://github.com/EFour4/ModernBVE/blob/v1.14.1.4rs-beta.4.hotfix.1/docs/RUNTIME_AUDIT.md) for the 28 checks, performance measurements and remaining limitations.
-
-## What changed in beta 4
-
-- **Train sound.** Powered cars play their equipment loops. Motor pitch, gain and sample selection follow OpenBVE’s BVE4 code. Hear brake rub, switch crossings, automatic horns and cab indicators where the train or route defines them.
-- **Traffic and signals.** Scheduled TFO trains use their assigned rails. Moving-block controllers can drive signal aspects independently of track occupancy. Use the included x86 plugin worker with this build.
-- **Rendering.** Cab instruments render at output resolution. Nearby signs and carriage artwork get priority in texture memory. The renderer handles overlapping windows, fluorescent strips and route fog, and spreads the work of rendering large shadows across the GPU.
-- **Launcher and driving.** Four localized options pages include hardware-aware presets and live settings. Station jumps wait for destination scenery. Custom controls now support absolute notches, reverse selection and a panel-free interior view.
-- **Diagnostics.** Press F9 for load messages or F10 for timing. The ZIP includes an optional developer console and a local MCP adapter. See the [compatibility audit](docs/OPENBVE_PARITY.md) for test results and remaining differences.
-
-The [Beta 4 Hotfix 1 release](https://github.com/EFour4/ModernBVE/releases/tag/v1.14.1.4rs-beta.4.hotfix.1) packages Windows x64. [Experimental macOS and Linux ports](#experimental-macos-and-linux-ports) have separate build instructions. Gameplay on those ports remains untested.
+The [Beta 5 release](https://github.com/EFour4/ModernBVE/releases/tag/v1.14.1.4rs-beta.5) packages Windows x64. [Experimental macOS and Linux ports](#experimental-macos-and-linux-ports) have separate build instructions. Gameplay on those ports remains untested.
 
 ## Start driving on Windows
 
-1. Download `ModernBVE-v1.14.1.4rs-beta4-hotfix1-win64.zip` and its `.sha256` file. Compare the checksum with `Get-FileHash .\ModernBVE-v1.14.1.4rs-beta4-hotfix1-win64.zip -Algorithm SHA256`. Extract the whole ZIP into a new writable folder outside your content tree. Keep the included worker and executable together when upgrading. Keep the DLLs, `worker` and `assets` beside `ModernBVE.exe`.
+1. Download `ModernBVE-v1.14.1.4rs-beta5-win64.zip` and its `.sha256` file. Compare the checksum with `Get-FileHash .\ModernBVE-v1.14.1.4rs-beta5-win64.zip -Algorithm SHA256`. Extract the whole ZIP into a new writable folder outside your content tree. Keep the included worker and executable together when upgrading. Keep the DLLs, `worker` and `assets` beside `ModernBVE.exe`.
 2. Use your own add-ons. ModernBVE looks for `Railway\Route`, `Railway\Object`, `Railway\Sound` and `Train` under `%APPDATA%\openBVE\LegacyContent`, then under `LegacyContent` beside the executable. To use another location, run the following in PowerShell from the extracted folder. Replace the example path with your existing content root.
 
    ```powershell
@@ -75,6 +68,7 @@ On equipped trains, **Hold Brake** (**HLD** / **抑速檔**) sits between neutra
 | Plus (the equals key) | Operate the driver supervision device if fitted. |
 | C | Operate steam cylinder cocks. With a BVE train, `--msts-engine <steam.eng>` reads the equipment setting from a text SIMISA engine. The train still uses BVE models, sounds and physics. |
 | W | Toggle local microphone monitoring on routes with `Track.MicSound` sources. Monitoring starts off. Use headphones to avoid feedback. Audio stays local and is never saved. |
+| Shift+L / Shift+K | Toggle train headlights (On/Off) and switch between asymmetric Low Beam and High Beam without conflicting with OpenBVE `K` (`BLOWERS`). |
 
 ## Windows system requirements
 
@@ -104,12 +98,12 @@ Quote the complete route and train arguments, including paths with spaces. Suppl
 ```
 
 - Select `--backend vulkan|dx12|dx11` and `--rt auto|on|off|path`. Use `auto` for hardware detection. DX11 always uses raster lighting. The last example uses the built-in Harbour test scene.
-- **Windows Beta 4** includes a [developer console and local MCP tools](docs/DEBUGGING_MCP.md) for inspecting pixels, lighting and frame timings.
+- **Windows Beta 5** includes a [developer console and local MCP tools](docs/DEBUGGING_MCP.md) for inspecting pixels, lighting, caches, environment CVars and frame timings.
 - Use `--require-hardware-gpu` to reject software adapters and `--gpu-validation` to request installed debug layers. Set `$env:OPENBVE_LOAD_LOG='1'` to echo F9 messages to stderr. Redact personal paths before sharing logs.
 
 ## Options
 
-The first three pages cover display and controls, image quality and shadows, and package paths and input devices. The fourth page, **Modern graphics, upscaling and RT**, brings together the backend, adapter, memory budget, temporal reconstruction, lighting and debugging. English, Traditional Chinese (Hong Kong and Taiwan) and Japanese are supported.
+The first three pages cover display and controls, image quality and shadows, and package paths and input devices. The fourth page, **Modern graphics & RT**, covers the backend, adapter, memory budget, upscaling, lighting, shader/derived asset cache and debugging. The fifth page, **Environment & realism**, controls visual style, physical sky & clouds, solar season, tunnel sky-cut, auto-exposure, far scenery fade-in, 7-stage weather and headlight beams. English, Traditional Chinese (Hong Kong and Taiwan) and Japanese are supported.
 
 - **Start new game** keeps the two Details panes visible. Select a file or train to preview it. Double-click a folder or press Enter to enter it. Use Backspace in the list to go up, Ctrl+L to edit a path, or the arrow beside a path to open folder history. Under Route → Settings choose a default signal pack for routes without custom models. The Train → Settings page can reverse the consist at spawn. Both pages have independent encoding previews.
 - **Auto-detect** picks a preset on the first launch. Switch between Low, Medium, High, Ultra or Custom at any time. Overdrive also appears on hardware RT adapters with at least 12 GB of dedicated memory. Manual edits select Custom. Hover a field for its relative GPU, CPU and memory cost and when the change takes effect. Costs are estimates.
@@ -123,7 +117,7 @@ The first three pages cover display and controls, image quality and shadows, and
 - **Scripted traffic** loads rolling stock from `Route.TfoXML` for scheduled stops and passing points. These trains use their assigned rails, exteriors, door animations and spatial motor, run, loop and door audio. Platform screen doors keep their route-authored timing. Only the player train starts an ATS worker.
 - **Input devices** lists DLLs in `InputDevicePlugins`. Config runs the selected plugin in a separate x86 worker built with the full OpenBveApi distribution. Only configure plugins you trust. The checkbox saves the enabled list. Live driving callbacks for these device plugins are pending. RailDriver calibration opens the Windows controller panel.
 
-## Beta 4 graphics modes
+## Graphics modes
 
 Select **Options → Modern graphics, upscaling and RT → Lighting pipeline**. These switches are also available when launching a route.
 
@@ -231,8 +225,8 @@ bash scripts/package-macos.sh
 ```sh
 sudo apt install libsdl2-dev libssl-dev pkg-config libvulkan1 fontconfig fonts-dejavu-core fonts-noto-cjk
 bash scripts/package-linux.sh
-tar -xzf "dist/ModernBVE-v1.14.1.4rs-beta4-hotfix1-linux-$(uname -m).tar.gz" -C dist
-"./dist/ModernBVE-v1.14.1.4rs-beta4-hotfix1-linux-$(uname -m)/ModernBVE" --backend vulkan --rt off
+tar -xzf "dist/ModernBVE-v1.14.1.4rs-beta5-linux-$(uname -m).tar.gz" -C dist
+"./dist/ModernBVE-v1.14.1.4rs-beta5-linux-$(uname -m)/ModernBVE" --backend vulkan --rt off
 ```
 
 Both ports use SDL2 audio and gamepads. Start with a train that works without plugins. The Windows x86 worker, managed ATS plugins and DirectX backends are unavailable. A train that depends on a Windows plugin can lose its cab displays, train protection or automatic driving. Check F9 for warnings.
@@ -261,7 +255,7 @@ cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 ```
 
-## Implemented after Beta 4 (Stage F)
+## Architecture highlights in Beta 5 (Stages E & F)
 
 - **Offline precompiled shaders & local driver PSO cache:** Static WGSL shaders and material variants are precompiled ahead of time (`assets/shaders-bin/` via `modernbve-shader-bake`, with automatic source-compile fallback via `--shader-from-source`), and native GPU driver pipelines are cached atomically under `%LOCALAPPDATA%\ModernBVE\cache\pso` (`ID3D12PipelineLibrary1` on DX12, `VkPipelineCache` on Vulkan 1.3). On RTX 5070 Ti (`TMLDN 20144` / `SP1900 ver2022`), Vulkan lighting PSO init drops from `703.7 ms` cold to `14.1 ms` warm (`17/17` hits), and DX12 stays at `50.7 ms` (`17/17` hits, `0.15 ms` material shader).
 - **Out-of-tree read-only derived asset & LOD cache:** Derived 64-vertex / 126-triangle meshlets, bounding spheres/AABBs, safe edge-collapse LODs (with a Railway Geometry Protection Whitelist exempting 3D cab interiors, rails, signals, `<= 3 cm` catenary wires/poles, and `< 15 mm` coplanar station decals), and color-key-resolved RGBA8 mip chains are cached outside `LegacyContent` in LZ4-compressed, BLAKE3-verified `MBVEDRV1` containers with bounded LRU disk quota (`default 4096 MiB`), localized Options Page 4 cache controls, and `cache.status` / `cache.clear` commands (`TMLDN 20144` mip preparation `2.62 s -> 1.00 s` on DX12 and `2.39 s -> 1.00 s` on Vulkan with `2,639/2,639` warm hits).

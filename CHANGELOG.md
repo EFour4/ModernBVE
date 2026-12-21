@@ -1,5 +1,27 @@
 # Changelog
 
+## ModernBVE v1.14.1.4rs beta 5
+
+Git tag `v1.14.1.4rs-beta.5`, Cargo version `1.14.1-rs.4.beta.5`. Windows x64 prerelease based on runtime commit `1088678`.
+
+### Environmental realism (Stage E)
+
+- **Solar ephemeris & compass config.** Added NOAA astronomical sun solver with season/region presets and per-route departure heading persisted out-of-tree in `Settings/route-environment.toml` (`Start new game → Route → Details → Settings`), rotating sunlight and shadows across curved tracks and the 3D cab interior while keeping `Classic` and `Use Route Light` faithful to OpenBVE v1.14.1.4.
+- **Physical atmosphere, look styles, tunnel sky-cut, auto-exposure & far fade-in.** Added `Photorealistic` vs `BVE brightness + shadows` visual styles, Rayleigh/Mie sky with animated clouds and sunset-tinted fog, dark-background/enclosure `Tunnel daylight sky-cut`, lock-free GPU log-luminance histogram auto-exposure (protecting 3D cab instrument displays), and ~1.8 s smooth far-horizon scenery fade-in.
+- **7-stage weather & wiper-cleared 3D windscreen raindrops.** Added `Route default` plus 7 weather stages (`Clear` through `Heavy rain`) driving wet steel rail, sleeper/ballast, masonry platform, and car window reflections, plus 3D cab windscreen raindrops coupled to train speed and `DriverBody` sway and cleared along the animated wiper blade's swept arc.
+- **Dual-beam headlights & external lighting rules.** Replaced single-cone headlamps with asymmetric twin-lamp Low Beam / High Beam headlights (`Shift+L` toggle, `Shift+K` beam switch, preserving `K = BLOWERS`, editable in Controls) and auto-created `Settings/lighting-rules.toml` for luminaire strips/points, signal glow, legacy halo suppression, and material hints. Added localized Options Page 5 (`Environment & realism`) and live `env.*` CVars.
+
+### Shaders, ReBAR & out-of-tree derived asset cache (Stage F)
+
+- **Offline precompiled shaders & driver PSO cache.** Bundled `44/44` precompiled static WGSL shaders in `assets/shaders-bin/` (SPIR-V, DXIL, SM 5.0 CSO) with BLAKE3 verification and `--shader-from-source` fallback, plus out-of-tree native driver PSO persistence (`ID3D12PipelineLibrary1` / `VkPipelineCache`) under `%LOCALAPPDATA%\ModernBVE\cache\pso`.
+- **ReBAR / DX12 `GPU_UPLOAD` fast-path.** Routed linear GPU buffers through write-combine-safe ring buffers on supported GPUs (`--rebar auto|on|off`) deducted from the active VRAM residency budget with automatic small-BAR fallback.
+- **Read-only derived meshlet, LOD & mip cache.** Cached LZ4-compressed, BLAKE3-verified 64-vertex/126-triangle meshlets, railway-whitelist-protected LODs, and color-keyed RGBA8 mip chains outside `LegacyContent` under `<cache_root>/derived/` with bounded LRU quota (`default 4096 MiB`), localized Options Page 4 cache controls, and `cache.status` / `cache.clear` commands.
+
+### Streaming, launcher, controls, HUD & audio
+
+- **Fast jumps & streaming.** Added instant `<1 ms` in-page station jumps, VRAM-bounded 1-slot standby GPU page swaps for distant jumps and F3/F4 look-aways, LPT parallel mip preparation, 3-tier `focus` texture priority (`52%` VRAM residency pool) keeping train exteriors, DRMs, PIDS, and trackside buildings sharp, `5×` accelerated streaming through reserve margins, `Route.LoadingScreen` support, and disk caching for DX11/DX12 material shaders.
+- **Launcher, updater, HUD & audio.** Added built-in GitHub updater (**Check for updates** and opt-in auto-updates with SHA-256 verification), restored Input Device Plugin discovery and OpenBVE-compatible Package Management with editable paths and native Explorer pickers, opened **About** and clicked preview images in independent native OS windows, added mouse-selectable launcher paths/descriptions, fixed HUD stopping-zone bar timing (`Event::StationStart`), fixed simultaneous Windows camera rotate + move keys, and added spatial motor, run, loop, and door audio for scripted TFO trains.
+
 ## ModernBVE v1.14.1.4rs beta 4 Hotfix 1
 
 Git tag `v1.14.1.4rs-beta.4.hotfix.1`, Cargo version `1.14.1-rs.4.beta.4.hotfix.1`. Windows x64 prerelease based on runtime commit `966d5a1`.
