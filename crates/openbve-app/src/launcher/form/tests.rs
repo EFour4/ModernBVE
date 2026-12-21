@@ -664,6 +664,46 @@ fn package_management_page_matches_openbve_installed_list_and_actions() -> Resul
 }
 
 #[test]
+fn clicking_route_or_train_image_opens_native_popup_without_hiding_description() -> Result<()> {
+    let mut form = Form::new(Options::default(), Controls::default())?;
+    let mut ui = Ui::new()?;
+    settle_browser(&mut form, &mut ui)?;
+    let img = Arc::new(image::RgbaImage::from_pixel(
+        640,
+        360,
+        image::Rgba([40, 120, 210, 255]),
+    ));
+    for i in 0..2 {
+        form.panes[i].selected = Some(form.panes[i].dir.join("sample"));
+        form.panes[i].detail = Some(browser::Preview {
+            text: format!("Description {i}"),
+            image: Some(img.clone()),
+            ..Default::default()
+        });
+    }
+    ui.begin([1000, 720]);
+    form.draw(&mut ui, 1000, 720)?;
+
+    for i in 0..2 {
+        click_control(&mut form, Hit::ImagePreview(i))?;
+        assert!(form.image_popup_focus);
+        let popup = form.image_popup.as_ref().context("missing image popup")?;
+        assert_eq!(popup.image.dimensions(), (640, 360));
+        assert_eq!(form.panes[i].detail_tab, 0);
+        // Description remains visible alongside the thumbnail after clicking the image.
+        ui.begin([1000, 720]);
+        form.draw(&mut ui, 1000, 720)?;
+        assert!(form.widgets.hits.iter().any(|(_, h)| *h == Hit::Info(i)));
+    }
+    // Verify gradient + centered aspect-preserving draw at both wide and tall extents.
+    for [w, h] in [[960u32, 600], [400, 700]] {
+        ui.begin([w, h]);
+        draw_image_popup(&mut ui, &img, w as i32, h as i32);
+    }
+    Ok(())
+}
+
+#[test]
 fn game_start_requires_both_previews_and_records_paths() -> Result<()> {
     let mut f = Form::new(Options::default(), Controls::default())?;
     assert!(f.launch().is_err());

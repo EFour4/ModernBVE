@@ -108,6 +108,43 @@ fn group(ui: &mut Ui, [x, y, w, h]: Rect, title: &str, bg: u32) {
     label(ui, [x + 12, y, width - 4, 16], title, false, INK);
 }
 
+pub(crate) const IMAGE_DEFAULT: [u32; 2] = [960, 600];
+pub(crate) const IMAGE_MINIMUM: [u32; 2] = [320, 240];
+
+#[derive(Clone)]
+pub(crate) struct ImagePopup {
+    pub image: Arc<image::RgbaImage>,
+    pub title: String,
+    pub generation: u64,
+}
+
+/// Match OpenBVE `FormImage.formImage_Paint` (formImage.cs:165-186):
+/// vertical control-to-dark-control gradient background and centered aspect-preserving image.
+pub(crate) fn draw_image_popup(ui: &mut Ui, image: &Arc<image::RgbaImage>, w: i32, h: i32) {
+    let bands = 64.min(h.max(1));
+    for i in 0..bands {
+        let y0 = i * h / bands;
+        let y1 = (i + 1) * h / bands;
+        let ch = (0xf0 - (0x50 * i) / (bands - 1).max(1)) as u32;
+        let color = (ch << 16) | (ch << 8) | ch;
+        ui.rect([0, y0, w, (y1 - y0).max(1)], color);
+    }
+    let bw = image.width().max(1) as f32;
+    let bh = image.height().max(1) as f32;
+    let aw = w.max(1) as f32;
+    let ah = h.max(1) as f32;
+    let ar = aw / ah;
+    let br = bw / bh;
+    let (dw, dh) = if ar > br {
+        ((ah * br).round() as i32, h)
+    } else {
+        (w, (aw / br).round() as i32)
+    };
+    let dx = (w - dw) / 2;
+    let dy = (h - dh) / 2;
+    ui.rgba(image, [dx, dy, dw.max(1), dh.max(1)]);
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Hit {
     Link(about::Link),
@@ -121,6 +158,8 @@ enum Hit {
     Encoding(usize, usize),
     Item(usize, usize),
     Detail(usize, usize),
+    ImagePreview(usize),
+    PackageImage,
     Info(usize),
     Context(text::ContextAction),
     Location(usize),
@@ -278,6 +317,9 @@ impl Widgets {
 pub struct Form {
     pub about: bool,
     pub about_focus: bool,
+    pub(crate) image_popup: Option<ImagePopup>,
+    pub(crate) image_popup_focus: bool,
+    image_generation: u64,
     pub(super) updates: crate::update::Updater,
     pub graphics: String,
     pub options: Options,
@@ -357,6 +399,9 @@ impl Form {
         Ok(Self {
             about: false,
             about_focus: false,
+            image_popup: None,
+            image_popup_focus: false,
+            image_generation: 0,
             updates: Default::default(),
             live,
             apply: false,
@@ -924,6 +969,36 @@ impl Form {
                 self.panes[i].detail_tab = n;
                 self.info_boxes[i].reset();
                 self.reset_map();
+            }
+            Hit::ImagePreview(i) => {
+                self.focus = i;
+                if let Some(data) = &self.panes[i].detail {
+                    let full = data
+                        .image_path
+                        .as_deref()
+                        .and_then(browser::load_full_image)
+                        .or_else(|| data.image.clone());
+                    if let Some(image) = full {
+                        self.image_generation = self.image_generation.wrapping_add(1);
+                        self.image_popup = Some(ImagePopup {
+                            image,
+                            title: "ModernBVE".to_owned(),
+                            generation: self.image_generation,
+                        });
+                        self.image_popup_focus = true;
+                    }
+                }
+            }
+            Hit::PackageImage => {
+                if let Some((_, Some(image))) = &self.packages.pending {
+                    self.image_generation = self.image_generation.wrapping_add(1);
+                    self.image_popup = Some(ImagePopup {
+                        image: image.clone(),
+                        title: "ModernBVE".to_owned(),
+                        generation: self.image_generation,
+                    });
+                    self.image_popup_focus = true;
+                }
             }
             Hit::Scroll(i, n) => self.scroll_list(i, n),
             Hit::UseDefault => {

@@ -120,11 +120,12 @@ fn mixed_case_legacy_layout_locates_train_and_route_assets() -> Result<()> {
 pub(super) struct Preview {
     pub text: String,
     pub image: Option<std::sync::Arc<image::RgbaImage>>,
+    pub image_path: Option<PathBuf>,
     pub illustrations: Option<Illustrations>,
     pub suggestion: String,
     pub default_train: Option<PathBuf>,
 }
-fn image(path: &Path) -> Option<std::sync::Arc<image::RgbaImage>> {
+fn decode_image(path: &Path, max_w: u32, max_h: u32) -> Option<std::sync::Arc<image::RgbaImage>> {
     let mut reader = image::ImageReader::open(path)
         .ok()?
         .with_guessed_format()
@@ -133,7 +134,13 @@ fn image(path: &Path) -> Option<std::sync::Arc<image::RgbaImage>> {
     limits.max_alloc = Some(128 * 1024 * 1024);
     reader.limits(limits);
     let im = reader.decode().ok()?;
-    Some(std::sync::Arc::new(im.thumbnail(960, 640).to_rgba8()))
+    Some(std::sync::Arc::new(im.thumbnail(max_w, max_h).to_rgba8()))
+}
+fn image(path: &Path) -> Option<std::sync::Arc<image::RgbaImage>> {
+    decode_image(path, 960, 640)
+}
+pub(super) fn load_full_image(path: &Path) -> Option<std::sync::Arc<image::RgbaImage>> {
+    decode_image(path, 2560, 1600)
 }
 fn existing(dir: &Path, name: &str) -> Option<PathBuf> {
     combine_file(dir, name)
@@ -169,12 +176,14 @@ fn inspect(path: &Path, train: bool, encoding: Option<TextEncoding>) -> Result<P
         } else {
             name(path)
         };
-        let image = ["train.png", "train.gif", "train.bmp"]
+        let image_path = ["train.png", "train.gif", "train.bmp"]
             .into_iter()
-            .find_map(|n| image(&existing(path, n)?));
+            .find_map(|n| existing(path, n));
+        let image = image_path.as_deref().and_then(image);
         Ok(Preview {
             text,
             image,
+            image_path,
             ..Default::default()
         })
     } else {
@@ -188,16 +197,17 @@ fn inspect(path: &Path, train: bool, encoding: Option<TextEncoding>) -> Result<P
         } else {
             route.settings.comment
         };
-        let image = existing(dir, &route.settings.image)
-            .and_then(|p| image(&p))
-            .or_else(|| {
-                ["png", "bmp", "gif", "tiff", "tif", "jpeg", "jpg"]
-                    .into_iter()
-                    .find_map(|ext| image(&path.with_extension(ext)))
-            });
+        let image_path = existing(dir, &route.settings.image).or_else(|| {
+            ["png", "bmp", "gif", "tiff", "tif", "jpeg", "jpg"]
+                .into_iter()
+                .map(|ext| path.with_extension(ext))
+                .find(|p| p.is_file())
+        });
+        let image = image_path.as_deref().and_then(image);
         Ok(Preview {
             text,
             image,
+            image_path,
             illustrations,
             suggestion,
             default_train,

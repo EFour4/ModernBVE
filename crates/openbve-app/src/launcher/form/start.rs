@@ -549,22 +549,16 @@ impl Form {
             return;
         }
         let [ax, ay, aw, ah] = area;
-        let iw = if p.detail_tab == 1 {
-            aw
-        } else {
-            (aw / 2 + 8).min(aw - 60)
-        };
-        self.widgets.hit(
-            [ax, ay, iw, ah],
-            Hit::Detail(index, usize::from(p.detail_tab == 0)),
-        );
+        let iw = (aw / 2 + 8).min(aw - 60);
         if let Some(im) = &data.image {
             let scale = (iw as f32 / im.width() as f32).min(ah as f32 / im.height() as f32);
             let (dw, dh) = (
                 (im.width() as f32 * scale) as i32,
                 (im.height() as f32 * scale) as i32,
             );
-            ui.rgba(im, [ax + (iw - dw) / 2, ay + (ah - dh) / 2, dw, dh]);
+            let drawn = [ax + (iw - dw) / 2, ay + (ah - dh) / 2, dw, dh];
+            ui.rgba(im, drawn);
+            self.widgets.hit([ax, ay, iw, ah], Hit::ImagePreview(index));
         } else {
             let side = iw.min(ah);
             ui.image(

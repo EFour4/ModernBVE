@@ -81,6 +81,17 @@ struct AboutWindow<D: PresentDevice> {
     click: Option<(Instant, [i32; 2])>,
 }
 
+struct ImageWindow<D: PresentDevice> {
+    // Drop swapchain before the OS window handle it presents to.
+    chain: D::Swapchain,
+    screen: Screen<D>,
+    window: Arc<Window>,
+    image: Arc<image::RgbaImage>,
+    generation: u64,
+    requested_scale: ui::Scale,
+    close_requested: bool,
+}
+
 struct Launcher<'a, D: PresentDevice> {
     device: &'a D,
     screen: Screen<D>,
@@ -88,6 +99,7 @@ struct Launcher<'a, D: PresentDevice> {
     chain: Option<D::Swapchain>,
     window: Option<Arc<Window>>,
     about: Option<AboutWindow<D>>,
+    image_popup: Option<ImageWindow<D>>,
     error: Option<anyhow::Error>,
     mods: ModifiersState,
     mouse: [f64; 2],
@@ -376,6 +388,139 @@ impl<D: PresentDevice> Launcher<'_, D> {
         }
         Ok(())
     }
+    fn sync_image_popup(&mut self, events: &ActiveEventLoop) -> Result<()> {
+        let Some(req) = self.form.image_popup.clone() else {
+            if self.image_popup.take().is_some()
+                && let Some(main) = &self.window
+            {
+                main.focus_window();
+            }
+            return Ok(());
+        };
+        if let Some(popup) = &mut self.image_popup {
+            if popup.generation != req.generation {
+                popup.image = req.image;
+                popup.generation = req.generation;
+                popup.screen = Screen::new()?;
+                popup.window.set_title(&req.title);
+                popup.window.request_redraw();
+            }
+            if std::mem::take(&mut self.form.image_popup_focus) {
+                popup.window.set_minimized(false);
+                popup.window.focus_window();
+                popup.window.request_redraw();
+            }
+            return Ok(());
+        }
+        self.form.image_popup_focus = false;
+        let window = Arc::new(
+            events.create_window(
+                Window::default_attributes()
+                    .with_title(&req.title)
+                    .with_window_icon(Some(crate::ui::window_icon()?))
+                    .with_visible(false),
+            )?,
+        );
+        let requested_scale =
+            ui::ScaleChoice::read(&self.form.options).resolve(window.scale_factor());
+        let (min, size) = window_size(
+            &window,
+            requested_scale,
+            form::IMAGE_MINIMUM,
+            form::IMAGE_DEFAULT,
+        );
+        window.set_min_inner_size(Some(min));
+        let _ = window.request_inner_size(size);
+        if let Some(main) = &self.window
+            && let Ok(pos) = main.outer_position()
+        {
+            let outer = main.outer_size();
+            let dx = outer.width.saturating_sub(size.width) as i32 / 2;
+            let dy = outer.height.saturating_sub(size.height) as i32 / 2;
+            window.set_outer_position(winit::dpi::PhysicalPosition::new(
+                (pos.x + dx).max(0),
+                (pos.y + dy).max(0),
+            ));
+        }
+        let mut screen = Screen::new()?;
+        screen.ui.scale = requested_scale.fit([size.width, size.height], form::IMAGE_MINIMUM);
+        let chain = self
+            .device
+            .create_swapchain(WindowHandle::new(window.clone())?, crate::desktop::FRAGMENT)?;
+        window.set_visible(true);
+        window.focus_window();
+        window.request_redraw();
+        self.image_popup = Some(ImageWindow {
+            chain,
+            screen,
+            window,
+            image: req.image,
+            generation: req.generation,
+            requested_scale,
+            close_requested: false,
+        });
+        Ok(())
+    }
+    fn image_event(&mut self, e: WindowEvent) -> Result<()> {
+        let Some(popup) = &mut self.image_popup else {
+            return Ok(());
+        };
+        let redraw = matches!(
+            &e,
+            WindowEvent::Resized(_) | WindowEvent::Focused(_) | WindowEvent::Occluded(false)
+        );
+        match e {
+            WindowEvent::CloseRequested => popup.close_requested = true,
+            WindowEvent::KeyboardInput { event, .. } if event.state.is_pressed() => {
+                if let PhysicalKey::Code(winit::keyboard::KeyCode::Escape) = event.physical_key {
+                    popup.close_requested = true;
+                }
+            }
+            WindowEvent::ScaleFactorChanged {
+                scale_factor,
+                mut inner_size_writer,
+            } => {
+                let current = popup.window.inner_size();
+                let logical = popup
+                    .requested_scale
+                    .fit([current.width, current.height], form::IMAGE_MINIMUM)
+                    .extent([current.width, current.height])
+                    .map(|n| n as u32);
+                popup.requested_scale =
+                    ui::ScaleChoice::read(&self.form.options).resolve(scale_factor);
+                let (min, new_size) = window_size(
+                    &popup.window,
+                    popup.requested_scale,
+                    form::IMAGE_MINIMUM,
+                    logical,
+                );
+                popup.window.set_min_inner_size(Some(min));
+                if !popup.window.is_maximized() {
+                    let _ = inner_size_writer.request_inner_size(new_size);
+                }
+                popup.window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                let size = popup.window.inner_size();
+                let extent = [size.width, size.height];
+                if extent.contains(&0) {
+                    return Ok(());
+                }
+                let ui = &mut popup.screen.ui;
+                ui.begin(extent);
+                ui.scale = ui::Scale::ONE;
+                form::draw_image_popup(ui, &popup.image, extent[0] as i32, extent[1] as i32);
+                let buf = popup.screen.upload(self.device)?;
+                popup.window.pre_present_notify();
+                self.device.present(&mut popup.chain, buf, extent)?;
+            }
+            _ => {}
+        }
+        if redraw && !popup.close_requested {
+            popup.window.request_redraw();
+        }
+        Ok(())
+    }
     fn event(&mut self, e: WindowEvent) -> Result<()> {
         let Some(window) = &self.window else {
             return Ok(());
@@ -554,6 +699,7 @@ impl<D: PresentDevice> ApplicationHandler for Launcher<'_, D> {
             if let Err(e) = self.about_event(event) {
                 self.error = Some(e);
                 self.about = None;
+                self.image_popup = None;
                 events.exit();
                 return;
             }
@@ -566,23 +712,50 @@ impl<D: PresentDevice> ApplicationHandler for Launcher<'_, D> {
             }
             return;
         }
+        if self
+            .image_popup
+            .as_ref()
+            .is_some_and(|p| p.window.id() == id)
+        {
+            if let Err(e) = self.image_event(event) {
+                self.error = Some(e);
+                self.about = None;
+                self.image_popup = None;
+                events.exit();
+                return;
+            }
+            if self.image_popup.as_ref().is_some_and(|p| p.close_requested) {
+                self.image_popup = None;
+                self.form.image_popup = None;
+                if let Some(main) = &self.window {
+                    main.focus_window();
+                }
+            }
+            return;
+        }
         if self.window.as_ref().is_none_or(|w| w.id() != id) {
             return;
         }
         if let Err(e) = self.event(event) {
             self.error = Some(e);
             self.about = None;
+            self.image_popup = None;
             events.exit();
             return;
         }
         if self.form.action.is_some() {
             self.about = None;
+            self.image_popup = None;
             events.exit();
             return;
         }
-        if let Err(e) = self.sync_about(events) {
+        if let Err(e) = self
+            .sync_about(events)
+            .and_then(|()| self.sync_image_popup(events))
+        {
             self.error = Some(e);
             self.about = None;
+            self.image_popup = None;
             events.exit();
         }
     }
@@ -625,6 +798,7 @@ pub fn run<D: PresentDevice>(
         chain: None,
         window: None,
         about: None,
+        image_popup: None,
         error: None,
         mods: Default::default(),
         mouse: [0.; 2],

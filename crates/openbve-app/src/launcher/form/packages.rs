@@ -1075,6 +1075,7 @@ impl Form {
         sunken(ui, img_rect);
         if let Some((_, Some(img))) = &self.packages.pending {
             ui.rgba(img, [x + 4, 118, 152, 152]);
+            self.widgets.hit(img_rect, Hit::PackageImage);
         } else {
             ui.image(&menu("package"), [x + 48, 162, 64, 64]);
         }
