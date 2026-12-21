@@ -1431,6 +1431,7 @@ dependencies = [
  "openbve-render",
  "openbve-rhi",
  "openbve-sim",
+ "roxmltree",
  "serde_json",
  "sha2",
  "tempfile",

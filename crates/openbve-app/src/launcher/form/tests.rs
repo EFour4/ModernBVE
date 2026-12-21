@@ -553,6 +553,117 @@ fn folder_path_and_info_boxes_support_character_drag_selection_and_context_menu(
 }
 
 #[test]
+fn installation_directory_boxes_accept_typing_drag_selection_context_menu_and_picker_results()
+-> Result<()> {
+    let mut form = Form::new(Options::default(), Controls::default())?;
+    let mut ui = Ui::new()?;
+    form.options_preview(2);
+    ui.begin([920, 700]);
+    form.draw(&mut ui, 920, 700)?;
+
+    let route_idx = form
+        .fields
+        .iter()
+        .position(|f| f.key == "routeDirectory")
+        .context("missing routeDirectory field")?;
+    let (rect, stops, _) = form
+        .folder_metrics
+        .get(&route_idx)
+        .cloned()
+        .context("missing folder_metrics for routeDirectory")?;
+    let cy = rect[1] + rect[3] / 2;
+    assert!(stops.len() > 5);
+    // Drag-select a substring directly on the unfocused Installation Directory box.
+    let (x0, o0) = stops[stops.len() - 4];
+    let (x1, o1) = stops[stops.len() - 1];
+    form.click(x0, cy, false);
+    form.move_to(x1, cy);
+    form.release();
+    let expected = form.folder_display_value(route_idx);
+    assert_eq!(
+        form.folder_edit.as_ref().map(|(_, e)| e.selected_text()),
+        Some(&expected[o0..o1])
+    );
+    // Right-click opens Cut/Copy/Paste/Select All without clearing selection.
+    form.right_click(x0, cy);
+    assert!(form.context.is_some());
+    assert_eq!(
+        form.folder_edit.as_ref().map(|(_, e)| e.selected_text()),
+        Some(&expected[o0..o1])
+    );
+    ui.begin([920, 700]);
+    form.draw(&mut ui, 920, 700)?;
+    click_control(&mut form, Hit::Context(text::ContextAction::SelectAll))?;
+    // Typing / IME replaces the path and Enter commits it into Options.
+    form.ime(r"D:\MyOpenBVE\Railway", true);
+    form.key(KeyCode::Enter, "", 0);
+    assert!(form.folder_edit.is_none());
+    assert_eq!(
+        form.options.get("packages", "routeDirectory"),
+        Some(r"D:\MyOpenBVE\Railway")
+    );
+    // Non-blocking Explorer picker result updates the option cleanly.
+    form.apply_dialog_result(DialogResult::OptionFolder(
+        route_idx,
+        Ok(Some(PathBuf::from(r"E:\Picked\Railway"))),
+    ));
+    assert_eq!(
+        form.options.get("packages", "routeDirectory"),
+        Some(r"E:\Picked\Railway")
+    );
+    Ok(())
+}
+
+#[test]
+fn package_management_page_matches_openbve_installed_list_and_actions() -> Result<()> {
+    let mut form = Form::new(Options::default(), Controls::default())?;
+    let mut ui = Ui::new()?;
+    form.page = 4;
+    form.packages.db.routes.push(packages::PackageInfo {
+        guid: "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee".into(),
+        name: "MTR Tuen Ma Line".into(),
+        version: "1.0.0".into(),
+        author: "HKRSC".into(),
+        website: "https://example.invalid".into(),
+        description: "Test route".into(),
+        kind: packages::PackageType::Route,
+        ..Default::default()
+    });
+    ui.begin([920, 700]);
+    form.draw(&mut ui, 920, 700)?;
+    for expected in [
+        Hit::Package(PkgAction::TypeCombo),
+        Hit::Package(PkgAction::Row(0)),
+        Hit::Package(PkgAction::StartInstall),
+        Hit::Package(PkgAction::StartCreate),
+        Hit::Package(PkgAction::Uninstall),
+    ] {
+        assert!(form.widgets.hits.iter().any(|(_, h)| *h == expected));
+    }
+    // Switching package type dropdown to Trains filters the grid.
+    click_control(&mut form, Hit::Package(PkgAction::TypeCombo))?;
+    ui.begin([920, 700]);
+    form.draw(&mut ui, 920, 700)?;
+    click_control(&mut form, Hit::Choice(1))?;
+    assert_eq!(form.packages.filter, packages::PackageType::Train);
+    assert!(form.packages.current_list().is_empty());
+    // Install and Create views open cleanly and Cancel returns to List.
+    ui.begin([920, 700]);
+    form.draw(&mut ui, 920, 700)?;
+    click_control(&mut form, Hit::Package(PkgAction::StartInstall))?;
+    assert_eq!(form.packages.view, PkgView::Install);
+    ui.begin([920, 700]);
+    form.draw(&mut ui, 920, 700)?;
+    click_control(&mut form, Hit::Package(PkgAction::Cancel))?;
+    assert_eq!(form.packages.view, PkgView::List);
+    ui.begin([920, 700]);
+    form.draw(&mut ui, 920, 700)?;
+    click_control(&mut form, Hit::Package(PkgAction::StartCreate))?;
+    assert_eq!(form.packages.view, PkgView::Create);
+    Ok(())
+}
+
+#[test]
 fn game_start_requires_both_previews_and_records_paths() -> Result<()> {
     let mut f = Form::new(Options::default(), Controls::default())?;
     assert!(f.launch().is_err());

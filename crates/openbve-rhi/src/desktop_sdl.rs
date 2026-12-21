@@ -119,6 +119,62 @@ pub fn controller_state() -> Option<(u16, [f32; 6])> {
     controller_states()[0]
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileVersionInfo {
+    pub description: String,
+    pub version: String,
+    pub copyright: String,
+    pub company: String,
+}
+
+pub fn pe_version_info(_path: &std::path::Path) -> Option<FileVersionInfo> {
+    None
+}
+
+fn zenity(args: &[&str]) -> Result<Option<std::path::PathBuf>> {
+    let out = std::process::Command::new("zenity")
+        .args(args)
+        .output()
+        .map_err(|e| RhiError::Unavailable(e.to_string()))?;
+    if !out.status.success() {
+        return Ok(None);
+    }
+    let path = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    Ok((!path.is_empty()).then(|| std::path::PathBuf::from(path)))
+}
+
+pub fn pick_folder(
+    title: &str,
+    _initial: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>> {
+    zenity(&["--file-selection", "--directory", "--title", title])
+}
+
+pub fn pick_file(
+    title: &str,
+    _initial: Option<&std::path::Path>,
+    _filters: &[(&str, &str)],
+) -> Result<Option<std::path::PathBuf>> {
+    zenity(&["--file-selection", "--title", title])
+}
+
+pub fn save_file(
+    title: &str,
+    _initial: Option<&std::path::Path>,
+    default_name: &str,
+    _filters: &[(&str, &str)],
+) -> Result<Option<std::path::PathBuf>> {
+    zenity(&[
+        "--file-selection",
+        "--save",
+        "--confirm-overwrite",
+        "--title",
+        title,
+        "--filename",
+        default_name,
+    ])
+}
+
 pub fn controller_states() -> [Option<(u16, [f32; 6])>; 4] {
     thread_local! {
         static PADS: RefCell<Option<Controllers>> = RefCell::new(Controllers::open());

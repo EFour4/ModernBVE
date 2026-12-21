@@ -6,14 +6,17 @@ use crate::ui::{Ui, asset, gamepads, settings};
 use anyhow::{Context, Result};
 use openbve_formats::interface::{Controls, Illustrations, Language, Options};
 use std::{
+    collections::HashMap,
     fs,
     path::{Path, PathBuf},
+    sync::{Arc, mpsc},
 };
 use winit::keyboard::KeyCode;
 mod about;
 mod browser;
 mod controls;
 mod location;
+mod packages;
 mod pages;
 mod start;
 #[cfg(test)]
@@ -23,6 +26,7 @@ mod updates;
 pub(crate) use about::{ABOUT_DEFAULT, ABOUT_MINIMUM, AboutView};
 use browser::{Browser, ENCODINGS, RECENT};
 use controls::{EditAction, Editor};
+use packages::{PackageManager, PkgAction, PkgView};
 use pages::Setting;
 
 type Rect = [i32; 4];
@@ -48,7 +52,7 @@ fn legacy() -> PathBuf {
         .map(PathBuf::from)
         .or_else(|| {
             crate::ui::user_config()
-                .map(|p| p.join("openBVE/LegacyContent"))
+                .map(|p| p.join("openBVE").join("LegacyContent"))
                 .filter(|p| p.is_dir())
         })
         .unwrap_or_else(|| crate::ui::install_dir().join("LegacyContent"))
@@ -129,6 +133,8 @@ enum Hit {
     Zoom(i32),
     Edit(EditAction),
     Setting(usize),
+    FolderText(usize),
+    Package(PkgAction),
     OptionsTab(usize),
     Preset(usize),
     AutoDetect,
@@ -145,6 +151,15 @@ enum Hit {
 enum ContextTarget {
     Address(usize),
     Info(usize),
+    OptionFolder(usize),
+    PackageField(usize),
+}
+
+enum DialogResult {
+    OptionFolder(usize, Result<Option<PathBuf>>),
+    PackageOpen(Result<Option<PathBuf>>),
+    PackageCreateSource(Result<Option<PathBuf>>),
+    PackageCreateSave(Result<Option<PathBuf>>),
 }
 struct Widgets {
     active_page: usize,
@@ -293,6 +308,10 @@ pub struct Form {
     review_scroll: usize,
     fields: Vec<Setting>,
     devices: pages::Devices,
+    packages: PackageManager,
+    folder_edit: Option<(usize, location::Address)>,
+    folder_metrics: HashMap<usize, location::LineMetrics>,
+    dialog_rx: Option<mpsc::Receiver<DialogResult>>,
     slider: Option<(usize, i32, i32)>,
     number: Option<(usize, String)>,
     options_tab: usize,
@@ -379,6 +398,10 @@ impl Form {
             editor: Editor::default(),
             fields,
             devices: pages::Devices::discover(),
+            packages: PackageManager::default(),
+            folder_edit: None,
+            folder_metrics: HashMap::new(),
+            dialog_rx: None,
             slider: None,
             number: None,
             options_tab: 0,
@@ -390,11 +413,133 @@ impl Form {
         self.page = 2;
     }
     pub fn needs_poll(&self) -> bool {
-        self.updates.busy()
+        self.dialog_rx.is_some()
+            || self.updates.busy()
             || self.page == 2
             || self.panes.iter().any(|p| {
                 p.loading || (p.selected.is_some() && p.detail.is_none() && p.error.is_empty())
             })
+    }
+    fn spawn_dialog<F>(&mut self, work: F)
+    where
+        F: FnOnce() -> DialogResult + Send + 'static,
+    {
+        if self.dialog_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        self.dialog_rx = Some(rx);
+        std::thread::spawn(move || {
+            let _ = tx.send(work());
+        });
+    }
+    pub(super) fn spawn_option_folder_dialog(&mut self, index: usize) {
+        let initial = PathBuf::from(self.folder_display_value(index));
+        let title = pages::term(&self.lang, "folder").to_owned();
+        self.spawn_dialog(move || {
+            let res = openbve_rhi::desktop::pick_folder(
+                &title,
+                initial.is_dir().then_some(initial.as_path()),
+            )
+            .map_err(anyhow::Error::from);
+            DialogResult::OptionFolder(index, res)
+        });
+    }
+    pub(super) fn spawn_package_open_dialog(&mut self) {
+        let title = tr(&self.lang, "packages.install_select", "Select Package").to_owned();
+        let initial = legacy();
+        self.spawn_dialog(move || {
+            let res = openbve_rhi::desktop::pick_file(
+                &title,
+                initial.is_dir().then_some(initial.as_path()),
+                &[
+                    ("OpenBVE Packages (*.zip;*.l3dpack)", "*.zip;*.l3dpack"),
+                    ("All Files (*.*)", "*.*"),
+                ],
+            )
+            .map_err(anyhow::Error::from);
+            DialogResult::PackageOpen(res)
+        });
+    }
+    pub(super) fn spawn_create_source_dialog(&mut self) {
+        let title = tr(&self.lang, "packages.creation_additems", "Select Folder").to_owned();
+        let initial = PathBuf::from(self.packages.create.fields[0].trim());
+        let fallback = legacy();
+        let start = if initial.is_dir() { initial } else { fallback };
+        self.spawn_dialog(move || {
+            let res = openbve_rhi::desktop::pick_folder(
+                &title,
+                start.is_dir().then_some(start.as_path()),
+            )
+            .map_err(anyhow::Error::from);
+            DialogResult::PackageCreateSource(res)
+        });
+    }
+    pub(super) fn spawn_create_save_dialog(&mut self) {
+        let title = tr(&self.lang, "packages.creation_save", "Save Package").to_owned();
+        let default_name = if self.packages.create.fields[2].trim().is_empty() {
+            "package.zip".to_owned()
+        } else {
+            format!("{}.zip", self.packages.create.fields[2].trim())
+        };
+        let initial = legacy();
+        self.spawn_dialog(move || {
+            let res = openbve_rhi::desktop::save_file(
+                &title,
+                initial.is_dir().then_some(initial.as_path()),
+                &default_name,
+                &[("ZIP Package (*.zip)", "*.zip")],
+            )
+            .map_err(anyhow::Error::from);
+            DialogResult::PackageCreateSave(res)
+        });
+    }
+    fn poll_dialog(&mut self) {
+        let Some(rx) = &self.dialog_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(result) => {
+                self.dialog_rx = None;
+                self.apply_dialog_result(result);
+            }
+            Err(mpsc::TryRecvError::Disconnected) => self.dialog_rx = None,
+            Err(mpsc::TryRecvError::Empty) => {}
+        }
+    }
+    fn apply_dialog_result(&mut self, result: DialogResult) {
+        match result {
+            DialogResult::OptionFolder(index, Ok(Some(path))) => {
+                if let Some(field) = self.fields.get(index) {
+                    let clean = location::display(&path);
+                    self.folder_edit = None;
+                    if let Err(e) = self.options.set(field.section, field.key, &clean) {
+                        self.status = e.to_string();
+                    }
+                }
+            }
+            DialogResult::PackageOpen(Ok(Some(path))) => {
+                let lang = self.lang.clone();
+                if let Err(e) = self.packages.load_archive(&path, &lang) {
+                    self.status = e.to_string();
+                }
+            }
+            DialogResult::PackageCreateSource(Ok(Some(path))) => {
+                self.packages.commit_create_field();
+                self.packages.create.fields[0] = location::display(&path);
+            }
+            DialogResult::PackageCreateSave(Ok(Some(path))) => {
+                self.packages.commit_create_field();
+                self.packages.create.fields[1] = location::display(&path);
+            }
+            DialogResult::OptionFolder(_, Err(e))
+            | DialogResult::PackageOpen(Err(e))
+            | DialogResult::PackageCreateSource(Err(e))
+            | DialogResult::PackageCreateSave(Err(e)) => {
+                self.status = format!("{e:#}");
+            }
+            _ => {}
+        }
     }
     pub fn preview_settings(&mut self, kind: &str, route: &Path, train: &Path) -> Result<()> {
         self.panes[0].encoding = 3;
@@ -420,6 +565,7 @@ impl Form {
         Ok(())
     }
     pub fn draw(&mut self, ui: &mut Ui, w: i32, h: i32) -> Result<()> {
+        self.poll_dialog();
         if self.live {
             self.live_draw(ui, w, h);
             return Ok(());
@@ -494,7 +640,10 @@ impl Form {
     }
 
     pub fn has_text_focus(&self) -> bool {
-        self.address.is_some() || self.info_focus.is_some()
+        self.address.is_some()
+            || self.info_focus.is_some()
+            || self.folder_edit.is_some()
+            || self.packages.create.edit.is_some()
     }
 
     pub fn move_to(&mut self, x: i32, y: i32) {
@@ -507,6 +656,20 @@ impl Form {
         }
         self.widgets.pointer = [x, y];
         self.drag_address(x);
+        if let Some((_, edit)) = &mut self.folder_edit {
+            edit.drag_to(x);
+        }
+        if let Some(edit) = &mut self.packages.create.edit {
+            edit.drag_to(x);
+        }
+        if self.page == 4 {
+            if let Some((p, _)) = &self.packages.pending {
+                let desc = p.description.clone();
+                self.packages.desc_box.mouse_move([x, y], &desc);
+            }
+            let log = self.packages.result_log.clone();
+            self.packages.result_box.mouse_move([x, y], &log);
+        }
         for i in 0..2 {
             let source = self.info_text(i).to_owned();
             self.info_boxes[i].mouse_move([x, y], &source);
@@ -520,6 +683,14 @@ impl Form {
         self.editor.release();
         self.dragging = false;
         self.release_address();
+        if let Some((_, edit)) = &mut self.folder_edit {
+            edit.stop_drag();
+        }
+        if let Some(edit) = &mut self.packages.create.edit {
+            edit.stop_drag();
+        }
+        self.packages.desc_box.release();
+        self.packages.result_box.release();
         for b in &mut self.info_boxes {
             b.release();
         }
@@ -541,14 +712,14 @@ impl Form {
     pub fn right_click(&mut self, x: i32, y: i32) {
         self.move_to(x, y);
         self.status.clear();
-        if self.updates.dialog || self.page != 0 {
+        if self.updates.dialog {
             self.context = None;
             return;
         }
         self.popup = None;
         match self.widgets.hovered() {
-            Some(Hit::Location(i)) => self.right_click_address(i),
-            Some(Hit::Info(i)) => {
+            Some(Hit::Location(i)) if self.page == 0 => self.right_click_address(i),
+            Some(Hit::Info(i)) if self.page == 0 => {
                 self.address = None;
                 self.focus = i;
                 self.info_focus = Some(i);
@@ -560,6 +731,11 @@ impl Form {
                     ContextTarget::Info(i),
                     text::ContextMenu::read_only(has_sel, !source.is_empty(), [x, y]),
                 ));
+            }
+            Some(Hit::FolderText(i)) if self.page == 3 => self.right_click_folder_text(i),
+            Some(Hit::Package(PkgAction::CreateField(i))) if self.page == 4 => {
+                let menu = self.packages.right_click_create_field(i, [x, y]);
+                self.context = Some((ContextTarget::PackageField(i), menu));
             }
             _ => self.context = None,
         }
@@ -584,11 +760,24 @@ impl Form {
                     text::ContextAction::Cut | text::ContextAction::Paste => {}
                 }
             }
+            ContextTarget::OptionFolder(i) => {
+                if let Some((active, edit)) = &mut self.folder_edit
+                    && *active == i
+                {
+                    edit.context_action(action, &mut self.clipboard)?;
+                }
+            }
+            ContextTarget::PackageField(i) => {
+                if self.packages.create.active == Some(i)
+                    && let Some(edit) = &mut self.packages.create.edit
+                {
+                    edit.context_action(action, &mut self.clipboard)?;
+                }
+            }
         }
         Ok(())
     }
     fn activate(&mut self, double: bool, shift: bool) -> Result<()> {
-        self.finish_number();
         let hit = self.widgets.hovered();
         if self.updates.dialog {
             if let Some(Hit::Update(button)) = hit {
@@ -602,6 +791,13 @@ impl Form {
             }
             return Ok(());
         }
+        if !matches!(hit, Some(Hit::FolderText(_))) {
+            self.commit_folder_edit();
+        }
+        if !matches!(hit, Some(Hit::Package(PkgAction::CreateField(_)))) {
+            self.packages.commit_create_field();
+        }
+        self.finish_number_only();
         if self.popup.is_some() && !matches!(hit, Some(Hit::Choice(_))) {
             self.popup = None;
             return Ok(());
@@ -626,6 +822,21 @@ impl Form {
             self.focus = i;
         }
         let Some(hit) = hit else {
+            if self.page == 4 {
+                if self.packages.view == PkgView::Install
+                    && let Some((p, _)) = &self.packages.pending
+                {
+                    let desc = p.description.clone();
+                    self.packages
+                        .desc_box
+                        .mouse_down(self.widgets.pointer, double, shift, &desc);
+                } else if self.packages.view == PkgView::Result {
+                    let log = self.packages.result_log.clone();
+                    self.packages
+                        .result_box
+                        .mouse_down(self.widgets.pointer, double, shift, &log);
+                }
+            }
             return Ok(());
         };
         match hit {
@@ -660,6 +871,8 @@ impl Form {
             }
             Hit::Signals | Hit::Mode | Hit::Browser(_, 2) => self.popup = Some(hit),
             Hit::Setting(i) => self.option_hit(i)?,
+            Hit::FolderText(i) => self.click_folder_text(i, double, shift),
+            Hit::Package(action) => self.package_action(action, double, shift)?,
             Hit::Adjust(i, d) => self.setting_input(i, d)?,
             Hit::Slide(i, start, w) => {
                 self.slider = Some((i, start, w));
@@ -779,6 +992,19 @@ impl Form {
                     self.status = e.to_string();
                 }
             }
+            4 => match self.packages.view {
+                PkgView::List => {
+                    let max = self.packages.current_list().len().saturating_sub(1);
+                    self.packages.scroll = self
+                        .packages
+                        .scroll
+                        .saturating_add_signed((-3 * delta) as isize)
+                        .min(max);
+                }
+                PkgView::Install => self.packages.desc_box.wheel(delta),
+                PkgView::Result => self.packages.result_box.wheel(delta),
+                PkgView::Create => {}
+            },
             _ => {}
         }
     }
@@ -798,7 +1024,39 @@ impl Form {
             self.apply = true;
             return;
         }
-        if self.page == 3 && self.edit_number(code, text) {
+        if self.page == 3
+            && (self.edit_folder_key(code, text, modifiers) || self.edit_number(code, text))
+        {
+            return;
+        }
+        if self.page == 4
+            && self.packages.view == PkgView::Create
+            && let Some(edit) = &mut self.packages.create.edit
+        {
+            match code {
+                KeyCode::Escape => {
+                    self.packages.create.edit = None;
+                    self.packages.create.active = None;
+                }
+                KeyCode::Enter | KeyCode::NumpadEnter => self.packages.commit_create_field(),
+                KeyCode::Tab => {
+                    let next = self.packages.create.active.map_or(0, |i| (i + 1) % 7);
+                    self.packages.commit_create_field();
+                    let (rect, stops, scroll) = self.packages.create.metrics[next].clone();
+                    self.packages.create.active = Some(next);
+                    self.packages.create.edit = Some(location::Address::new(
+                        self.packages.create.fields[next].clone(),
+                        stops,
+                        scroll,
+                        rect,
+                    ));
+                }
+                _ => {
+                    if let Err(e) = edit.edit(code, text, modifiers, &mut self.clipboard) {
+                        self.status = e.to_string();
+                    }
+                }
+            }
             return;
         }
         if self.page == 0 && self.popup.is_none() && self.browser_key(code, text, modifiers) {

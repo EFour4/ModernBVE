@@ -418,9 +418,8 @@ impl Form {
             }
             Kind::Radio => field.choices[delta.clamp(0, 1) as usize].clone(),
             Kind::Folder => {
-                if let Some(path) = devices::pick()? {
-                    self.options.set(field.section, field.key, &path)?;
-                }
+                self.commit_folder_edit();
+                self.spawn_option_folder_dialog(index);
                 return Ok(());
             }
             Kind::Action => return devices::launch(field.key),
@@ -618,25 +617,27 @@ impl Form {
                         Kind::Folder => {
                             let left = x + width / 3;
                             let r = [left, y + 5, x + width - 105 - left, row - 10];
-                            ui.rect(r, FACE);
-                            ui.border(r, 0xc7c7c7);
-                            let path = if v.is_empty() {
-                                match key {
-                                    "routeDirectory" => legacy().join("Railway"),
-                                    "trainDirectory" => legacy().join("Train"),
-                                    "otherDirectory" => legacy().join("Other"),
-                                    _ => PathBuf::new(),
-                                }
+                            sunken(ui, r);
+                            let entry = self
+                                .folder_metrics
+                                .entry(i)
+                                .or_insert_with(|| (r, Vec::new(), 0));
+                            entry.0 = r;
+                            if let Some((active, edit)) = &mut self.folder_edit
+                                && *active == i
+                            {
+                                edit.draw_in(ui, r, &mut entry.1, &mut entry.2);
                             } else {
-                                v.into()
-                            };
-                            label(
-                                ui,
-                                [left + 4, r[1], r[2] - 8, r[3]],
-                                &path.to_string_lossy(),
-                                false,
-                                INK,
-                            );
+                                let shown = folder_display(&self.options, key);
+                                location::draw_static_line(
+                                    ui,
+                                    r,
+                                    &shown,
+                                    &mut entry.1,
+                                    &mut entry.2,
+                                );
+                            }
+                            self.widgets.hit(r, Hit::FolderText(i));
                             self.widgets.button(
                                 ui,
                                 [x + width - 96, y + 4, 86, row - 8],
@@ -758,6 +759,10 @@ impl Form {
         }
     }
     pub(crate) fn finish_number(&mut self) {
+        self.commit_folder_edit();
+        self.finish_number_only();
+    }
+    pub(super) fn finish_number_only(&mut self) {
         if let Some((i, s)) = self.number.take()
             && let Ok(v) = s.parse::<f64>()
             && v.is_finite()
@@ -767,6 +772,80 @@ impl Form {
                 self.status = e.to_string();
             }
         }
+    }
+    pub(super) fn folder_display_value(&self, index: usize) -> String {
+        let Some(field) = self.fields.get(index) else {
+            return String::new();
+        };
+        folder_display(&self.options, field.key)
+    }
+    pub(super) fn commit_folder_edit(&mut self) {
+        if let Some((index, edit)) = self.folder_edit.take()
+            && let Some(field) = self.fields.get(index)
+        {
+            let value = edit.text.trim().trim_matches('"');
+            if let Err(e) = self.options.set(field.section, field.key, value) {
+                self.status = e.to_string();
+            }
+        }
+    }
+    pub(super) fn click_folder_text(&mut self, index: usize, double: bool, shift: bool) {
+        self.inspect = Some(index);
+        let px = self.widgets.pointer[0];
+        if let Some((active, edit)) = &mut self.folder_edit
+            && *active == index
+        {
+            edit.click_existing(px, double, shift);
+            return;
+        }
+        self.commit_folder_edit();
+        let shown = self.folder_display_value(index);
+        let (rect, stops, scroll) =
+            self.folder_metrics
+                .get(&index)
+                .cloned()
+                .unwrap_or(([0; 4], Vec::new(), 0));
+        let mut edit = location::Address::new(shown, stops, scroll, rect);
+        edit.begin_unfocused_click(px, double);
+        self.folder_edit = Some((index, edit));
+    }
+    pub(super) fn right_click_folder_text(&mut self, index: usize) {
+        self.inspect = Some(index);
+        if self.folder_edit.as_ref().is_none_or(|(i, _)| *i != index) {
+            self.commit_folder_edit();
+            let shown = self.folder_display_value(index);
+            let (rect, stops, scroll) =
+                self.folder_metrics
+                    .get(&index)
+                    .cloned()
+                    .unwrap_or(([0; 4], Vec::new(), 0));
+            let edit = location::Address::new(shown, stops, scroll, rect);
+            self.folder_edit = Some((index, edit));
+        } else if let Some((_, edit)) = &mut self.folder_edit {
+            edit.stop_drag();
+        }
+        let (has_sel, has_text) = self.folder_edit.as_ref().map_or((false, false), |(_, e)| {
+            (!e.selection().is_empty(), !e.text.is_empty())
+        });
+        self.context = Some((
+            ContextTarget::OptionFolder(index),
+            text::ContextMenu::editable(has_sel, has_text, self.widgets.pointer),
+        ));
+    }
+    pub(super) fn edit_folder_key(&mut self, code: KeyCode, text_in: &str, mods: i32) -> bool {
+        let Some((_, edit)) = &mut self.folder_edit else {
+            return false;
+        };
+        match code {
+            KeyCode::Escape => self.folder_edit = None,
+            KeyCode::Enter | KeyCode::NumpadEnter | KeyCode::Tab => self.commit_folder_edit(),
+            _ => {
+                if let Err(e) = edit.edit(code, text_in, mods, &mut self.clipboard) {
+                    self.status = e.to_string();
+                }
+            }
+        }
+        true
     }
     pub(super) fn edit_number(&mut self, code: KeyCode, text: &str) -> bool {
         let Some((_, s)) = &mut self.number else {
@@ -841,39 +920,10 @@ impl Form {
                     .context("choice")?;
                 self.select_setting(index, &val)?;
             }
+            Some(Hit::Package(action)) => self.choose_package_type(action, n),
             _ => {}
         }
         Ok(())
-    }
-    pub(super) fn packages_page(&mut self, ui: &mut Ui, w: i32, _h: i32) {
-        ui.image(&menu("package"), [185, 53, 48, 48]);
-        label(
-            ui,
-            [246, 53, w - 260, 48],
-            term(&self.lang, "panel.packages"),
-            true,
-            INK,
-        );
-        for (n, (folder, title)) in [
-            ("Railway/Route", "Routes"),
-            ("Train", "Trains"),
-            ("Railway/Object", "Objects"),
-            ("Railway/Sound", "Sounds"),
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            let y = 115 + n as i32 * 90;
-            bar(ui, [168, y, w - 176, 24], term(&self.lang, title));
-            ui.image(&menu("icon_folder"), [180, y + 39, 16, 16]);
-            label(
-                ui,
-                [204, y + 33, w - 222, 28],
-                &legacy().join(folder).to_string_lossy(),
-                false,
-                INK,
-            );
-        }
     }
     pub(super) fn review_page(&mut self, ui: &mut Ui, w: i32, h: i32) {
         let lang = &self.lang;
@@ -946,6 +996,21 @@ impl Form {
             }
         }
     }
+}
+
+fn folder_display(options: &Options, key: &str) -> String {
+    let v = options.get("packages", key).unwrap_or_default();
+    let path = if v.is_empty() {
+        match key {
+            "routeDirectory" => legacy().join("Railway"),
+            "trainDirectory" => legacy().join("Train"),
+            "otherDirectory" => legacy().join("Other"),
+            _ => PathBuf::new(),
+        }
+    } else {
+        PathBuf::from(v)
+    };
+    location::display(&path)
 }
 
 fn clear_rr(o: &mut Options) -> Result<()> {

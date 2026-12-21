@@ -2,6 +2,8 @@
 //! from the folder being scanned so Escape never invalidates a preview.
 use super::*;
 
+pub(super) type LineMetrics = (Rect, Vec<(i32, usize)>, i32);
+
 pub(super) struct Address {
     pub(super) text: String,
     anchor: usize,
@@ -15,7 +17,12 @@ pub(super) struct Address {
 }
 
 impl Address {
-    fn new(text: String, stops: Vec<(i32, usize)>, scroll_x: i32, box_rect: Rect) -> Self {
+    pub(super) fn new(
+        text: String,
+        stops: Vec<(i32, usize)>,
+        scroll_x: i32,
+        box_rect: Rect,
+    ) -> Self {
         Self {
             cursor: text.len(),
             anchor: 0,
@@ -39,13 +46,59 @@ impl Address {
         self.cursor = self.text.len();
         self.pending_drag = None;
     }
-    fn replace(&mut self, value: &str) {
+    pub(super) fn replace(&mut self, value: &str) {
         let range = self.selection();
         let clean: String = value.chars().filter(|c| !c.is_control()).collect();
         self.cursor = range.start + clean.len();
         self.anchor = self.cursor;
         self.text.replace_range(range, &clean);
         self.stops.clear();
+        self.pending_drag = None;
+    }
+    pub(super) fn apply_ime(&mut self, value: &str, commit: bool) {
+        if commit {
+            self.preedit.clear();
+            self.replace(value);
+        } else {
+            self.preedit = value.to_owned();
+        }
+    }
+    pub(super) fn click_existing(&mut self, px: i32, double: bool, shift: bool) {
+        if let Some(pos) = text::nearest_stop(&self.stops, px) {
+            if double {
+                let (a, b) = text::word_bounds(&self.text, pos);
+                self.anchor = a;
+                self.cursor = b;
+                self.dragging = false;
+                self.pending_drag = None;
+            } else if shift {
+                self.cursor = pos;
+                self.dragging = true;
+                self.pending_drag = None;
+            } else {
+                self.anchor = pos;
+                self.cursor = pos;
+                self.dragging = true;
+                self.pending_drag = None;
+            }
+        }
+    }
+    pub(super) fn begin_unfocused_click(&mut self, px: i32, double: bool) {
+        if let Some(pos) = text::nearest_stop(&self.stops, px) {
+            if double {
+                let (a, b) = text::word_bounds(&self.text, pos);
+                self.anchor = a;
+                self.cursor = b;
+            } else {
+                // Single click without drag selects all (Explorer style),
+                // while dragging immediately switches to exact character selection.
+                self.dragging = true;
+                self.pending_drag = Some((px, pos));
+            }
+        }
+    }
+    pub(super) fn stop_drag(&mut self) {
+        self.dragging = false;
         self.pending_drag = None;
     }
     pub(super) fn context_action(
@@ -75,7 +128,7 @@ impl Address {
         }
         Ok(())
     }
-    fn edit(
+    pub(super) fn edit(
         &mut self,
         key: KeyCode,
         text_input: &str,
@@ -149,7 +202,7 @@ impl Address {
         self.pending_drag = None;
         Ok(())
     }
-    fn drag_to(&mut self, x: i32) {
+    pub(super) fn drag_to(&mut self, x: i32) {
         if !self.dragging {
             return;
         }
@@ -172,7 +225,7 @@ impl Address {
             self.scroll_x += 12;
         }
     }
-    fn draw(&mut self, ui: &mut Ui, x: i32, y: i32, w: i32) {
+    pub(super) fn draw(&mut self, ui: &mut Ui, x: i32, y: i32, w: i32) {
         let total = ui.width(&self.text, 12, false);
         let before = ui.width(&self.text[..self.cursor], 12, false);
         let preedit = ui.width(&self.preedit, 12, false);
@@ -203,9 +256,50 @@ impl Address {
         self.stops
             .extend(ui.text_stops(origin, &self.text, 12, false));
     }
+    pub(super) fn draw_in(
+        &mut self,
+        ui: &mut Ui,
+        rect: Rect,
+        stops_out: &mut Vec<(i32, usize)>,
+        scroll_out: &mut i32,
+    ) {
+        self.box_rect = rect;
+        let width = (rect[2] - 8).max(4);
+        ui.push([rect[0] + 4, rect[1] + 2, width, (rect[3] - 4).max(4)]);
+        self.draw(ui, rect[0] + 4, rect[1] + (rect[3] - 16).max(2) / 2, width);
+        ui.pop();
+        ui.border(rect, SELECT);
+        stops_out.clone_from(&self.stops);
+        *scroll_out = self.scroll_x;
+    }
 }
 
-fn display(dir: &Path) -> String {
+pub(super) fn draw_static_line(
+    ui: &mut Ui,
+    rect: Rect,
+    text: &str,
+    stops_out: &mut Vec<(i32, usize)>,
+    scroll_out: &mut i32,
+) {
+    let width = (rect[2] - 8).max(4);
+    let shift = (ui.width(text, 12, false) - width).max(0);
+    let origin = rect[0] + 4 - shift;
+    ui.push([rect[0] + 4, rect[1] + 2, width, (rect[3] - 4).max(4)]);
+    ui.text(
+        origin,
+        rect[1] + (rect[3] - 16).max(2) / 2,
+        text,
+        12,
+        false,
+        INK,
+    );
+    ui.pop();
+    stops_out.clear();
+    stops_out.extend(ui.text_stops(origin, text, 12, false));
+    *scroll_out = shift;
+}
+
+pub(super) fn display(dir: &Path) -> String {
     dir.to_string_lossy()
         .replace('/', std::path::MAIN_SEPARATOR_STR)
 }
@@ -265,24 +359,7 @@ impl Form {
         if i == self.focus
             && let Some(edit) = &mut self.address
         {
-            if let Some(pos) = text::nearest_stop(&edit.stops, px) {
-                if double {
-                    let (a, b) = text::word_bounds(&edit.text, pos);
-                    edit.anchor = a;
-                    edit.cursor = b;
-                    edit.dragging = false;
-                    edit.pending_drag = None;
-                } else if shift {
-                    edit.cursor = pos;
-                    edit.dragging = true;
-                    edit.pending_drag = None;
-                } else {
-                    edit.anchor = pos;
-                    edit.cursor = pos;
-                    edit.dragging = true;
-                    edit.pending_drag = None;
-                }
-            }
+            edit.click_existing(px, double, shift);
         } else {
             let mut edit = Address::new(
                 display(&self.panes[i].dir),
@@ -290,18 +367,7 @@ impl Form {
                 self.location_scroll[i],
                 self.location_rects[i],
             );
-            if let Some(pos) = text::nearest_stop(&edit.stops, px) {
-                if double {
-                    let (a, b) = text::word_bounds(&edit.text, pos);
-                    edit.anchor = a;
-                    edit.cursor = b;
-                } else {
-                    // Single click without drag selects the full path (Explorer style),
-                    // while dragging immediately switches to exact character selection.
-                    edit.dragging = true;
-                    edit.pending_drag = Some((px, pos));
-                }
-            }
+            edit.begin_unfocused_click(px, double);
             self.address = Some(edit);
         }
         self.focus = i;
@@ -368,20 +434,25 @@ impl Form {
         }
     }
     pub fn ime_rect(&self) -> Option<Rect> {
-        self.address.as_ref()?;
-        self.widgets
-            .hits
-            .iter()
-            .find_map(|(r, h)| (*h == Hit::Location(self.focus)).then_some(*r))
+        if self.address.is_some() {
+            return self
+                .widgets
+                .hits
+                .iter()
+                .find_map(|(r, h)| (*h == Hit::Location(self.focus)).then_some(*r));
+        }
+        if let Some((idx, _)) = &self.folder_edit {
+            return self.folder_metrics.get(idx).map(|(r, _, _)| *r);
+        }
+        self.packages.active_ime_rect()
     }
     pub fn ime(&mut self, text: &str, commit: bool) {
         if let Some(address) = &mut self.address {
-            if commit {
-                address.preedit.clear();
-                address.replace(text);
-            } else {
-                address.preedit = text.to_owned();
-            }
+            address.apply_ime(text, commit);
+        } else if let Some((_, edit)) = &mut self.folder_edit {
+            edit.apply_ime(text, commit);
+        } else if let Some(edit) = &mut self.packages.create.edit {
+            edit.apply_ime(text, commit);
         }
     }
     pub(super) fn info_text(&self, i: usize) -> &str {

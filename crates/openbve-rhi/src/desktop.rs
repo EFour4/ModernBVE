@@ -199,3 +199,310 @@ pub fn controller_states() -> [Option<(u16, [f32; 6])>; 4] {
     }
     pads
 }
+
+/// Version metadata read from a Windows PE resource without executing DLL code.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FileVersionInfo {
+    pub description: String,
+    pub version: String,
+    pub copyright: String,
+    pub company: String,
+}
+
+fn wide_null(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn wide_os(p: &std::path::Path) -> Vec<u16> {
+    use std::os::windows::ffi::OsStrExt;
+    p.as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect()
+}
+
+/// Read version strings from a PE file's VS_VERSION_INFO resource without loading
+/// the module into the process.
+pub fn pe_version_info(path: &std::path::Path) -> Option<FileVersionInfo> {
+    use windows::Win32::Storage::FileSystem::{
+        GetFileVersionInfoSizeW, GetFileVersionInfoW, VerQueryValueW,
+    };
+    use windows::core::PCWSTR;
+    let wide = wide_os(path);
+    let mut handle = 0u32;
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `handle` is a valid out pointer.
+    let size = unsafe { GetFileVersionInfoSizeW(PCWSTR(wide.as_ptr()), Some(&mut handle)) };
+    if size == 0 {
+        return None;
+    }
+    let mut buf = vec![0u8; size as usize];
+    // SAFETY: `buf` has exact byte capacity `size` returned by GetFileVersionInfoSizeW.
+    unsafe {
+        GetFileVersionInfoW(
+            PCWSTR(wide.as_ptr()),
+            Some(0),
+            size,
+            buf.as_mut_ptr().cast(),
+        )
+        .ok()?;
+    }
+    let mut translations: Vec<(u16, u16)> = Vec::new();
+    let trans_key = wide_null(r"\VarFileInfo\Translation");
+    let mut ptr = std::ptr::null_mut();
+    let mut len = 0u32;
+    // SAFETY: `buf` is a live version block and `trans_key` is NUL-terminated UTF-16.
+    if unsafe {
+        VerQueryValueW(
+            buf.as_ptr().cast(),
+            PCWSTR(trans_key.as_ptr()),
+            &mut ptr,
+            &mut len,
+        )
+        .as_bool()
+    } && !ptr.is_null()
+        && len >= 4
+    {
+        let count = (len as usize) / 4;
+        // SAFETY: Win32 guarantees `count` pairs of u16 (lang, codepage) inside `buf`.
+        let pairs = unsafe { std::slice::from_raw_parts(ptr.cast::<u16>(), count * 2) };
+        for &[lang, cp] in pairs.as_chunks::<2>().0 {
+            translations.push((lang, cp));
+        }
+    }
+    for fallback in [(0x0000, 0x04b0), (0x0409, 0x04b0), (0x0409, 0x04e4)] {
+        if !translations.contains(&fallback) {
+            translations.push(fallback);
+        }
+    }
+    let query = |name: &str| -> String {
+        for &(lang, cp) in &translations {
+            let sub = wide_null(&format!(r"\StringFileInfo\{lang:04x}{cp:04x}\{name}"));
+            let mut value_ptr = std::ptr::null_mut();
+            let mut value_len = 0u32;
+            // SAFETY: `buf` is a live version block; `sub` is NUL-terminated UTF-16.
+            let ok = unsafe {
+                VerQueryValueW(
+                    buf.as_ptr().cast(),
+                    PCWSTR(sub.as_ptr()),
+                    &mut value_ptr,
+                    &mut value_len,
+                )
+                .as_bool()
+            };
+            if ok && !value_ptr.is_null() && value_len > 0 {
+                // SAFETY: VerQueryValueW returns UTF-16 character length inside `buf`.
+                let slice = unsafe {
+                    std::slice::from_raw_parts(value_ptr.cast::<u16>(), value_len as usize)
+                };
+                let end = slice.iter().position(|&c| c == 0).unwrap_or(slice.len());
+                let text = String::from_utf16_lossy(&slice[..end]).trim().to_owned();
+                if !text.is_empty() {
+                    return text;
+                }
+            }
+        }
+        String::new()
+    };
+    Some(FileVersionInfo {
+        description: query("FileDescription"),
+        version: query("FileVersion"),
+        copyright: query("LegalCopyright"),
+        company: query("CompanyName"),
+    })
+}
+
+fn init_sta() -> Result<Apartment> {
+    // SAFETY: Caller runs dialogs on a dedicated thread and keeps Apartment alive
+    // until all COM shell interfaces drop.
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        if hr == windows::Win32::Foundation::RPC_E_CHANGED_MODE {
+            return Err(RhiError::Invalid(
+                "shell dialog requires an STA COM apartment",
+            ));
+        }
+        hr.ok()?;
+    }
+    Ok(Apartment(std::marker::PhantomData))
+}
+
+fn is_cancelled(err: &windows::core::Error) -> bool {
+    err.code() == windows::Win32::Foundation::ERROR_CANCELLED.to_hresult()
+}
+
+fn set_initial_folder(
+    dialog: &windows::Win32::UI::Shell::IFileDialog,
+    initial: Option<&std::path::Path>,
+) {
+    use windows::Win32::UI::Shell::{IShellItem, SHCreateItemFromParsingName};
+    use windows::core::PCWSTR;
+    let Some(dir) = initial.filter(|p| p.is_dir()) else {
+        return;
+    };
+    let wide = wide_os(dir);
+    // SAFETY: `wide` is NUL-terminated UTF-16 and `dialog` is a live COM object.
+    unsafe {
+        if let Ok(item) =
+            SHCreateItemFromParsingName::<_, _, IShellItem>(PCWSTR(wide.as_ptr()), None)
+        {
+            let _ = dialog.SetFolder(&item);
+        }
+    }
+}
+
+fn shell_item_path(item: &windows::Win32::UI::Shell::IShellItem) -> Result<std::path::PathBuf> {
+    use windows::Win32::UI::Shell::SIGDN_FILESYSPATH;
+    // SAFETY: SIGDN_FILESYSPATH returns a CoTaskMem-allocated UTF-16 string freed below.
+    unsafe {
+        let raw = item.GetDisplayName(SIGDN_FILESYSPATH)?;
+        let text = raw
+            .to_string()
+            .map_err(|_| RhiError::Invalid("non-UTF16 shell path"));
+        CoTaskMemFree(Some(raw.0.cast()));
+        Ok(std::path::PathBuf::from(text?))
+    }
+}
+
+/// Open a native Windows Explorer folder picker dialog (`IFileOpenDialog` + `FOS_PICKFOLDERS`).
+/// Call from a background thread so the winit window keeps pumping messages.
+pub fn pick_folder(
+    title: &str,
+    initial: Option<&std::path::Path>,
+) -> Result<Option<std::path::PathBuf>> {
+    use windows::Win32::UI::Shell::{
+        FOS_FORCEFILESYSTEM, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS, FileOpenDialog, IFileOpenDialog,
+    };
+    use windows::core::PCWSTR;
+    let _sta = init_sta()?;
+    let title_w = wide_null(title);
+    // SAFETY: STA COM is initialized; all pointers stay valid across each COM call.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        let opts = dialog.GetOptions()?;
+        dialog.SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST)?;
+        if !title.is_empty() {
+            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+        }
+        set_initial_folder(&dialog.clone().into(), initial);
+        match dialog.Show(None) {
+            Ok(()) => Ok(Some(shell_item_path(&dialog.GetResult()?)?)),
+            Err(e) if is_cancelled(&e) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// Open a native Windows Explorer file picker dialog (`IFileOpenDialog`).
+pub fn pick_file(
+    title: &str,
+    initial: Option<&std::path::Path>,
+    filters: &[(&str, &str)],
+) -> Result<Option<std::path::PathBuf>> {
+    use windows::Win32::UI::Shell::{
+        Common::COMDLG_FILTERSPEC, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FileOpenDialog,
+        IFileOpenDialog,
+    };
+    use windows::core::PCWSTR;
+    let _sta = init_sta()?;
+    let title_w = wide_null(title);
+    let wide_filters: Vec<(Vec<u16>, Vec<u16>)> = filters
+        .iter()
+        .map(|(name, spec)| (wide_null(name), wide_null(spec)))
+        .collect();
+    let specs: Vec<COMDLG_FILTERSPEC> = wide_filters
+        .iter()
+        .map(|(name, spec)| COMDLG_FILTERSPEC {
+            pszName: PCWSTR(name.as_ptr()),
+            pszSpec: PCWSTR(spec.as_ptr()),
+        })
+        .collect();
+    // SAFETY: STA COM is initialized and `wide_filters` outlives `specs` across SetFileTypes.
+    unsafe {
+        let dialog: IFileOpenDialog =
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?;
+        let opts = dialog.GetOptions()?;
+        dialog.SetOptions(opts | FOS_FILEMUSTEXIST | FOS_FORCEFILESYSTEM)?;
+        if !title.is_empty() {
+            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+        }
+        if !specs.is_empty() {
+            let _ = dialog.SetFileTypes(&specs);
+        }
+        set_initial_folder(&dialog.clone().into(), initial);
+        match dialog.Show(None) {
+            Ok(()) => Ok(Some(shell_item_path(&dialog.GetResult()?)?)),
+            Err(e) if is_cancelled(&e) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+/// Open a native Windows Explorer save-file dialog (`IFileSaveDialog`).
+pub fn save_file(
+    title: &str,
+    initial: Option<&std::path::Path>,
+    default_name: &str,
+    filters: &[(&str, &str)],
+) -> Result<Option<std::path::PathBuf>> {
+    use windows::Win32::UI::Shell::{
+        Common::COMDLG_FILTERSPEC, FOS_FORCEFILESYSTEM, FOS_OVERWRITEPROMPT, FileSaveDialog,
+        IFileSaveDialog,
+    };
+    use windows::core::PCWSTR;
+    let _sta = init_sta()?;
+    let title_w = wide_null(title);
+    let name_w = wide_null(default_name);
+    let ext_w = wide_null("zip");
+    let wide_filters: Vec<(Vec<u16>, Vec<u16>)> = filters
+        .iter()
+        .map(|(name, spec)| (wide_null(name), wide_null(spec)))
+        .collect();
+    let specs: Vec<COMDLG_FILTERSPEC> = wide_filters
+        .iter()
+        .map(|(name, spec)| COMDLG_FILTERSPEC {
+            pszName: PCWSTR(name.as_ptr()),
+            pszSpec: PCWSTR(spec.as_ptr()),
+        })
+        .collect();
+    // SAFETY: STA COM is initialized and all UTF-16 buffers stay alive for the COM calls.
+    unsafe {
+        let dialog: IFileSaveDialog =
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?;
+        let opts = dialog.GetOptions()?;
+        dialog.SetOptions(opts | FOS_OVERWRITEPROMPT | FOS_FORCEFILESYSTEM)?;
+        if !title.is_empty() {
+            let _ = dialog.SetTitle(PCWSTR(title_w.as_ptr()));
+        }
+        if !default_name.is_empty() {
+            let _ = dialog.SetFileName(PCWSTR(name_w.as_ptr()));
+        }
+        let _ = dialog.SetDefaultExtension(PCWSTR(ext_w.as_ptr()));
+        if !specs.is_empty() {
+            let _ = dialog.SetFileTypes(&specs);
+        }
+        set_initial_folder(&dialog.clone().into(), initial);
+        match dialog.Show(None) {
+            Ok(()) => Ok(Some(shell_item_path(&dialog.GetResult()?)?)),
+            Err(e) if is_cancelled(&e) => Ok(None),
+            Err(e) => Err(e.into()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+
+    #[test]
+    fn pe_version_info_reads_windows_dll_metadata() {
+        let root = std::env::var_os("SystemRoot")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+        let info = pe_version_info(&root.join("System32/kernel32.dll"));
+        assert!(info.is_some());
+        let info = info.unwrap_or_default();
+        assert!(!info.version.is_empty());
+        assert!(!info.description.is_empty());
+    }
+}

@@ -151,6 +151,13 @@ try {
     foreach ($file in 'openbve-plugin-worker.exe','OpenBveApi.dll','RouteManager2.dll','TrainManager.dll','LibRender2.dll','OpenTK.dll') {
         if (!(Test-Path -LiteralPath "$stage\worker\$file" -PathType Leaf)) { throw "Missing worker dependency $file" }
     }
+    $inputPlugins = Join-Path (Split-Path -Parent $Api) 'Data\InputDevicePlugins'
+    if (Test-Path -LiteralPath $inputPlugins -PathType Container) {
+        New-ReleaseDirectory "$stage\InputDevicePlugins"
+        foreach ($file in Get-ChildItem -LiteralPath $inputPlugins -File | Where-Object { $_.Name -match '\.dll(\.config)?$' }) {
+            Copy-ReleaseFile $file.FullName "$stage\InputDevicePlugins"
+        }
+    }
     foreach ($file in 'dxcompiler.dll','dxil.dll') {
         Copy-ReleaseFile "$Sdk\Redist\D3D\x64\$file" $stage
     }
