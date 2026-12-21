@@ -384,6 +384,14 @@ impl<'a> Engine<'a> {
             .as_ref()
             .is_some_and(|p| p.disable_time_acceleration);
         self.ui.toggle_fast(self.time_factor, inhibited);
+        crate::debug::log(
+            crate::debug::Level::Debug,
+            "sim",
+            format!(
+                "time acceleration fast={} factor={}x inhibited={inhibited} expert={}",
+                self.ui.fast, self.time_factor, self.ui.expert
+            ),
+        );
     }
     pub fn toggle_switch_map(&mut self) -> Result<()> {
         if self.ui.switch_map.take().is_none() {

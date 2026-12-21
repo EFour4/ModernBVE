@@ -31,7 +31,7 @@ impl Assets {
                 continue;
             };
             if !service.stops.iter().any(|p| {
-                (p.position.0 - center).abs() <= page_reserve(self.viewing.metres())
+                (p.position.0 - center).abs() <= travel_margin(self.viewing.metres())
                     && route.stations.iter().flat_map(|s| &s.stops).any(|s| {
                         (s.position.0 - p.position.0).abs() <= route.settings.config.interval.0
                     })

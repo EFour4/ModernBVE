@@ -196,7 +196,7 @@ fn matrix() -> anyhow::Result<()> {
             (matches!(i,3..=5|7..), i >= 7, i >= 9, i == 10)
         );
         assert_eq!(h.workers(), (h.logical / 3).clamp(1, 8));
-        assert!(h.pool() <= h.dedicated * 45 / 100);
+        assert!(h.pool() <= h.dedicated * 52 / 100);
         let mut c = Config::parse(
             "[quality]\nGraphics Mode = Ray Traced\nRay Tracing = Path\nVRAM Budget = 24576\nupscaler = dlss4\nframeGeneration = dlss\nmultiplier = 4\nrayReconstruction = true",
         );

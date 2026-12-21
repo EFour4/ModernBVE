@@ -47,11 +47,15 @@ impl PageCoverage {
 
     pub fn time_factor(&self, position: f64, speed: f64, requested: f64) -> f64 {
         let distance = position - self.center;
-        if requested <= 1. || distance * speed <= 0. || distance.abs() < stride_margin(self.viewing)
-        {
+        let margin = stride_margin(self.viewing);
+        let hold = self.hold_distance();
+        // Keep full acceleration across the first half of the reserve zone so
+        // 5x travel does not blink or slam to 1x right at the midpoint swap.
+        let throttle = margin + 0.5 * (hold - margin);
+        if requested <= 1. || distance * speed <= 0. || distance.abs() < throttle {
             return requested;
         }
-        if distance.abs() >= self.hold_distance() {
+        if distance.abs() >= hold {
             return 0.;
         }
         1.
@@ -709,7 +713,15 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             // Vulkan submits individual builds. Keep those submissions bounded.
             32
         } else {
-            PagePace::dx12_batch(queued.keys.len(), frames_left).min(stream.pace.build_limit())
+            let needed = PagePace::dx12_batch(queued.keys.len(), frames_left);
+            // Respect the per-frame GPU build budget during calm 1x travel,
+            // but let urgent 5x or approaching-midpoint pages ramp up to MAX_BATCH
+            // instead of stalling at 32 BLAS/frame for 20+ seconds.
+            if frames_left <= 120 {
+                needed
+            } else {
+                needed.min(stream.pace.build_limit())
+            }
         };
         if !blocking && !self.device.uploads_ready()? {
             return Ok(());
@@ -1063,5 +1075,11 @@ mod tests {
         assert!(!page.leaving(1450., 20.));
         assert!(page.leaving(1451., 20.));
         assert!(!page.leaving(1451., -20.));
+        // 5x stays full speed across the stride_margin swap boundary and only
+        // steps down in the final half of the reserve zone before hold_distance.
+        assert_eq!(page.time_factor(1250., 20., 5.), 5.);
+        assert_eq!(page.time_factor(1349., 20., 5.), 5.);
+        assert_eq!(page.time_factor(1350., 20., 5.), 1.);
+        assert_eq!(page.time_factor(1450., 20., 5.), 0.);
     }
 }

@@ -251,6 +251,21 @@ fn resident_camera(requested: Camera, single_view: Option<bool>) -> Camera {
     }
 }
 
+/// Route.CsvRw/Namespaces/NonTrack/Route.cs:196-218 resolves Route.LoadingScreen
+/// relative to the route file's directory, including parent-directory paths.
+fn resolve_loading_screen(
+    route_path: Option<&std::path::Path>,
+    loading_screen: &str,
+) -> Option<std::path::PathBuf> {
+    let name = loading_screen.trim();
+    if name.is_empty() {
+        return None;
+    }
+    let folder = route_path?.parent()?;
+    let resolved = openbve_formats::vfs::combine_file(folder, name).ok()?;
+    resolved.0.is_file().then_some(resolved.0)
+}
+
 pub mod inspect;
 pub trait Display {
     fn state(&self) -> serde_json::Value;
@@ -472,11 +487,19 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             .resolve(window.scale_factor())
             .fit(extent, [480, 270]);
         let [w, h] = ui.scale.extent(extent);
-        // LibRender2/Loading/Loading.cs 94-184. Fit the backdrop, place the
-        // program logo at the golden section and reserve a 24 px side margin.
+        // LibRender2/Loading/Loading.cs 94-184. Fit the backdrop, hide the
+        // default program logo when the route supplies a custom loading image,
+        // and reserve a 24 px side margin for the progress bar.
         ui.rect([0, 0, w, h], 0);
+        let custom_backdrop = resolve_loading_screen(
+            self.sources.route.as_deref(),
+            &self.route.settings.loading_screen,
+        )
+        .and_then(|path| ui.bitmap(&path));
+        let has_custom = custom_backdrop.is_some();
         let art = crate::ui::asset().join("In-game");
-        if let Some(s) = ui.bitmap(&art.join("loadingbkg_0.png")) {
+        let backdrop = custom_backdrop.or_else(|| ui.bitmap(&art.join("loadingbkg_0.png")));
+        if let Some(s) = backdrop {
             let ratio = (w as f32 / s.width as f32).min(h as f32 / s.height as f32);
             let width = (s.width as f32 * ratio) as i32;
             ui.sprite(
@@ -485,18 +508,20 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 u32::MAX,
             );
         }
-        let logo = if w >= 2048 {
-            512
-        } else if w >= 1024 {
-            256
-        } else {
-            128
-        };
-        ui.brand(
-            (w - logo) / 2,
-            (f64::from(h) * 0.381966) as i32 - logo / 2,
-            logo,
-        );
+        if !has_custom {
+            let logo = if w >= 2048 {
+                512
+            } else if w >= 1024 {
+                256
+            } else {
+                128
+            };
+            ui.brand(
+                (w - logo) / 2,
+                (f64::from(h) * 0.381966) as i32 - logo / 2,
+                logo,
+            );
+        }
         let blank = (h - h / 2) / 3;
         let top = h - blank;
         ui.rect([23, top - 1, w - 46, 22], 0xffffff);
@@ -1121,6 +1146,35 @@ mod tests {
         assert!(a.orientation.direction.x.abs() > 1e-6);
         assert!(a.orientation.direction.y.abs() > 1e-6);
         assert!(a.orientation.side.y.abs() > 1e-6);
+        Ok(())
+    }
+
+    #[test]
+    fn custom_route_loading_screen_resolves_relative_and_parent_paths() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let route_dir = dir.path().join("Railway/Route");
+        let sibling_dir = dir.path().join("Railway/Object");
+        std::fs::create_dir_all(&route_dir)?;
+        std::fs::create_dir_all(&sibling_dir)?;
+        let route_file = route_dir.join("test.csv");
+        let local = route_dir.join("TML2025L1.png");
+        let sibling = sibling_dir.join("custom_bg.png");
+        std::fs::write(&route_file, "")?;
+        std::fs::write(&local, b"png")?;
+        std::fs::write(&sibling, b"png")?;
+        assert_eq!(resolve_loading_screen(Some(&route_file), ""), None);
+        assert_eq!(
+            resolve_loading_screen(Some(&route_file), "missing.png"),
+            None
+        );
+        assert_eq!(
+            resolve_loading_screen(Some(&route_file), "tml2025l1.png"),
+            Some(local)
+        );
+        assert_eq!(
+            resolve_loading_screen(Some(&route_file), r"..\Object\custom_bg.png"),
+            Some(sibling)
+        );
         Ok(())
     }
 }

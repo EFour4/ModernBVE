@@ -30,6 +30,10 @@ pub fn page_reserve(viewing: f64) -> f64 {
     PAGE_MARGIN + viewing * 0.5
 }
 
+pub fn travel_margin(viewing: f64) -> f64 {
+    PAGE_MARGIN.max(viewing * 0.375)
+}
+
 /// Track distance in metres. Options.cs defaults to 600 and enforces at
 /// least 200. Bound the streamed page to the launcher's largest preset.
 #[derive(Clone, Copy, Debug)]
@@ -99,6 +103,32 @@ struct Model {
 /// buildings or animated trains cannot crowd out the player's own exterior.
 /// 1 Mpx covers PIDS screens (e.g. 1264x711), clocks and signal aspects.
 const MAX_PINNED_DISPLAY_TEXELS: u64 = 1_048_576;
+/// Keep ultra-wide train strips (e.g. 16296x466) in detail rather than focus
+/// so their padded array layers do not displace trackside buildings.
+const MAX_FOCUS_TEXELS: u64 = 4_194_304;
+
+/// Collect every station in the page's travel corridor (plus one station
+/// before and after) so dynamic route maps (DRM) stay full-res across page
+/// handovers without pulling in stations kilometres away on long sight lines.
+fn active_station_names(route: &Route, center: f64, travel: f64) -> Vec<String> {
+    if route.stations.is_empty() {
+        return Vec::new();
+    }
+    let lo = route
+        .stations
+        .partition_point(|s| s.position.0 < center - travel)
+        .saturating_sub(1);
+    let hi = (route
+        .stations
+        .partition_point(|s| s.position.0 <= center + travel)
+        + 1)
+    .min(route.stations.len());
+    route.stations[lo..hi]
+        .iter()
+        .map(|s| s.name.trim().to_lowercase())
+        .filter(|s| s.chars().count() >= 2)
+        .collect()
+}
 
 fn is_destination_bank(model: &Model) -> bool {
     use openbve_formats::script::{Instruction, Variable};
@@ -757,7 +787,10 @@ impl Assets {
                     for part in model.states.iter().flatten() {
                         let m = part.material;
                         for id in [m.day, m.night, m.texture_override].into_iter().flatten() {
-                            if let Some(flag) = focus.get_mut(id.0) {
+                            let within_cap = self.textures.images.get(id.0).is_some_and(|im| {
+                                u64::from(im.width) * u64::from(im.height) <= MAX_FOCUS_TEXELS
+                            });
+                            if within_cap && let Some(flag) = focus.get_mut(id.0) {
                                 *flag = true;
                             }
                         }
@@ -765,15 +798,8 @@ impl Assets {
                 }
             }
         }
-        let next = route.stations.partition_point(|s| s.position.0 <= center);
-        let stations: Vec<_> = route
-            .stations
-            .iter()
-            .skip(next.saturating_sub(1))
-            .take(2)
-            .map(|s| s.name.trim().to_lowercase())
-            .filter(|s| s.chars().count() >= 2)
-            .collect();
+        let travel = travel_margin(self.viewing.metres());
+        let stations = active_station_names(route, center, travel);
         for (key, id) in &self.textures.ids {
             let Some(id) = id else { continue };
             let Some(flag) = focus.get_mut(id.0) else {
@@ -817,20 +843,21 @@ impl Assets {
                 }
             }
         };
-        // Preserve close geometry at the page centre and at each stop
-        // reachable before the next normal handover, even on long pages.
-        let radius = page_reserve(self.viewing.metres());
+        // Preserve close geometry along the active page's travel corridor and
+        // at each stop reachable before the next normal handover.
+        let travel = travel_margin(self.viewing.metres());
         let stops: Vec<_> = route
             .stations
             .iter()
             .filter_map(|s| {
                 let z = s.position.0;
-                ((z - center).abs() <= radius + PAGE_MARGIN).then_some(z)
+                ((z - center).abs() <= travel + PAGE_MARGIN).then_some(z)
             })
             .collect();
         for ((_, _, path), [lo, hi]) in self.scenery.iter().zip(&self.spans) {
-            let near = |z: f64| (lo - z).max(z - hi) <= PAGE_MARGIN;
-            if (near(center) || stops.iter().copied().any(near))
+            let near_center = (lo - center).max(center - hi) <= travel;
+            let near_stop = |z: f64| (lo - z).max(z - hi) <= PAGE_MARGIN;
+            if (near_center || stops.iter().copied().any(near_stop))
                 && let Some(models) = self.models.get(path)
             {
                 for m in models {
@@ -846,15 +873,7 @@ impl Assets {
             }
         }
         self.mark_traffic(route, center, &mut mark);
-        let next = route.stations.partition_point(|s| s.position.0 <= center);
-        let stations: Vec<_> = route
-            .stations
-            .iter()
-            .skip(next.saturating_sub(1))
-            .take(2)
-            .map(|s| s.name.trim().to_lowercase())
-            .filter(|s| s.chars().count() >= 2)
-            .collect();
+        let stations = active_station_names(route, center, travel);
         for (key, id) in &self.textures.ids {
             let Some(id) = id else { continue };
             let Some(flag) = detail.get_mut(id.0) else {
@@ -2165,6 +2184,36 @@ With Track
         assert!(!pinned.contains(&id_of("lrt_body.png")?));
         assert!(!pinned.contains(&id_of("psd_door.png")?));
         assert!(!pinned.contains(&id_of("huge_scroll.png")?));
+        Ok(())
+    }
+
+    #[test]
+    fn active_station_window_keeps_drm_sharp_across_long_viewing_pages() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("route.csv");
+        let route = openbve_formats::route::parse_route(
+            &path,
+            "With Track\n\
+             47675,.Sta CKT\n\
+             48650,.Sta STW\n\
+             49750,.Sta CIO\n\
+             50500,.Sta SHM\n\
+             53451,.Sta TSH\n\
+             54000,.Pitch 0",
+            1,
+        )?;
+        // At viewing=2000m (travel_margin=750m), a page centered at 50504.9 m
+        // activates right as the train stops at CIO (49750 m). CIO must stay
+        // in the active DRM station window alongside SHM and TSH.
+        let travel = travel_margin(2000.);
+        let at_cio_handover = active_station_names(&route, 50504.9, travel);
+        assert!(at_cio_handover.contains(&"cio".to_owned()));
+        assert!(at_cio_handover.contains(&"shm".to_owned()));
+        assert!(at_cio_handover.contains(&"tsh".to_owned()));
+        // Approaching CIO from STW on page 48629.9 m must already keep CIO sharp.
+        let before_cio = active_station_names(&route, 48629.9, travel);
+        assert!(before_cio.contains(&"stw".to_owned()));
+        assert!(before_cio.contains(&"cio".to_owned()));
         Ok(())
     }
 }

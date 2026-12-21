@@ -776,16 +776,55 @@ fn prepare_ranked(
         });
         jobs[group].push(image);
     }
-    // A large scene can contain billions of expanded texels. Assign each
-    // size bucket its own worker with disjoint output, preserving stable
-    // addresses and avoiding an extra copy of any mip chain.
-    std::thread::scope(|scope| -> Result<()> {
-        let mut workers = Vec::new();
-        let count = openbve_rhi::hardware::workers();
-        let mut batches: Vec<Vec<_>> = (0..count).map(|_| Vec::new()).collect();
-        for (i, pair) in arrays.iter_mut().zip(jobs).enumerate() {
-            batches[i % count].push(pair);
+    // A large scene can contain billions of expanded texels, often concentrated
+    // in one or two large arrays. Pre-size each array and distribute individual
+    // layers across all workers (largest first) with disjoint output slices so
+    // no single big array bottlenecks mip preparation on one core.
+    let mut tasks: Vec<(u32, u32, RawImageRgba8, &mut [u8])> = Vec::with_capacity(metadata.len());
+    for (array, job) in arrays.iter_mut().zip(jobs) {
+        if job.is_empty() {
+            continue;
         }
+        let layer_bytes: usize = (0..array.mip_levels)
+            .map(|level| {
+                ((array.width >> level).max(1) as usize)
+                    * ((array.height >> level).max(1) as usize)
+                    * 4
+            })
+            .sum();
+        let total = layer_bytes
+            .checked_mul(job.len())
+            .ok_or(Invalid("texture array allocation"))?;
+        array.rgba.clear();
+        array.rgba.resize(total, 0);
+        let (width, height) = (array.width, array.height);
+        for (image, dst) in job
+            .into_iter()
+            .zip(array.rgba.chunks_exact_mut(layer_bytes))
+        {
+            tasks.push((width, height, image, dst));
+        }
+    }
+    tasks.sort_unstable_by(|a, b| {
+        b.3.len()
+            .max(b.2.rgba.len())
+            .cmp(&a.3.len().max(a.2.rgba.len()))
+    });
+    std::thread::scope(|scope| -> Result<()> {
+        let count = openbve_rhi::hardware::workers().max(1);
+        let mut batches: Vec<Vec<_>> = (0..count).map(|_| Vec::new()).collect();
+        let mut loads = vec![0u64; count];
+        for task in tasks {
+            let weight = task.3.len().max(task.2.rgba.len()) as u64;
+            let bin = loads
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, load)| **load)
+                .map_or(0, |(i, _)| i);
+            loads[bin] = loads[bin].saturating_add(weight);
+            batches[bin].push(task);
+        }
+        let mut workers = Vec::new();
         for batch in batches.into_iter().filter(|b| !b.is_empty()) {
             workers.push(
                 std::thread::Builder::new()
@@ -794,7 +833,7 @@ fn prepare_ranked(
                         openbve_rhi::hardware::background();
                         batch
                             .into_iter()
-                            .try_for_each(|(array, job)| fill_array(array, job))
+                            .try_for_each(|(w, h, image, dst)| fill_layer(w, h, image, dst))
                     })
                     .map_err(|_| Invalid("starting texture worker"))?,
             );
@@ -841,22 +880,29 @@ fn reflection_tile(image: &RawImageRgba8, output: &mut Vec<u32>) {
         }
     }
 }
-fn fill_array(array: &mut TextureArray, job: Vec<RawImageRgba8>) -> Result<()> {
-    for image in job {
-        let class = image.transparency;
-        for mut level in resident_levels(image, array.width, array.height)? {
-            if class != TransparencyClass::Opaque {
-                // The filtered levels are now private to this worker. Scale
-                // contiguous pixels in place, then append the whole level.
-                for [r, g, b, a] in level.rgba.as_chunks_mut::<4>().0 {
-                    let premultiply = |v| ((u16::from(v) * u16::from(*a) + 127) / 255) as u8;
-                    *r = premultiply(*r);
-                    *g = premultiply(*g);
-                    *b = premultiply(*b);
-                }
+fn fill_layer(width: u32, height: u32, image: RawImageRgba8, dst: &mut [u8]) -> Result<()> {
+    let class = image.transparency;
+    let mut offset = 0usize;
+    for mut level in resident_levels(image, width, height)? {
+        if class != TransparencyClass::Opaque {
+            // The filtered levels are now private to this worker. Scale
+            // contiguous pixels in place, then copy into the reserved layer slice.
+            for [r, g, b, a] in level.rgba.as_chunks_mut::<4>().0 {
+                let premultiply = |v| ((u16::from(v) * u16::from(*a) + 127) / 255) as u8;
+                *r = premultiply(*r);
+                *g = premultiply(*g);
+                *b = premultiply(*b);
             }
-            array.rgba.extend_from_slice(&level.rgba);
         }
+        let end = offset + level.rgba.len();
+        let slice = dst
+            .get_mut(offset..end)
+            .ok_or(Invalid("texture array layer overflow"))?;
+        slice.copy_from_slice(&level.rgba);
+        offset = end;
+    }
+    if offset != dst.len() {
+        return Err(Invalid("incomplete texture array layer"));
     }
     Ok(())
 }
