@@ -100,6 +100,12 @@ Trains;Trains;列車;車両
 Objects;Objects;物件;オブジェクト
 Sounds;Sounds;聲音;音声
 defaultSignals;Default Signals;預設信號機;標準信号機
+routeHeading;Compass / Sun;出發方位與日照;出発方位と太陽
+useRouteLight;Use Route Light;路線原版光向;路線既定の光向
+regionHK;Hong Kong;香港;香港
+regionTYO;Tokyo;東京;東京
+regionTPE;Taipei;台北;台北
+regionLON;London;倫敦;ロンドン
 reverseConsist;Reverse Consist;反轉列車編組;編成を反転
 preset0;Low;省電相容;低負荷
 preset1;Medium;平衡流暢;標準

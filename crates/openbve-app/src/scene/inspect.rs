@@ -11,6 +11,16 @@ pub struct Settings {
     pub mode: &'static str,
     pub render: Diagnostics,
     pub bc7: bool,
+    pub look: openbve_render::lighting::LookStyle,
+    pub sky: openbve_render::lighting::SkyMode,
+    pub sun_date: openbve_math::SeasonPreset,
+    pub heading: Option<f64>,
+    pub tunnel_sky_cut: bool,
+    pub auto_exposure: bool,
+    pub far_fade: bool,
+    pub weather: openbve_render::lighting::WeatherStage,
+    pub headlight_on: bool,
+    pub headlight_high_beam: bool,
 }
 pub fn aov(value: &str) -> Result<Aov> {
     Ok(match value {
@@ -30,7 +40,12 @@ impl Settings {
         json!({"light.mode":self.mode,"light.capsule_fit":s.capsule_fit,"light.legacy_glow_fix":s.legacy_glow_fix,
             "r.anisotropy":if s.anisotropy==0{s.native_anisotropy}else{s.anisotropy},
             "r.mip_bias":s.mip_bias,"r.taa":!s.disable_taa,"r.force_mip0":s.force_mip0,"r.scenery_bc7":self.bc7,
-            "debug.aov":format!("{:?}",s.aov).to_ascii_lowercase()})
+            "debug.aov":format!("{:?}",s.aov).to_ascii_lowercase(),
+            "env.look":self.look.as_str(),"env.sky":self.sky.as_str(),"env.sun_date":self.sun_date.token(),
+            "env.heading":self.heading,"env.tunnel_sky_cut":self.tunnel_sky_cut,
+            "env.auto_exposure":self.auto_exposure,"env.far_fade":self.far_fade,
+            "env.weather":self.weather.as_str(),
+            "env.headlight":if !self.headlight_on{"off"}else if self.headlight_high_beam{"high"}else{"low"}})
     }
     pub fn change(mut self, name: &str, value: &str) -> Result<Self> {
         let on = || match value {
@@ -69,6 +84,49 @@ impl Settings {
             "r.force_mip0" => self.render.force_mip0 = on()?,
             "r.scenery_bc7" => self.bc7 = on()?,
             "debug.aov" => self.render.aov = aov(value)?,
+            "env.look" => {
+                self.look = openbve_render::lighting::LookStyle::parse(value)
+                    .context("expected bve or photorealistic")?;
+            }
+            "env.sky" => {
+                self.sky = openbve_render::lighting::SkyMode::parse(value)
+                    .context("expected route or physical")?;
+            }
+            "env.sun_date" => {
+                self.sun_date = openbve_math::SeasonPreset::parse(value)
+                    .context("expected current, spring, summer, autumn, winter, or YYYY-MM-DD")?;
+            }
+            "env.heading" => {
+                if value.eq_ignore_ascii_case("route") || value.eq_ignore_ascii_case("auto") {
+                    self.heading = None;
+                } else {
+                    let deg = value
+                        .parse::<f64>()
+                        .context("expected heading degrees or route")?;
+                    ensure!(deg.is_finite(), "heading must be finite");
+                    self.heading = Some(openbve_math::normalize_heading_deg(deg));
+                }
+            }
+            "env.tunnel_sky_cut" => self.tunnel_sky_cut = on()?,
+            "env.auto_exposure" => self.auto_exposure = on()?,
+            "env.far_fade" => self.far_fade = on()?,
+            "env.weather" => {
+                self.weather = openbve_render::lighting::WeatherStage::parse(value).context(
+                    "expected route, clear, sunny, partly_cloudy, cloudy, light_rain, rain, or heavy_rain",
+                )?;
+            }
+            "env.headlight" => match value.trim().to_ascii_lowercase().as_str() {
+                "off" => self.headlight_on = false,
+                "low" => {
+                    self.headlight_on = true;
+                    self.headlight_high_beam = false;
+                }
+                "high" => {
+                    self.headlight_on = true;
+                    self.headlight_high_beam = true;
+                }
+                _ => bail!("expected off, low, or high"),
+            },
             _ => bail!("unknown command, type help"),
         }
         Ok(self)
@@ -182,6 +240,28 @@ impl Inspector {
                     ..Default::default()
                 },
                 bc7: false,
+                look: cfg
+                    .get("environment", "look")
+                    .and_then(openbve_render::lighting::LookStyle::parse)
+                    .unwrap_or_default(),
+                sky: cfg
+                    .get("environment", "sky")
+                    .and_then(openbve_render::lighting::SkyMode::parse)
+                    .unwrap_or_default(),
+                sun_date: cfg
+                    .get("environment", "sunDate")
+                    .and_then(openbve_math::SeasonPreset::parse)
+                    .unwrap_or_default(),
+                heading: None,
+                tunnel_sky_cut: cfg.get("environment", "tunnelSkyCut") != Some("false"),
+                auto_exposure: cfg.get("environment", "autoExposure") != Some("false"),
+                far_fade: cfg.get("environment", "farFade") != Some("false"),
+                weather: cfg
+                    .get("environment", "weather")
+                    .and_then(openbve_render::lighting::WeatherStage::parse)
+                    .unwrap_or_default(),
+                headlight_on: true,
+                headlight_high_beam: false,
             },
             blur_strength: match get("motionBlur") {
                 "Low" => 0.0025,

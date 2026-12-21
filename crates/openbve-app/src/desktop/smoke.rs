@@ -130,6 +130,7 @@ fn exercise_mode<D: AccelerationDevice + PresentDevice>(
         last_camera: None,
         previous: Vec::new(),
         cab_draws: Vec::new(),
+        env_state: Default::default(),
     };
     let mut engine = Engine::new(
         &route,

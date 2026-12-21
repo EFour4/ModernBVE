@@ -930,6 +930,39 @@ impl Form {
                     self.options.set_signals(path, pack)?;
                 }
             }
+            Some(Hit::RouteHeading) => {
+                if let Some(path) = self.panes[0].selected.as_deref() {
+                    let mut entry = self.route_env.get_or_default(path);
+                    if n == 0 {
+                        entry.use_route_light = true;
+                    } else if let Some(&deg) =
+                        [0.0, 45.0, 90.0, 135.0, 180.0, 225.0, 270.0, 315.0].get(n - 1)
+                    {
+                        entry.use_route_light = false;
+                        entry.heading_deg = deg;
+                    }
+                    self.route_env.set(path, entry);
+                    let _ = self.route_env.save_default();
+                }
+            }
+            Some(Hit::RouteRegion) => {
+                if let Some(path) = self.panes[0].selected.as_deref() {
+                    let presets = [
+                        openbve_math::RegionPreset::HongKong,
+                        openbve_math::RegionPreset::Tokyo,
+                        openbve_math::RegionPreset::Taipei,
+                        openbve_math::RegionPreset::London,
+                    ];
+                    if let Some(&preset) = presets.get(n) {
+                        let (lat, lon, _) = preset.coords();
+                        let mut entry = self.route_env.get_or_default(path);
+                        entry.latitude = lat;
+                        entry.longitude = lon;
+                        self.route_env.set(path, entry);
+                        let _ = self.route_env.save_default();
+                    }
+                }
+            }
             Some(Hit::History(i)) => {
                 if let Some(path) = self.panes[i].folders().get(n) {
                     self.navigate(i, path.clone(), true);

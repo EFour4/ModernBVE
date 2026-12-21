@@ -55,7 +55,8 @@ fn irradiance(i:u32)->vec3f {
     }
     if frame(48)==6u {data[frame(56)+i]=pack4x8unorm(vec4f(sqrt(max(indirect,vec3f(0.))),1.));}
     if modern() {
-        let ambient=sky_light()*(0.40+0.58*ao);
+        let ao_mix=select(0.40+0.58*ao,0.16+0.84*ao,photorealistic());
+        let ambient=sky_light()*ao_mix;
         return sqrt(ambient*ambient+direct_color()*direct_color()*direct+indirect*1.25);
     }
     return diffuse_light(ao,direct,indirect);
@@ -79,6 +80,10 @@ fn specular(i:u32)->vec3f {
 
 fn shade_surface(i:u32,base:vec3f,irr:vec3f)->vec3f {
     if finish(i)==7u {return base*authored(i);}
+    if finish(i)==8u && physical_sky_enabled() {
+        let xy=vec2u(i%data[1],i/data[1]);
+        return physical_sky_color(view_ray(xy),true);
+    }
     if !modern() || !valid(i) { return irr*base+specular(i); }
     let r=light(17)+6*i;
     let vis=0.5*(select(0.,1.,data[r]==MISS)+select(0.,1.,data[r+1]==MISS));
@@ -95,7 +100,8 @@ fn noisy(@builtin(global_invocation_id) id:vec3u) {
     let dst=light(18)+4*i;
     let base=albedo(i);
     let lit=shade_surface(i,base.rgb,irradiance(i))+unpack4x8unorm(data[light(19)+i]).rgb;
-    var c=select(vec3f(148.,197.,237.)/255.,route_fog(i,vec4f(lit,base.a)).rgb,base.a>0.);
+    let empty_sky=select(vec3f(148.,197.,237.)/255.,physical_sky_color(view_ray(id.xy),true),physical_sky_enabled());
+    var c=select(empty_sky,route_fog(i,vec4f(lit,base.a)).rgb,base.a>0.);
     if frame(57)!=0u {c=unpack4x8unorm(data[frame(56)+i]).rgb;}
     if frame(67)!=0u {data[frame(4)+i]=pack4x8unorm(vec4f(c,base.a));}
     let linear=select(pow((c+0.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(0.04045));
@@ -224,6 +230,10 @@ fn wavelet_two(@builtin(global_invocation_id) id:vec3u){
     if id.x>=data[1] || id.y>=data[2] {return;}
     let i=id.x+data[1]*id.y;
     let base=albedo(i);
+    if data[frame(6)+i]==0u && physical_sky_enabled() {
+        data[frame(4)+i]=pack4x8unorm(vec4f(physical_sky_color(view_ray(id.xy),true),1.));
+        return;
+    }
     let lit=shade_surface(i,base.rgb,wavelet(id.xy,i,2));
     // No later pass needs the albedo. Keep the original quantization
     // boundary for the final additive emission composite.

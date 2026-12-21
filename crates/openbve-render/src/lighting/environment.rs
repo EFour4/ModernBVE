@@ -21,6 +21,11 @@ pub struct Environment {
     pub seconds: f64,
 }
 
+pub(super) struct PackDraws<'a> {
+    pub(super) draws: &'a [Draw<'a>],
+    pub(super) dissolve: &'a [u8],
+}
+
 impl Environment {
     pub(super) fn adapt(&self, last: Option<&Self>, exposure: f32) -> f32 {
         // Adapt to authored Track.Brightness transitions in simulation time.
@@ -40,10 +45,12 @@ impl Environment {
         h: &mut [u32],
         words: &mut u32,
         data: &mut Vec<u32>,
-        draws: &[Draw<'_>],
+        scene: PackDraws<'_>,
         camera: Camera,
         exposure: f32,
     ) -> Result<Vec<LocalLight>> {
+        let draws = scene.draws;
+        let draw_dissolve = scene.dissolve;
         let origin = FloatingOrigin::new(camera.eye.position);
         h[23] = 2;
         h[24] = allocate(words, draws.len().max(1) as u32)?;
@@ -75,13 +82,20 @@ impl Environment {
         let mut seen = std::collections::HashSet::new();
         for (i, d) in draws.iter().enumerate() {
             let mut kind = d.material.map_or(Finish::Matte, |m| m.finish);
+            let is_sky = self.background.contains(&i);
             if i >= self.cab_start
-                || self.background.contains(&i)
+                || is_sky
                 || d.material.is_some_and(|m| m.texture_override.is_some())
             {
                 kind = Finish::Protected;
             }
-            data.push(kind as u32);
+            let code = if is_sky { 8u32 } else { kind as u32 };
+            let dissolve = if i < self.cab_start && !is_sky {
+                u32::from(draw_dissolve.get(i).copied().unwrap_or(0))
+            } else {
+                0
+            };
+            data.push(code | (dissolve << 8));
             if kind != Finish::Fixture {
                 continue;
             }

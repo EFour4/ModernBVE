@@ -180,7 +180,11 @@ fn fallback(@builtin(global_invocation_id) id:vec3u){
         data[light(0)+pixel]=pack4x8unorm(base);
         return;
     }
-    if finish(pixel)==7u || (modern() && finish(pixel)==1u) {
+    if finish(pixel)==7u || (modern() && (finish(pixel)==1u || finish(pixel)==8u)) {
+        if finish(pixel)==8u && physical_sky_enabled() {
+            data[light(0)+pixel]=pack4x8unorm(vec4f(physical_sky_color(view_ray(id.xy),true),1.));
+            return;
+        }
         data[light(0)+pixel]=pack4x8unorm(vec4f(base.rgb*authored(pixel),base.a));
         return;
     }
@@ -200,7 +204,8 @@ fn fallback(@builtin(global_invocation_id) id:vec3u){
     let specular=ssr(pixel,p,v,n,roughness(pixel));
     var lit=diffuse+specular;
     if modern() {
-        let fill=sky_light()*(0.45+0.47*ao)+irradiance(p);
+        let ao_mix=select(0.45+0.47*ao,0.18+0.82*ao,photorealistic());
+        let fill=sky_light()*ao_mix+irradiance(p);
         let energy=fill*fill+direct_color()*direct_color()*direct;
         lit=modern_surface(pixel,base.rgb,sqrt(energy),specular,visibility);
     }

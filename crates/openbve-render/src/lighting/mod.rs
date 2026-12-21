@@ -1,7 +1,9 @@
 //! Hybrid lighting between the coverage resolve and TAA. Both paths
 //! consume the same camera-relative surface, motion and material buffers.
+mod atmosphere;
 mod environment;
 mod fallback;
+pub use atmosphere::{Atmosphere, LookStyle, SkyMode, WeatherParams, WeatherStage};
 pub use environment::Environment;
 mod scene;
 pub use scene::{BlasKey, PageUpload, RayVolume, RoutePage};
@@ -92,6 +94,8 @@ pub struct LitRenderer<D: AccelerationDevice> {
     path_tracing: bool,
     classic: bool,
     environment: Option<Environment>,
+    atmosphere: Atmosphere,
+    draw_dissolve: Vec<u8>,
     exposure: f32,
     light_distance: f32,
     fog: Option<openbve_formats::route::Fog>,
@@ -99,6 +103,8 @@ pub struct LitRenderer<D: AccelerationDevice> {
     base: Renderer<D>,
     passes: Passes<D::Pipeline>,
     composite: D::Pipeline,
+    exposure_hist: D::Pipeline,
+    exposure_adapt: D::Pipeline,
     pool: scene::Pool<D::Blas>,
     resolution: u32,
     route_light: Option<[u32; 2]>,
@@ -106,6 +112,7 @@ pub struct LitRenderer<D: AccelerationDevice> {
 
 pub use environment::LocalLight;
 const COMMON: &str = include_str!("common.wgsl");
+const EXPOSURE: &str = include_str!("exposure.wgsl");
 
 impl<D: AccelerationDevice> LitRenderer<D> {
     pub fn new(device: &D, mode: RtMode) -> Result<Self> {
@@ -139,12 +146,16 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             rr: false,
             classic: false,
             environment: None,
+            atmosphere: Atmosphere::default(),
+            draw_dissolve: Vec::new(),
             exposure: 1.,
             light_distance: 400.,
             fog: None,
             passes,
             base: Renderer::new(device)?,
             composite: compile(COMMON, "composite")?,
+            exposure_hist: compile(EXPOSURE, "exposure_hist")?,
+            exposure_adapt: compile(EXPOSURE, "exposure_adapt")?,
             pool: scene::Pool::new(),
             resolution: 512,
             route_light: None,
@@ -209,6 +220,12 @@ impl<D: AccelerationDevice> LitRenderer<D> {
     pub fn set_environment(&mut self, next: Environment) {
         self.exposure = next.adapt(self.environment.as_ref(), self.exposure);
         self.environment = Some(next);
+    }
+    pub fn set_atmosphere(&mut self, atmosphere: Atmosphere) {
+        self.atmosphere = atmosphere;
+    }
+    pub fn set_draw_dissolve(&mut self, dissolve: Vec<u8>) {
+        self.draw_dissolve = dissolve;
     }
     pub fn set_ray_reconstruction(&mut self, enabled: bool) -> Result<()> {
         if enabled && self.path() != LightingPath::Inline {
@@ -367,6 +384,8 @@ impl<D: AccelerationDevice> LitRenderer<D> {
         let plan = LightingPlan {
             classic: self.classic,
             environment: self.environment.as_ref(),
+            atmosphere: self.atmosphere,
+            draw_dissolve: &self.draw_dissolve,
             exposure: self.exposure,
             light_distance: self.light_distance,
             fog: self.fog,
@@ -377,6 +396,8 @@ impl<D: AccelerationDevice> LitRenderer<D> {
             path_tracing: self.path_tracing,
             passes: &self.passes,
             composite: &self.composite,
+            exposure_hist: &self.exposure_hist,
+            exposure_adapt: &self.exposure_adapt,
             trace: &trace,
             resolution: self.resolution,
             sun,
@@ -409,6 +430,8 @@ pub(crate) struct LightingPlan<'a, D: Device> {
     raw: bool,
     classic: bool,
     pub(crate) environment: Option<&'a Environment>,
+    atmosphere: Atmosphere,
+    draw_dissolve: &'a [u8],
     exposure: f32,
     light_distance: f32,
     fog: Option<openbve_formats::route::Fog>,
@@ -416,6 +439,8 @@ pub(crate) struct LightingPlan<'a, D: Device> {
     path_tracing: bool,
     passes: &'a Passes<D::Pipeline>,
     composite: &'a D::Pipeline,
+    exposure_hist: &'a D::Pipeline,
+    exposure_adapt: &'a D::Pipeline,
     trace: &'a Trace<'a, D::Buffer>,
     resolution: u32,
     sun: Vec3,
@@ -426,13 +451,18 @@ pub(crate) struct LightingPlan<'a, D: Device> {
 }
 
 #[derive(Clone, Copy)]
-pub(crate) struct LightingHistory(u32);
+pub(crate) struct LightingHistory {
+    pub(crate) svgf: Option<u32>,
+    pub(crate) exposure_state: Option<u32>,
+}
 
 pub(crate) struct Packed {
     pub lights: Vec<LocalLight>,
     pub input: usize,
     pub history: Option<LightingHistory>,
     pub copy: Option<(u32, u32, u32)>,
+    pub exposure_copy: Option<(u32, u32, u32)>,
+    pub exposure_state: Option<u32>,
 }
 
 impl<D: Device> LightingPlan<'_, D> {
@@ -447,7 +477,7 @@ impl<D: Device> LightingPlan<'_, D> {
     ) -> Result<Packed> {
         let n = data[1] * data[2];
         let input = data.len();
-        let mut header = [0u32; 44];
+        let mut header = [0u32; 72];
         if let Some(fog) = self.fog
             && let Some((start, end)) = fog.range
             && (end as f32) > start as f32
@@ -457,13 +487,22 @@ impl<D: Device> LightingPlan<'_, D> {
             header[41] = (end as f32).to_bits();
             header[42] = u32::from_le_bytes([r, g, b, 255]);
         }
+        header[11] = phase;
         header[39] = self.light_distance.to_bits();
-        // NewRenderer.cs:327-336 uses the light directly in view space
-        // for the 3D cab. Bring that vector into the G-buffer's basis.
-        let cab_light = camera.eye.orientation.transform_vector(self.sun.as_dvec3());
+        // NewRenderer.cs:327-336 uses camera-locked light for the 3D cab in legacy mode.
+        // When astronomical solar ephemeris is active, keep world-space sun so curved track
+        // sweeps sunlight smoothly across the 3D cab interior too.
+        let cab_light = if !self.classic && self.atmosphere.solar_ephemeris {
+            self.sun.as_dvec3()
+        } else {
+            camera.eye.orientation.transform_vector(self.sun.as_dvec3())
+        };
         header[36..39].copy_from_slice(&cab_light.as_vec3().to_array().map(f32::to_bits));
         if let Some(colors) = self.route_light {
             header[20..22].copy_from_slice(&colors);
+        }
+        if !self.classic {
+            self.atmosphere.pack_header(&mut header, camera);
         }
         data[base + 16] = allocate(words, header.len() as u32)?;
         data.resize(input + header.len(), 0);
@@ -479,14 +518,27 @@ impl<D: Device> LightingPlan<'_, D> {
         if self.classic {
             header[23] = 1;
         } else if let Some(env) = self.environment {
-            lights = env.pack(&mut header, words, data, self.draws, camera, self.exposure)?;
+            lights = env.pack(
+                &mut header,
+                words,
+                data,
+                environment::PackDraws {
+                    draws: self.draws,
+                    dissolve: self.draw_dissolve,
+                },
+                camera,
+                self.exposure,
+            )?;
         }
         let mut packed = Packed {
             lights,
             input,
             history: None,
             copy: None,
+            exposure_copy: None,
+            exposure_state: None,
         };
+        let mut svgf_history = None;
         match self.passes {
             Passes::Raster { .. } => {
                 let cascades = fallback::prepare(camera, self.sun, self.resolution, self.shadows)?;
@@ -534,7 +586,6 @@ impl<D: Device> LightingPlan<'_, D> {
                 data[14] = 0x8000_0004;
                 data[15] = allocate(words, n * 6)?;
                 header[17] = data[15];
-                header[11] = phase;
                 header[22] = u32::from(match data[base + 61] {
                     2 => true,
                     3 => self.path_tracing,
@@ -553,18 +604,36 @@ impl<D: Device> LightingPlan<'_, D> {
                 } else {
                     let history_words = n * 8;
                     header[12] = allocate(words, history_words)?;
-                    if let Some(last) = last {
-                        packed.copy = Some((last.0, header[12], history_words));
+                    if let Some(prev_svgf) = last.and_then(|h| h.svgf) {
+                        packed.copy = Some((prev_svgf, header[12], history_words));
                         header[16] = 1;
                     }
                     header[13] = allocate(words, history_words)?;
-                    packed.history = Some(LightingHistory(header[13]));
+                    svgf_history = Some(header[13]);
                     // The temporal pass consumes previous history before the
                     // wavelet passes need their intermediate RGB storage.
                     header[14] = header[12];
                 }
                 header[15] = u32::from(self.empty);
             }
+        }
+        let mut exposure_state = None;
+        if !self.classic && self.environment.is_some() && self.atmosphere.auto_exposure {
+            let state = allocate(words, 4)?;
+            let hist = allocate(words, 256 * 16)?;
+            header[52] = state;
+            header[53] = hist;
+            if let Some(prev_exp) = last.and_then(|h| h.exposure_state) {
+                packed.exposure_copy = Some((prev_exp, state, 4));
+            }
+            exposure_state = Some(state);
+            packed.exposure_state = Some(state);
+        }
+        if svgf_history.is_some() || exposure_state.is_some() {
+            packed.history = Some(LightingHistory {
+                svgf: svgf_history,
+                exposure_state,
+            });
         }
         header[1] = allocate(words, n * 8)?;
         header[19] = allocate(words, n)?; // emission bypasses diffuse lighting and SVGF
@@ -625,6 +694,10 @@ impl<D: Device> LightingPlan<'_, D> {
                     }
                 }
             }
+        }
+        if !self.classic && self.environment.is_some() && self.atmosphere.auto_exposure {
+            encoder.dispatch(self.exposure_hist, buffer, [16, 16, 1])?;
+            encoder.dispatch(self.exposure_adapt, buffer, [1, 1, 1])?;
         }
         Ok(encoder)
     }

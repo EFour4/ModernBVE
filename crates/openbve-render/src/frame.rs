@@ -243,6 +243,8 @@ pub struct Frame<D: Device> {
     cab_plane: Option<u32>,
     upscale_extent: Option<[u32; 2]>,
     pub(crate) lighting: Option<LightingHistory>,
+    /// Word offset of the 4-word GPU auto-exposure state `[adapted_ev, target_ev, avg_log2, valid]`.
+    pub exposure_state: Option<u32>,
     view: View,
 }
 
@@ -708,8 +710,8 @@ impl<D: Device> Renderer<D> {
         // and lighting data would otherwise repeatedly copy that header.
         let extra = FRAME_WORDS as usize + draws.len() * (5 + MATERIAL_WORDS + 32);
         let light = if lighting.is_some() {
-            // Lighting header, material hints, roughness and initial grid space.
-            103 + 2 * draws.len()
+            // Lighting header (72 words), material hints, roughness and initial grid space.
+            132 + 2 * draws.len()
         } else {
             0
         };
@@ -1088,10 +1090,13 @@ impl<D: Device> Renderer<D> {
                 data[base + 16],
                 (data.len() - l.input) as u32,
             )?;
-            if let Some(last) = history
-                && let Some((src, dst, count)) = l.copy
-            {
-                encoder.copy_words(&last.buffer, src, &buffer, dst, count)?;
+            if let Some(last) = history {
+                if let Some((src, dst, count)) = l.copy {
+                    encoder.copy_words(&last.buffer, src, &buffer, dst, count)?;
+                }
+                if let Some((src, dst, count)) = l.exposure_copy {
+                    encoder.copy_words(&last.buffer, src, &buffer, dst, count)?;
+                }
             }
         }
         for (src, dst, count) in copies {
@@ -1186,6 +1191,7 @@ impl<D: Device> Renderer<D> {
             pick,
             diagnostic_color,
             lighting: lit.as_ref().and_then(|l| l.history),
+            exposure_state: lit.as_ref().and_then(|l| l.exposure_state),
             lights: lit.map(|l| l.lights).unwrap_or_default(),
         }))
     }

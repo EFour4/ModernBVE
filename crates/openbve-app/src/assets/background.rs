@@ -42,9 +42,9 @@ pub(super) fn load(
     vfs: &AssetVfs,
     center: f64,
     viewing: super::ViewingDistance,
-) -> Result<Vec<Part>> {
+) -> Result<(Vec<Part>, bool)> {
     let Some(bg) = active(route, center) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
     // DynamicBackground.cs:28-49. Snapshot the scheduled texture for the
     // page's initial time. XML asset names are already relative to their XML.
@@ -58,18 +58,18 @@ pub(super) fn load(
     let (path, repetitions, aspect) = if let Some(frame) = frame {
         let SkyAsset::Texture(path) = &frame.asset else {
             eprintln!("Skipping object-based background {}", bg.file);
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         };
         (path.clone(), frame.repetitions, false)
     } else {
         if bg.file.is_empty() {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), false));
         }
         let path = match vfs.file(Path::new("."), &bg.file) {
             Ok(path) => path,
             Err(error) => {
                 eprintln!("Skipping background {}: {error}", bg.file);
-                return Ok(Vec::new());
+                return Ok((Vec::new(), false));
             }
         };
         (
@@ -80,7 +80,7 @@ pub(super) fn load(
     };
     if !repetitions.is_finite() || repetitions == 0. {
         eprintln!("Invalid background repetition count for {path}");
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     }
     // Backgrounds/Background.cs:111-165 uses RepeatClamp and a white tint.
     let material = Material {
@@ -94,13 +94,31 @@ pub(super) fn load(
         .resolve(&material, TextureSlot::Daytime)
         .and_then(|id| textures.images.get(id.0))
     else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), false));
     };
+    let dark = is_dark_background(image);
     let mut mesh = cylinder(material, repetitions, aspect, [image.width, image.height]);
     for vertex in &mut mesh.vertices {
         vertex.position *= viewing.sky_scale();
     }
-    textures.parts(atlas, &mesh, [false; 2])
+    Ok((textures.parts(atlas, &mesh, [false; 2])?, dark))
+}
+
+/// Detect dark/black tunnel sky backgrounds (e.g. `black.png` / `tunnel.bmp`)
+/// by sampling up to 256 pixels across the active `Track.Back` texture.
+fn is_dark_background(image: &openbve_formats::RawImageRgba8) -> bool {
+    let pixels = image.rgba.as_chunks::<4>().0;
+    if pixels.is_empty() {
+        return false;
+    }
+    let step = (pixels.len() / 256).max(1);
+    let mut sum = 0.0f64;
+    let mut count = 0u32;
+    for &[r, g, b, _] in pixels.iter().step_by(step) {
+        sum += 0.2126 * f64::from(r) + 0.7152 * f64::from(g) + 0.0722 * f64::from(b);
+        count += 1;
+    }
+    count > 0 && (sum / f64::from(count)) < 18.0
 }
 
 // LibRender2/openGL/VertexArrayObject.cs:421-526. The cylinder radius is
@@ -234,7 +252,7 @@ mod tests {
         let mut textures = Textures::default();
         let mut atlas = MeshAtlas::default();
         let vfs = AssetVfs::new(folder)?;
-        let parts = load(
+        let (parts, dark_day) = load(
             &mut textures,
             &mut atlas,
             &route,
@@ -242,6 +260,7 @@ mod tests {
             49.,
             Default::default(),
         )?;
+        assert!(!dark_day);
         assert_eq!(textures.images[0].rgba, [76, 143, 251, 255]);
         let eye = Pose {
             position: WorldPos64(DVec3::new(0., 3., 120_000.)),
@@ -262,7 +281,7 @@ mod tests {
         };
         assert_eq!(p.position.0, eye.position.0);
         assert_eq!(p.orientation.direction, DVec3::Z);
-        load(
+        let (_, dark_night) = load(
             &mut textures,
             &mut atlas,
             &route,
@@ -270,6 +289,7 @@ mod tests {
             50.,
             Default::default(),
         )?;
+        assert!(dark_night);
         assert_eq!(textures.images[1].rgba, [0, 1, 2, 255]);
         Ok(())
     }

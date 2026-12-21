@@ -371,6 +371,40 @@ pub struct Standby<D: AccelerationDevice> {
     page: Resident<D>,
     materials: openbve_render::ParkedMaterials<D>,
 }
+#[derive(Default)]
+pub struct EnvRuntimeState {
+    route_env: Option<crate::env_config::RouteEnvEntry>,
+    sky_cut: f32,
+    last_time: Option<f64>,
+    scenery_appear: std::collections::HashMap<u64, f64>,
+    seeded: bool,
+}
+
+impl EnvRuntimeState {
+    pub fn reset_cut(&mut self) {
+        self.last_time = None;
+        self.scenery_appear.clear();
+        self.seeded = false;
+    }
+
+    fn route_entry(
+        &mut self,
+        route_path: Option<&std::path::Path>,
+    ) -> crate::env_config::RouteEnvEntry {
+        if let Some(entry) = &self.route_env {
+            return entry.clone();
+        }
+        let entry = match route_path {
+            Some(path) => {
+                crate::env_config::RouteEnvironmentStore::load_default().get_or_default(path)
+            }
+            None => crate::env_config::RouteEnvEntry::default(),
+        };
+        self.route_env = Some(entry.clone());
+        entry
+    }
+}
+
 pub struct Graphics<'a, D: AccelerationDevice + DesktopDevice> {
     pub inspector: inspect::Inspector,
     pub presenter: Option<D::Swapchain>,
@@ -387,6 +421,7 @@ pub struct Graphics<'a, D: AccelerationDevice + DesktopDevice> {
     pub last_camera: Option<Camera>,
     pub previous: Vec<Pose>,
     pub cab_draws: Vec<crate::assets::CabGlyph>,
+    pub env_state: EnvRuntimeState,
 }
 impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
     fn state(&self) -> serde_json::Value {
@@ -475,6 +510,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         // keeping the session's decoded CPU source cache (ExteriorCache, meshes, images).
         self.last_camera = None;
         self.previous.clear();
+        self.env_state.reset_cut();
         self.overlay.reposition();
         self.standby = None;
         self.renderer.release_page();
@@ -692,6 +728,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         if matches!(output, Output::Capture) {
             self.renderer.reset();
             self.previous.clear();
+            self.env_state.reset_cut();
         }
         let t = view.world.train(view.id).context("missing train")?;
         let z = view.track_anchor.unwrap_or_else(|| t.position());
@@ -736,11 +773,52 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             }
         }
         self.renderer.set_diagnostics(settings);
-        let sun = inputs
-            .light
-            .direction
-            .map(|v| v.as_vec3())
-            .unwrap_or(Vec3::new(0.2236068, 0.8660254, -0.4472136));
+        let env_cfg = self.inspector.settings;
+        let classic_mode = env_cfg.mode == "classic";
+        let route_env = self.env_state.route_entry(self.sources.route.as_deref());
+        let ephemeris_heading = if !classic_mode {
+            env_cfg
+                .heading
+                .or_else(|| (!route_env.use_route_light).then_some(route_env.heading_deg))
+        } else {
+            None
+        };
+        let (sun, solar_ephemeris, solar_tint, solar_elev_intensity) = if let Some(heading_deg) =
+            ephemeris_heading
+        {
+            let utc = time::OffsetDateTime::now_utc();
+            let tz_secs = ((route_env.longitude / 15.0).round() as i64) * 3600;
+            let local_date = (utc + time::Duration::seconds(tz_secs)).date();
+            let today = openbve_math::SolarDate::new(
+                local_date.year(),
+                local_date.month() as u8,
+                local_date.day(),
+            )
+            .unwrap_or(openbve_math::SolarDate {
+                year: 2026,
+                month: 6,
+                day: 21,
+            });
+            let date = env_cfg.sun_date.resolve(today);
+            let angles = openbve_math::solar_position(
+                date,
+                view.world.time(),
+                route_env.latitude,
+                route_env.longitude,
+                None,
+            );
+            let dir = openbve_math::world_sun_direction(angles, heading_deg);
+            let dir = dir.try_normalize().unwrap_or(Vec3::Y);
+            let (tint, elev_scale) = openbve_math::solar_tint_and_intensity(angles.elevation_rad);
+            (dir, true, tint, elev_scale)
+        } else {
+            let authored = inputs
+                .light
+                .direction
+                .map(|v| v.as_vec3())
+                .unwrap_or(Vec3::new(0.2236068, 0.8660254, -0.4472136));
+            (authored, false, Vec3::ONE, 1.0)
+        };
         self.renderer
             .set_light_distance(self.sources.viewing.metres() as f32);
         let volume = self.renderer.ray_volume(camera, sun);
@@ -967,17 +1045,105 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             }
         }
         let leading = track_pose(view.world.track_at(t.position()), t.position())?;
+        let now_sim = view.world.time();
+        let dt_sim = self
+            .env_state
+            .last_time
+            .map(|prev| now_sim - prev)
+            .filter(|d| (0.0..=2.0).contains(d))
+            .unwrap_or(0.0) as f32;
+        self.env_state.last_time = Some(now_sim);
+        let darkness = panel_inputs
+            .track_darkness
+            .max(inputs.car(r, z, leading).track_darkness);
+        let weather_params = env_cfg.weather.params(inputs.weather[0]);
+        let raw_sky_cut = if resident.assets.background_is_dark() {
+            1.0f32
+        } else {
+            let t_cut = ((darkness - 0.55) / 0.30).clamp(0.0, 1.0);
+            t_cut * t_cut * (3.0 - 2.0 * t_cut)
+        };
+        if fresh_section || dt_sim <= 0.0 {
+            self.env_state.sky_cut = raw_sky_cut;
+        } else {
+            let alpha = 1.0 - (-dt_sim / 0.35).exp();
+            self.env_state.sky_cut += (raw_sky_cut - self.env_state.sky_cut) * alpha;
+        }
+
+        // Smooth ~1.8s far-distance scenery fade-in; Frame 1 / station jumps stay immediately opaque.
+        let viewing_m = self.sources.viewing.metres() as f32;
+        let mut draw_dissolve = vec![0u8; draws.len()];
+        if !classic_mode && env_cfg.far_fade {
+            let seed_now = fresh_section || !self.env_state.seeded;
+            if seed_now {
+                self.env_state.scenery_appear.clear();
+                self.env_state.seeded = true;
+            }
+            let cam_pos = camera.eye.position.0;
+            let fade_near_sq = (f64::from(viewing_m) * 0.48).powi(2);
+            for (i, d) in draws.iter().take(scenery_end).enumerate() {
+                let pos = match d.placement {
+                    Placement::Fixed(p) | Placement::Moving { current: p, .. } => p.position.0,
+                    _ => continue,
+                };
+                let key = ((d.meshlet.first_index as u64) << 32)
+                    ^ (((pos.x * 2.0).round() as i64 as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15))
+                    ^ (((pos.z * 2.0).round() as i64 as u64).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                let dist_sq = (pos - cam_pos).length_squared();
+                if seed_now || dist_sq < fade_near_sq {
+                    self.env_state.scenery_appear.insert(key, now_sim - 10.0);
+                } else {
+                    let first_seen = *self.env_state.scenery_appear.entry(key).or_insert(now_sim);
+                    let age = (now_sim - first_seen).max(0.0);
+                    let t_fade = (age / 1.8).clamp(0.0, 1.0);
+                    let smooth = t_fade * t_fade * (3.0 - 2.0 * t_fade);
+                    draw_dissolve[i] = ((1.0 - smooth) * 255.0).round() as u8;
+                }
+            }
+            if self.env_state.scenery_appear.len() > 65_536 {
+                self.env_state
+                    .scenery_appear
+                    .retain(|_, seen| now_sim - *seen < 120.0);
+            }
+        }
+
         self.renderer
             .set_environment(openbve_render::lighting::Environment {
                 background: scenery_end..sky_end,
                 cab_start: if exterior { draws.len() } else { car_start },
                 headlamp: offset(leading, DVec3::new(0., 1.15, 0.25)),
-                wetness: inputs.weather[0] as f32 / 100.,
-                darkness: panel_inputs
-                    .track_darkness
-                    .max(inputs.car(r, z, leading).track_darkness),
-                seconds: view.world.time(),
+                wetness: weather_params.wetness,
+                darkness,
+                seconds: now_sim,
             });
+        self.renderer
+            .set_atmosphere(openbve_render::lighting::Atmosphere {
+                look: env_cfg.look,
+                sky: env_cfg.sky,
+                tunnel_sky_cut: env_cfg.tunnel_sky_cut,
+                sky_cut: self.env_state.sky_cut,
+                solar_ephemeris,
+                solar_intensity: (solar_elev_intensity * weather_params.solar_scale)
+                    .clamp(0.0, 2.0),
+                solar_tint,
+                cloud_coverage: weather_params.cloud_coverage,
+                atmosphere_haze: weather_params.haze,
+                auto_exposure: env_cfg.auto_exposure,
+                ev_min: 0.45,
+                ev_max: 2.65,
+                far_fade: env_cfg.far_fade,
+                far_fade_start: viewing_m * 0.84,
+                far_fade_end: viewing_m * 1.02,
+                sim_time: (now_sim % 86_400.0) as f32,
+                dt_seconds: dt_sim,
+                rain_intensity: weather_params.rain_intensity,
+                wiper_position: 0.0,
+                train_speed_mps: t.speed() as f32,
+                headlight_on: env_cfg.headlight_on,
+                headlight_high_beam: env_cfg.headlight_high_beam,
+                wiper_freshness: 0.0,
+            });
+        self.renderer.set_draw_dissolve(draw_dissolve);
         let roughness: Vec<_> = draws
             .iter()
             .map(|d| d.material.map_or(1., |m| m.roughness))

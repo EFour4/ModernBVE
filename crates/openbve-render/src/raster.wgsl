@@ -192,6 +192,19 @@ fn raster(pixel:vec2f,bin:u32,threshold:f32,depth_only:bool,index:u32)->Sample{
                 // Skip the extra sampling for wholly translucent draw types.
                 let can_occlude=(data[record+3]>>24u)==255u && (flags&8u)==0u && data[material+6]==0u;
                 if surface==2u && layer==0u && !can_occlude {continue;}
+                if !cab && frame(16)!=0u {
+                    let lh=frame(16);
+                    if data[lh+23]==2u && (data[lh+44]&8u)!=0u {
+                        let dissolve=(data[data[lh+24]+id]>>8u)&255u;
+                        if dissolve!=0u {
+                            let keep=1.-f32(dissolve)/255.;
+                            let ph=data[lh+11];
+                            let q=floor(pixel)+vec2f(f32(ph&7u)*5.588238,f32((ph>>3u)&7u)*5.588238);
+                            let ign=fract(52.9829189*fract(0.06711056*q.x+0.00583715*q.y));
+                            if ign>=keep {continue;}
+                        }
+                    }
+                }
                 if depth_only && surface==0u {
                     result.depth=depth;
                     result.early_key=key;
@@ -424,8 +437,16 @@ fn pixel_main(xy:vec2u,depth_only:bool){
         // Keep the reconstructed view through transparent windows. Only
         // opaque instruments and their ordered overlays replace the output.
         if depth>0. {
-            let axis=column(frame(16)+36).xyz;
-            let shade=saturate((178./255.)*(1.+saturate(dot(nearest.normal,axis))));
+            let lh=frame(16);
+            let axis=column(lh+36).xyz;
+            let flags=data[lh+44];
+            let cut=select(0.,bitcast<f32>(data[lh+45]),(flags&16u)!=0u);
+            let direct=saturate(dot(nearest.normal,axis))*(1.-cut);
+            let shade=select(
+                vec3f(saturate((178./255.)*(1.+direct))),
+                vec3f(saturate(0.32+0.68*direct)),
+                (flags&1u)!=0u
+            );
             data[frame(76)+xy.y*dst.x+xy.x]=pack4x8unorm(vec4f(color.rgb*shade+emission,1.));
         } else if frame(18)==3u {
             data[frame(76)+xy.y*dst.x+xy.x]=0u;
@@ -461,7 +482,7 @@ fn pixel_main(xy:vec2u,depth_only:bool){
             finish=7u;
             rough=bitcast<u32>(1.);
         } else if data[header+23]==2u && nearest.nearest>0. {
-            finish=data[data[header+24]+nearest.draw_id];
+            finish=data[data[header+24]+nearest.draw_id]&255u;
             let wet=bitcast<f32>(data[header+25])*smoothstep(0.45,0.95,nearest.normal.y);
             // Reflect only the running face of rail profiles, not their sides.
             if finish==2u {
@@ -469,7 +490,7 @@ fn pixel_main(xy:vec2u,depth_only:bool){
             } else if finish==3u {rough=bitcast<u32>(0.12);}
             else if finish==4u {rough=bitcast<u32>(mix(0.84,0.19,sqrt(wet)));}
             else if finish==6u {rough=bitcast<u32>(0.28-0.12*wet);}
-            else if finish==1u || finish==5u {rough=bitcast<u32>(1.);}
+            else if finish==1u || finish==5u || finish==8u {rough=bitcast<u32>(1.);}
         }
         // Authored shading normals can be tangent to the triangle. Keep
         // the independent geometric normal in the unused finish bytes.

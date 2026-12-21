@@ -165,6 +165,8 @@ enum Hit {
     Location(usize),
     History(usize),
     Signals,
+    RouteHeading,
+    RouteRegion,
     Reverse,
     Root(usize),
     Scroll(usize, i32),
@@ -362,6 +364,7 @@ pub struct Form {
     inspect: Option<usize>,
     hw: openbve_rhi::HardwareCapabilities,
     cache_usage: Option<(std::time::Instant, u64)>,
+    route_env: crate::env_config::RouteEnvironmentStore,
     popup: Option<Hit>,
     status: String,
 }
@@ -409,6 +412,7 @@ impl Form {
             inspect: None,
             hw: crate::hardware::current(),
             cache_usage: None,
+            route_env: crate::env_config::RouteEnvironmentStore::load_default(),
             graphics: String::new(),
             panes: [
                 Browser::new(&options, 0, !live)?,
@@ -916,7 +920,11 @@ impl Form {
                 self.focus = i;
                 self.popup = Some(hit);
             }
-            Hit::Signals | Hit::Mode | Hit::Browser(_, 2) => self.popup = Some(hit),
+            Hit::Signals
+            | Hit::RouteHeading
+            | Hit::RouteRegion
+            | Hit::Mode
+            | Hit::Browser(_, 2) => self.popup = Some(hit),
             Hit::Setting(i) => self.option_hit(i)?,
             Hit::FolderText(i) => self.click_folder_text(i, double, shift),
             Hit::Package(action) => self.package_action(action, double, shift)?,

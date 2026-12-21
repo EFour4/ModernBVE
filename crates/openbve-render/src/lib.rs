@@ -70,6 +70,18 @@ pub fn static_shaders() -> Vec<openbve_rhi::shader::StaticShaderSpec> {
             true,
         ),
         compute("light_composite", common, "composite", true),
+        compute(
+            "light_exposure_hist",
+            include_str!("lighting/exposure.wgsl"),
+            "exposure_hist",
+            true,
+        ),
+        compute(
+            "light_exposure_adapt",
+            include_str!("lighting/exposure.wgsl"),
+            "exposure_adapt",
+            true,
+        ),
         // Inline RT denoiser/lighting shaders are used on DX12 and Vulkan only.
         compute("light_inline_temporal", &inline, "temporal", false),
         compute("light_inline_wavelet_one", &inline, "wavelet_one", false),

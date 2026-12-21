@@ -81,6 +81,7 @@ pub struct Assets {
     viewing: ViewingDistance,
     foreground: bool,
     background: Vec<Part>,
+    background_is_dark: bool,
     cab: Vec<Instance>,
     interiors: HashMap<usize, Vec<Instance>>,
     models: HashMap<PathBuf, Vec<Arc<Model>>>,
@@ -959,8 +960,10 @@ impl Assets {
         let vfs = AssetVfs::new(objects.as_deref().unwrap_or(folder))?;
         placements::populate(self, atlas, r, &vfs, center)?;
         self.load_traffic(atlas, r, center);
-        self.background =
+        let (bg, bg_dark) =
             background::load(&mut self.textures, atlas, r, &vfs, center, self.viewing)?;
+        self.background = bg;
+        self.background_is_dark = bg_dark;
         self.objects = Some(vfs);
         self.scenery.sort_by(|a, b| a.0.total_cmp(&b.0));
         // LibRender2/BaseRenderer.cs:693-731. An object's track origin can
@@ -1258,6 +1261,7 @@ impl Assets {
             cab: std::mem::take(&mut self.cab),
             interiors: std::mem::take(&mut self.interiors),
             background: std::mem::take(&mut self.background),
+            background_is_dark: self.background_is_dark,
             signals: self
                 .signals
                 .iter()
@@ -1451,6 +1455,7 @@ pub struct Playback {
     pub report: LoadReport,
     timetable_paths: HashMap<usize, PathBuf>,
     background: Vec<Part>,
+    background_is_dark: bool,
     cab: Vec<Instance>,
     interiors: HashMap<usize, Vec<Instance>>,
     scenery: Vec<(f64, Pose, Vec<Instance>, [f64; 2])>,
@@ -1459,6 +1464,9 @@ pub struct Playback {
     timetables: HashMap<i32, [Option<ImageId>; 2]>,
 }
 impl Playback {
+    pub fn background_is_dark(&self) -> bool {
+        self.background_is_dark
+    }
     /// A scenery page boundary is not a cab change. Keep the animation
     /// clocks, previous script values and damping while using the new
     /// page's geometry and texture IDs.

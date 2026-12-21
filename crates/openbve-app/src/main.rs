@@ -36,6 +36,7 @@ mod crash;
 mod debug;
 mod desktop;
 mod engine;
+mod env_config;
 mod hardware;
 mod safety;
 mod scene;
@@ -600,6 +601,7 @@ Settings
         last_camera: None,
         previous: Vec::new(),
         cab_draws: Vec::new(),
+        env_state: Default::default(),
     };
     let mut engine = Engine::new(
         &route,

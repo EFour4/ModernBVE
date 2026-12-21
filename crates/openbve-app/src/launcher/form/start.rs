@@ -174,6 +174,38 @@ impl Form {
                     SELECT,
                 );
             }
+            Some(Hit::RouteHeading) => {
+                let [x, y, width, _] = self.details[0];
+                let left = x + width / 3;
+                let total_w = width - width / 3 - 5;
+                let w1 = total_w * 56 / 100 - 2;
+                let choices = route_heading_choices(&self.lang);
+                for (n, name) in choices.iter().enumerate() {
+                    let row = [left, y + 50 + 17 * n as i32, w1, 17];
+                    let over = contains(row, self.widgets.pointer);
+                    ui.rect(row, if over { SELECT } else { 0xffffff });
+                    label(ui, row, name, false, if over { 0xffffff } else { INK });
+                    self.widgets.hit(row, Hit::Choice(n));
+                }
+                ui.border([left, y + 50, w1, choices.len() as i32 * 17], SELECT);
+            }
+            Some(Hit::RouteRegion) => {
+                let [x, y, width, _] = self.details[0];
+                let left = x + width / 3;
+                let total_w = width - width / 3 - 5;
+                let w1 = total_w * 56 / 100 - 2;
+                let x2 = left + w1 + 4;
+                let w2 = total_w - w1 - 4;
+                let choices = route_region_choices(&self.lang);
+                for (n, name) in choices.iter().enumerate() {
+                    let row = [x2, y + 50 + 17 * n as i32, w2, 17];
+                    let over = contains(row, self.widgets.pointer);
+                    ui.rect(row, if over { SELECT } else { 0xffffff });
+                    label(ui, row, name, false, if over { 0xffffff } else { INK });
+                    self.widgets.hit(row, Hit::Choice(n));
+                }
+                ui.border([x2, y + 50, w2, choices.len() as i32 * 17], SELECT);
+            }
             Some(Hit::Mode) => {
                 for (n, value) in MODES.iter().enumerate() {
                     let name = tr(
@@ -395,7 +427,7 @@ impl Form {
         let area = [x + 11, y + 30, w - 22, h - 40];
         self.details[index] = area;
         if p.detail_tab == 4 {
-            let [ax, ay, aw, ah] = area;
+            let [ax, ay, aw, _ah] = area;
             let split = aw / 3;
             let left = ax + split;
             let width = aw - split - 5;
@@ -420,6 +452,49 @@ impl Form {
                     &format!("{title}   ▾"),
                     true,
                 );
+                label(
+                    ui,
+                    [ax + 3, ay + 28, split - 6, 22],
+                    native("routeHeading"),
+                    false,
+                    INK,
+                );
+                let entry = p
+                    .selected
+                    .as_deref()
+                    .map(|path| self.route_env.get_or_default(path))
+                    .unwrap_or_default();
+                let heading_label = if entry.use_route_light {
+                    native("useRouteLight").to_string()
+                } else {
+                    format!("{:.0}°", entry.heading_deg)
+                };
+                let region_label = match openbve_math::RegionPreset::from_coords(
+                    entry.latitude,
+                    entry.longitude,
+                ) {
+                    openbve_math::RegionPreset::HongKong => native("regionHK"),
+                    openbve_math::RegionPreset::Tokyo => native("regionTYO"),
+                    openbve_math::RegionPreset::Taipei => native("regionTPE"),
+                    openbve_math::RegionPreset::London => native("regionLON"),
+                    openbve_math::RegionPreset::Custom { .. } => native("preset5"),
+                };
+                let w1 = width * 56 / 100 - 2;
+                let w2 = width - w1 - 4;
+                self.widgets.button(
+                    ui,
+                    [left, ay + 28, w1, 22],
+                    Hit::RouteHeading,
+                    &format!("{heading_label} ▾"),
+                    true,
+                );
+                self.widgets.button(
+                    ui,
+                    [left + w1 + 4, ay + 28, w2, 22],
+                    Hit::RouteRegion,
+                    &format!("{region_label} ▾"),
+                    true,
+                );
             } else {
                 let row = [left, ay + 54, width, 21];
                 pages::check(
@@ -431,7 +506,7 @@ impl Form {
                 );
                 self.widgets.hit(row, Hit::Reverse);
             }
-            let offset = if index == 0 { 25 } else { 0 };
+            let offset = if index == 0 { 50 } else { 0 };
             let ay = ay + offset;
             label(
                 ui,
@@ -463,11 +538,11 @@ impl Form {
                     true,
                 );
             }
-            let ay = ay + 25 - offset;
-            let ah = ah - 25;
+            let preview_top = ay + 54;
+            let preview_h = (area[1] + area[3] - preview_top - 4).max(24);
             label(
                 ui,
-                [ax + 3, ay + 54, split - 6, 22],
+                [ax + 3, preview_top, split - 6, 22],
                 tr(
                     &self.lang,
                     &format!("start.{key}_settings_encoding_preview"),
@@ -476,7 +551,7 @@ impl Form {
                 false,
                 INK,
             );
-            let preview_rect = [left, ay + 54, width, ah - 59];
+            let preview_rect = [left, preview_top, width, preview_h];
             let preview = self.info_text(index).to_owned();
             let pointer = self.widgets.pointer;
             self.info_boxes[index].draw(
@@ -764,4 +839,52 @@ pub(super) fn paragraph(ui: &mut Ui, [x, y, w, h]: Rect, text: &str, scroll: usi
         ui.text(x, y + n as i32 * 17, line, 13, false, INK);
     }
     ui.pop();
+}
+
+fn route_heading_choices(lang: &Language) -> Vec<String> {
+    let use_route = pages::term(lang, "useRouteLight");
+    match lang.code.as_str() {
+        "zh-HK" | "zh-TW" => vec![
+            use_route.into(),
+            "北 (0°)".into(),
+            "東北 (45°)".into(),
+            "東 (90°)".into(),
+            "東南 (135°)".into(),
+            "南 (180°)".into(),
+            "西南 (225°)".into(),
+            "西 (270°)".into(),
+            "西北 (315°)".into(),
+        ],
+        "ja-JP" => vec![
+            use_route.into(),
+            "北 (0°)".into(),
+            "北東 (45°)".into(),
+            "東 (90°)".into(),
+            "南東 (135°)".into(),
+            "南 (180°)".into(),
+            "南西 (225°)".into(),
+            "西 (270°)".into(),
+            "北西 (315°)".into(),
+        ],
+        _ => vec![
+            use_route.into(),
+            "North (0°)".into(),
+            "Northeast (45°)".into(),
+            "East (90°)".into(),
+            "Southeast (135°)".into(),
+            "South (180°)".into(),
+            "Southwest (225°)".into(),
+            "West (270°)".into(),
+            "Northwest (315°)".into(),
+        ],
+    }
+}
+
+fn route_region_choices(lang: &Language) -> Vec<String> {
+    vec![
+        format!("{} (22.3°N)", pages::term(lang, "regionHK")),
+        format!("{} (35.7°N)", pages::term(lang, "regionTYO")),
+        format!("{} (25.0°N)", pages::term(lang, "regionTPE")),
+        format!("{} (51.5°N)", pages::term(lang, "regionLON")),
+    ]
 }
