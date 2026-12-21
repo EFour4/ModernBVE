@@ -18,6 +18,7 @@ struct Request {
     center: f64,
     exterior: bool,
     separate: bool,
+    foreground: bool,
 }
 
 /// Placements extend one viewing distance beyond the normal page margin.
@@ -107,7 +108,6 @@ impl PageCoverage {
 
 struct Prepared {
     single_view: Option<bool>,
-    cache: crate::assets::PageCache,
     atlas: MeshAtlas,
     textures: PreparedTextures,
     assets: Playback,
@@ -131,6 +131,8 @@ struct PagePace {
     last: Option<f64>,
     metres: f64,
     build_ms: f64,
+    last_anchor: Option<(f64, std::time::Instant)>,
+    anchor_speed: f64,
 }
 
 impl PagePace {
@@ -175,6 +177,37 @@ impl PagePace {
         if let Some(previous) = self.last.replace(position) {
             self.metres += ((position - previous).abs() - self.metres) * 0.125;
         }
+    }
+
+    fn observe_anchor(&mut self, track_anchor: Option<f64>) -> f64 {
+        let Some(z) = track_anchor else {
+            self.last_anchor = None;
+            self.anchor_speed = 0.;
+            return 0.;
+        };
+        let now = std::time::Instant::now();
+        if let Some((prev_z, prev_t)) = self.last_anchor.replace((z, now)) {
+            let dt = now.duration_since(prev_t).as_secs_f64();
+            if dt > 0.001 && dt < 0.5 {
+                let dz = z - prev_z;
+                if dz.abs() < 1e-4 {
+                    self.anchor_speed *= (1. - 6. * dt).max(0.);
+                    if self.anchor_speed.abs() < 0.5 {
+                        self.anchor_speed = 0.;
+                    }
+                } else {
+                    let instant = (dz / dt).clamp(-60., 60.);
+                    if self.anchor_speed * instant < 0. {
+                        self.anchor_speed = instant;
+                    } else {
+                        self.anchor_speed += (instant - self.anchor_speed) * 0.35;
+                    }
+                }
+            } else if dt >= 0.5 {
+                self.anchor_speed = 0.;
+            }
+        }
+        self.anchor_speed
     }
 
     fn frames_left(&self, from: f64, to: f64, position: f64) -> usize {
@@ -264,6 +297,35 @@ impl<D: AccelerationDevice> Default for Streaming<D> {
         }
     }
 }
+impl<D: AccelerationDevice> Streaming<D> {
+    /// Cancel any in-flight prefetch and discard staged/retiring GPU work
+    /// while preserving the session's decoded CPU source cache (`PageCache`).
+    pub(super) fn reposition(&mut self) {
+        self.progress.store(u8::MAX, Ordering::Release);
+        self.request = None;
+        self.loader = None;
+        self.staging = None;
+        self.queued = None;
+        self.retired = None;
+        self.old_materials = None;
+        self.retiring = None;
+        self.progress = Arc::default();
+        self.pace = PagePace::default();
+    }
+
+    /// Cancel an obsolete background prefetch while keeping the active
+    /// resident page and the session source cache intact.
+    pub(super) fn cancel_in_flight(&mut self) {
+        self.progress.store(u8::MAX, Ordering::Release);
+        self.request = None;
+        self.loader = None;
+        self.staging = None;
+        self.queued = None;
+        self.progress = Arc::default();
+        self.pace = PagePace::default();
+    }
+}
+
 impl<D: AccelerationDevice> Drop for Streaming<D> {
     fn drop(&mut self) {
         // Never join a disk worker on the GUI thread. The worker notices
@@ -290,7 +352,8 @@ fn prepare<D: AccelerationDevice>(
     };
     let mut assets = Assets::with_viewing(sources.viewing);
     assets.set_legacy_lighting(sources.legacy_lighting);
-    assets.reuse_sources(cache, sources.page_target);
+    assets.set_foreground(request.foreground);
+    assets.reuse_sources(cache.clone(), sources.page_target);
     update(2)?;
     // Train.OpenBve/Plugin.cs creates both car sections on load. Changing
     // F1/F2 must not replace an in-flight route page or display a box car
@@ -358,15 +421,16 @@ fn prepare<D: AccelerationDevice>(
             }
         }
     }
-    let cache = assets.finish_sources();
+    let _ = assets.finish_sources();
     let count = images.len();
-    let textures = match PreparedTextures::prioritized_with_focus(
+    let textures = match PreparedTextures::prioritized_with_focus_mode(
         images,
         sources.page_target,
         sources.budget,
         &pinned,
         &focus,
         &detail,
+        request.foreground,
     ) {
         Err(
             error @ (openbve_render::RenderError::MaterialBudget { .. }
@@ -445,7 +509,6 @@ fn prepare<D: AccelerationDevice>(
     }
     Ok(Prepared {
         single_view,
-        cache,
         atlas,
         textures,
         assets,
@@ -455,17 +518,157 @@ fn prepare<D: AccelerationDevice>(
 }
 
 impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
+    pub(super) fn page_covers(&self, page: &Resident<D>, z: f64, exterior: bool) -> bool {
+        page.single_view.is_none_or(|view| view == exterior)
+            && !PageCoverage {
+                center: page.center,
+                viewing: self.sources.viewing.metres(),
+            }
+            .outside(z)
+            && !sky_changed(&self.route, page.center, z)
+    }
+
+    pub(super) fn can_park_page(&self, page: &Resident<D>) -> bool {
+        standby_allowed(
+            page.single_view.is_none(),
+            self.sources.page_target,
+            self.sources.budget,
+            self.device.memory_report().is_some_and(|m| m.over_budget()),
+        )
+    }
+
+    pub(super) fn drop_standby(&mut self, reason: &str) {
+        let Some(standby) = self.standby.take() else {
+            return;
+        };
+        let blas = standby.page.page.resident_blas();
+        let center = standby.page.center;
+        drop(standby.materials);
+        drop(standby.page.page);
+        let _ = std::thread::Builder::new()
+            .name("release-standby".into())
+            .spawn(move || drop((standby.page.assets, standby.page.models)));
+        crate::debug::info(
+            "rhi",
+            format!(
+                "released standby page {center:.1} m ({reason}, {blas} BLAS), {}",
+                self.device
+                    .memory_report()
+                    .map_or_else(|| "unreported".into(), |m| m.summary())
+            ),
+        );
+    }
+
+    pub(super) fn try_swap_standby(&mut self, z: f64, exterior: bool, reset_jump: bool) -> bool {
+        if !self
+            .standby
+            .as_ref()
+            .is_some_and(|standby| self.page_covers(&standby.page, z, exterior))
+        {
+            return false;
+        }
+        let Some(mut standby) = self.standby.take() else {
+            return false;
+        };
+        let target_center = standby.page.center;
+        self.last_camera = None;
+        self.previous.clear();
+        if reset_jump {
+            self.overlay.reposition();
+        }
+        self.streaming.cancel_in_flight();
+        if let Some(mut old) = self.resident.take() {
+            let old_center = old.center;
+            let keep_old = self.can_park_page(&old);
+            if reset_jump {
+                standby.page.assets.reset_for_jump();
+            } else {
+                standby.page.assets.continue_cab(&mut old.assets);
+            }
+            if keep_old {
+                self.renderer.swap_parked_materials(&mut standby.materials);
+                let restored = standby.page;
+                standby.page = old;
+                self.resident = Some(restored);
+                self.standby = Some(standby);
+            } else {
+                self.renderer.install_parked_materials(standby.materials);
+                self.resident = Some(standby.page);
+                drop(old.page);
+                let _ = std::thread::Builder::new()
+                    .name("release-page".into())
+                    .spawn(move || drop((old.assets, old.models)));
+            }
+            crate::debug::info(
+                "rhi",
+                format!(
+                    "instant standby swap {old_center:.1} -> {target_center:.1} m (kept_previous={keep_old})"
+                ),
+            );
+        } else {
+            if reset_jump {
+                standby.page.assets.reset_for_jump();
+            }
+            self.renderer.install_parked_materials(standby.materials);
+            self.resident = Some(standby.page);
+            crate::debug::info(
+                "rhi",
+                format!("instant standby restore {target_center:.1} m"),
+            );
+        }
+        true
+    }
+
+    pub(super) fn park_and_reposition(&mut self, reset_overlay: bool) {
+        let can_park = self
+            .resident
+            .as_ref()
+            .is_some_and(|active| self.can_park_page(active));
+        if !can_park {
+            self.reposition();
+            return;
+        }
+        self.drop_standby("replaced by newer standby");
+        self.streaming.reposition();
+        self.last_camera = None;
+        self.previous.clear();
+        if reset_overlay {
+            self.overlay.reposition();
+        }
+        if let Some(page) = self.resident.take() {
+            let center = page.center;
+            let materials = self.renderer.park_page_materials();
+            self.standby = Some(Standby { page, materials });
+            crate::debug::info(
+                "rhi",
+                format!(
+                    "parked standby page {center:.1} m, {}",
+                    self.device
+                        .memory_report()
+                        .map_or_else(|| "unreported".into(), |m| m.summary())
+                ),
+            );
+        }
+    }
+
     pub fn loading_progress(&self) -> u8 {
         self.streaming.progress.load(Ordering::Relaxed).min(100)
     }
     pub fn preload(&mut self, train: &Train, exterior: bool, anchor: Option<f64>) -> Result<bool> {
         let target = anchor.unwrap_or_else(|| train.position());
+        if self.resident.is_none() && self.try_swap_standby(target, exterior, false) {
+            return Ok(self.device.uploads_ready()?);
+        }
         if self
             .streaming
             .request
             .is_some_and(|q| q.center != target || q.exterior != exterior)
         {
-            self.reposition();
+            if self.resident.is_none() {
+                self.streaming.reposition();
+            } else {
+                self.reposition();
+            }
         }
         if self.resident.is_none() {
             self.advance_stream(train, exterior, false, anchor, 1.)?;
@@ -499,15 +702,14 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         let outside = self.coverage().is_some_and(|p| p.outside(z));
         if outside && !self.incoming_covers(z, exterior) {
             if !interactive {
-                self.reposition();
+                if !self.try_swap_standby(z, exterior, false) {
+                    self.park_and_reposition(false);
+                }
             } else if self.streaming.request.is_some() {
                 // Drop only an obsolete request for a different corridor; keep
-                // the active resident page until needs_loading() enters the
-                // non-blocking loading screen on the next redraw.
-                self.streaming.request = None;
-                self.streaming.loader = None;
-                self.streaming.staging = None;
-                self.streaming.queued = None;
+                // the active resident page and session source cache until
+                // needs_loading() enters the loading gate on the next redraw.
+                self.streaming.cancel_in_flight();
             }
         }
         let blocking = self.resident.is_none() || (!interactive && outside);
@@ -549,12 +751,16 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         speed_factor: f64,
     ) -> Result<()> {
         let z = track_anchor.unwrap_or_else(|| train.position());
+        if self.standby.is_some() && self.device.memory_report().is_some_and(|m| m.over_budget()) {
+            self.drop_standby("vram pressure");
+        }
+        let stream = &mut self.streaming;
+        let anchor_speed = stream.pace.observe_anchor(track_anchor);
         let speed = if track_anchor.is_some() {
-            0.
+            anchor_speed
         } else {
             train.speed() * speed_factor.max(1.)
         };
-        let stream = &mut self.streaming;
         stream.pace.observe(z);
         let old_materials = stream.old_materials.take();
         if let Some(page) = stream.retired.as_mut() {
@@ -580,17 +786,14 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
                     if self.sources.route.is_none() {
                         return Ok(());
                     }
+                    let margin = stride_margin(self.sources.viewing.metres());
                     if track_anchor.is_some()
-                        && (active.center - z).abs() < stride_margin(self.sources.viewing.metres())
+                        && ((speed.abs() < 1. && (active.center - z).abs() < margin)
+                            || (speed.abs() >= 1. && (active.center - z).abs() < margin * 0.35))
                     {
                         return Ok(());
                     }
-                    let Some(next) = prefetch(
-                        active.center,
-                        z,
-                        speed,
-                        stride_margin(self.sources.viewing.metres()),
-                    ) else {
+                    let Some(next) = prefetch(active.center, z, speed, margin) else {
                         return Ok(());
                     };
                     center = PageCoverage {
@@ -600,6 +803,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
                     .sky_target(&self.route, z, next);
                 }
             }
+            let foreground = self.resident.is_none();
             let request = Request {
                 center,
                 exterior,
@@ -607,6 +811,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
                     .resident
                     .as_ref()
                     .is_some_and(|active| active.single_view.is_some()),
+                foreground,
             };
             if std::env::var_os("OPENBVE_PAGE_PROFILE").is_some() {
                 eprintln!("request center={center:.1} at {z:.1} m");
@@ -615,14 +820,16 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             let progress = Arc::<AtomicU8>::default();
             stream.progress = progress.clone();
             let sources = self.sources.clone();
-            let cache = std::mem::take(&mut stream.cache);
+            let cache = stream.cache.clone();
             let spec = train.specification().clone();
             let route = self.route.clone();
             let inline = self.renderer.path() == LightingPath::Inline;
             std::thread::Builder::new()
                 .name("route-page".into())
                 .spawn(move || {
-                    openbve_rhi::hardware::background();
+                    if !foreground {
+                        openbve_rhi::hardware::background();
+                    }
                     let result =
                         prepare::<D>(sources, cache, route, spec, request, &progress, inline);
                     let _ = tx.try_send(result);
@@ -632,11 +839,16 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             stream.loader = Some(rx);
             request
         };
+        let loading_gate = !blocking && self.resident.is_none();
+        // Keep the OS event loop pumping at ~40 Hz during foreground loading
+        // gates while saturating PCIe texture uploads and BLAS builds.
+        let slice_deadline =
+            loading_gate.then(|| std::time::Instant::now() + std::time::Duration::from_millis(25));
         // During the loading gate only staging chunks are bounded, not bytes per driving frame.
         let frames_left = self.resident.as_ref().map_or(1, |resident| {
             stream.pace.frames_left(resident.center, request.center, z)
         });
-        let budget = if blocking || self.resident.is_none() {
+        let budget = if blocking || loading_gate {
             u64::MAX
         } else {
             PagePace::upload_bytes(PagePace::MAX_UPLOAD_BYTES, frames_left)
@@ -652,13 +864,28 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
                 }
             };
             stream.loader = None;
-            stream.cache = std::mem::take(&mut work.cache);
             if std::env::var_os("OPENBVE_PAGE_PROFILE").is_some() {
                 eprintln!("prepared center={:.1} at {z:.1} m", request.center);
             }
+            // Never hold three GPU pages at once: drop standby before starting
+            // GPU uploads when an active resident page already occupies a slot,
+            // or whenever VRAM is already over budget.
+            if self.standby.is_some()
+                && (self.resident.is_some()
+                    || self.device.memory_report().is_some_and(|m| m.over_budget()))
+            {
+                let reason = if self.resident.is_some() {
+                    "new prefetch upload"
+                } else {
+                    "vram pressure before upload"
+                };
+                self.drop_standby(reason);
+            }
+            let stream = &mut self.streaming;
             let atlas = std::mem::take(&mut work.atlas);
             stream.staging = Some((work, PageUpload::new(atlas)));
         }
+        let stream = &mut self.streaming;
         if !blocking && !self.device.uploads_ready()? {
             return Ok(());
         }
@@ -681,35 +908,68 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
                 keys: work.keys,
                 idle_since: None,
             });
-            if !blocking {
+            if !blocking && !loading_gate {
                 return Ok(());
             }
         }
-        let queued = stream.queued.as_mut().context("missing page upload")?;
-        // Bound peak staging even for a multi-GiB headless first page.
-        let texture_budget = if blocking || self.resident.is_none() {
-            PagePace::MAX_UPLOAD_BYTES
-        } else {
-            PagePace::upload_bytes(queued.textures.remaining_bytes(), frames_left)
-        };
-        while !queued.textures.advance(self.device, texture_budget)? {
-            if blocking {
+        loop {
+            let mut drop_standby_for_pressure = false;
+            let done = {
+                let queued = self
+                    .streaming
+                    .queued
+                    .as_mut()
+                    .context("missing page upload")?;
+                // Keep staging chunks <= 64 MiB so DX12's 3-slot staging pool reuses
+                // upload buffers across the 25 ms foreground loading burst.
+                let texture_budget = if blocking || loading_gate {
+                    PagePace::MAX_UPLOAD_BYTES
+                } else {
+                    PagePace::upload_bytes(queued.textures.remaining_bytes(), frames_left)
+                };
+                if queued.textures.advance(self.device, texture_budget)? {
+                    true
+                } else {
+                    if self.standby.is_some()
+                        && self.device.memory_report().is_some_and(|m| m.over_budget())
+                    {
+                        drop_standby_for_pressure = true;
+                    } else if !blocking {
+                        let remaining = queued.textures.remaining_bytes();
+                        self.streaming.progress.store(
+                            80 - (25 * remaining / queued.total_bytes.max(1)) as u8,
+                            Ordering::Relaxed,
+                        );
+                    }
+                    false
+                }
+            };
+            if done {
+                break;
+            }
+            if drop_standby_for_pressure {
+                self.drop_standby("vram pressure during upload");
+                if blocking {
+                    continue;
+                }
+                return Ok(());
+            }
+            if blocking || slice_deadline.is_some_and(|end| std::time::Instant::now() < end) {
                 std::thread::sleep(std::time::Duration::from_micros(200));
                 continue;
             }
-            let remaining = queued.textures.remaining_bytes();
-            stream.progress.store(
-                80 - (25 * remaining / queued.total_bytes.max(1)) as u8,
-                Ordering::Relaxed,
-            );
             return Ok(());
         }
+        let stream = &mut self.streaming;
+        let queued = stream.queued.as_mut().context("missing page upload")?;
         openbve_rhi::profile::switch(openbve_rhi::profile::Pass::Build);
         // Do not record BLAS builds while the loader is submitting texture
         // copies. DX12 GPU validation serializes those queues under load.
+        let vulkan =
+            self.device.capabilities().feature_level == openbve_rhi::FeatureLevel::Vulkan13;
         let limit = if self.resident.is_none() {
-            128
-        } else if self.device.capabilities().feature_level == openbve_rhi::FeatureLevel::Vulkan13 {
+            if vulkan { 64 } else { PagePace::MAX_BATCH }
+        } else if vulkan {
             // Vulkan submits individual builds. Keep those submissions bounded.
             32
         } else {
@@ -723,28 +983,44 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
                 needed.min(stream.pace.build_limit())
             }
         };
+        let prewarm_cpu_us = if blocking || loading_gate {
+            12_000
+        } else {
+            1_000
+        };
         if !blocking && !self.device.uploads_ready()? {
             return Ok(());
         }
         loop {
             if !queued.page.page.builds_ready(self.device)? {
-                if !blocking {
-                    return Ok(());
+                if blocking {
+                    std::thread::yield_now();
+                    continue;
                 }
-                std::thread::yield_now();
-                continue;
+                if slice_deadline.is_some_and(|end| std::time::Instant::now() < end) {
+                    std::thread::sleep(std::time::Duration::from_micros(200));
+                    continue;
+                }
+                return Ok(());
             }
             if queued.keys.is_empty() {
                 break;
             }
-            queued
-                .textures
-                .prewarm(self.device, &mut queued.page.page, &mut queued.keys, limit)?;
+            queued.textures.prewarm_budgeted(
+                self.device,
+                &mut queued.page.page,
+                &mut queued.keys,
+                limit,
+                prewarm_cpu_us,
+            )?;
             stream.progress.store(
                 99 - (19 * queued.keys.len() / queued.total_keys.max(1)) as u8,
                 Ordering::Relaxed,
             );
             if !blocking {
+                if slice_deadline.is_some_and(|end| std::time::Instant::now() < end) {
+                    continue;
+                }
                 return Ok(());
             }
         }
@@ -754,7 +1030,8 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             let stale = queued.page.single_view.is_some_and(|view| view != exterior);
             let reverse = (request.center - z).abs()
                 > stride_margin(self.sources.viewing.metres()) * 1.1
-                && ((request.center - z) * speed < 0. || track_anchor.is_some())
+                && ((request.center - z) * speed < 0.
+                    || (track_anchor.is_some() && speed.abs() < 1.))
                 && (active.center - z).abs() < (request.center - z).abs();
             // A pending page can target a different sky after we pass a
             // short background section. Do not hold that page forever.
@@ -827,32 +1104,84 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         if std::env::var_os("OPENBVE_PAGE_PROFILE").is_some() {
             eprintln!("activate center={:.1} at {z:.1} m", request.center);
         }
-        stream.old_materials = Some(self.renderer.swap_textures(queued.textures)?);
+        let old_materials = self.renderer.swap_textures(queued.textures)?;
         if let Some(previous) = &mut self.resident {
             queued.page.assets.continue_cab(&mut previous.assets);
         }
         if let Some(previous) = self.resident.replace(queued.page) {
-            let peak = self.device.memory_report();
-            crate::debug::info(
-                "rhi",
-                format!(
-                    "page swap {:.1} -> {:.1} m, retiring {} BLAS, peak {}",
-                    previous.center,
-                    request.center,
-                    previous.page.resident_blas(),
-                    peak.map_or_else(|| "unreported".into(), |m| m.summary())
-                ),
-            );
-            stream.retiring = Some(Retiring {
-                center: previous.center,
-                started: std::time::Instant::now(),
-                blas: previous.page.resident_blas(),
-                peak,
-            });
-            stream.retired = Some(previous.page);
-            let _ = std::thread::Builder::new()
-                .name("release-page".into())
-                .spawn(move || drop((previous.assets, previous.models)));
+            let train_z = train.position();
+            let viewing = self.sources.viewing.metres();
+            let previous_covers_train = previous.single_view.is_none()
+                && !PageCoverage {
+                    center: previous.center,
+                    viewing,
+                }
+                .outside(train_z)
+                && !sky_changed(&self.route, previous.center, train_z);
+            let next_covers_train = !PageCoverage {
+                center: request.center,
+                viewing,
+            }
+            .outside(train_z)
+                && !sky_changed(&self.route, request.center, train_z);
+            let park_train_page = track_anchor.is_some()
+                && previous_covers_train
+                && !next_covers_train
+                && self.standby.is_none()
+                && standby_allowed(
+                    previous.single_view.is_none(),
+                    self.sources.page_target,
+                    self.sources.budget,
+                    self.device.memory_report().is_some_and(|m| m.over_budget()),
+                );
+            if park_train_page {
+                match old_materials.into_parked() {
+                    Ok(materials) => {
+                        let center = previous.center;
+                        self.standby = Some(Standby {
+                            page: previous,
+                            materials,
+                        });
+                        crate::debug::info(
+                            "rhi",
+                            format!(
+                                "parked train page {center:.1} m during F3/F4 flight to {:.1} m",
+                                request.center
+                            ),
+                        );
+                    }
+                    Err(_) => {
+                        let _ = std::thread::Builder::new()
+                            .name("release-page".into())
+                            .spawn(move || drop((previous.assets, previous.models)));
+                    }
+                }
+            } else {
+                stream.old_materials = Some(old_materials);
+                let peak = self.device.memory_report();
+                crate::debug::info(
+                    "rhi",
+                    format!(
+                        "page swap {:.1} -> {:.1} m, retiring {} BLAS, peak {}",
+                        previous.center,
+                        request.center,
+                        previous.page.resident_blas(),
+                        peak.map_or_else(|| "unreported".into(), |m| m.summary())
+                    ),
+                );
+                stream.retiring = Some(Retiring {
+                    center: previous.center,
+                    started: std::time::Instant::now(),
+                    blas: previous.page.resident_blas(),
+                    peak,
+                });
+                stream.retired = Some(previous.page);
+                let _ = std::thread::Builder::new()
+                    .name("release-page".into())
+                    .spawn(move || drop((previous.assets, previous.models)));
+            }
+        } else {
+            stream.old_materials = Some(old_materials);
         }
         stream.request = None;
         stream.progress.store(100, Ordering::Relaxed);
@@ -862,6 +1191,13 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
 
 fn stride_margin(viewing: f64) -> f64 {
     PAGE_MARGIN.max(viewing * 0.375)
+}
+
+/// Permit parking a standby GPU page only when the active page fits in the
+/// paired-page interactive budget (half the texture ceiling) and VRAM is not
+/// oversubscribed.
+fn standby_allowed(joint_view: bool, page_target: u64, budget: u64, over_budget: bool) -> bool {
+    joint_view && page_target < budget && !over_budget
 }
 
 /// Bounded retirement spreads BLAS frees over redraws to avoid hitches.
@@ -1081,5 +1417,33 @@ mod tests {
         assert_eq!(page.time_factor(1349., 20., 5.), 5.);
         assert_eq!(page.time_factor(1350., 20., 5.), 1.);
         assert_eq!(page.time_factor(1450., 20., 5.), 0.);
+    }
+
+    #[test]
+    fn track_camera_flight_velocity_tracks_direction_and_decays_at_rest() {
+        let mut pace = PagePace::default();
+        assert_eq!(pace.observe_anchor(Some(1000.)), 0.);
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let forward = pace.observe_anchor(Some(1001.));
+        assert!(
+            forward > 1.,
+            "expected positive flight velocity, got {forward}"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let reverse = pace.observe_anchor(Some(1000.));
+        assert!(
+            reverse < -1.,
+            "expected negative flight velocity, got {reverse}"
+        );
+        assert_eq!(pace.observe_anchor(None), 0.);
+    }
+
+    #[test]
+    fn standby_page_parking_respects_paired_budget_and_vram_pressure() {
+        let budget = 8u64 << 30;
+        assert!(standby_allowed(true, budget / 2, budget, false));
+        assert!(!standby_allowed(false, budget / 2, budget, false));
+        assert!(!standby_allowed(true, budget, budget, false));
+        assert!(!standby_allowed(true, budget / 2, budget, true));
     }
 }

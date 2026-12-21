@@ -304,6 +304,22 @@ pub trait Display {
         Ok(())
     }
     fn reposition(&mut self);
+    fn reposition_for(&mut self, _z: f64) {
+        self.reposition();
+    }
+    fn ensure_camera_page(&mut self, z: f64, exterior: bool) -> bool {
+        let Some(active) = self.coverage() else {
+            return true;
+        };
+        if active.outside(z) {
+            if self.incoming_covers(z, exterior) {
+                return false;
+            }
+            self.reposition();
+            return true;
+        }
+        false
+    }
     fn coverage(&self) -> Option<PageCoverage>;
     fn incoming_covers(&self, _z: f64, _exterior: bool) -> bool {
         false
@@ -343,6 +359,12 @@ pub struct Resident<D: AccelerationDevice> {
     models: Models,
     page: RoutePage<'static, D>,
 }
+/// One off-screen GPU page kept within the existing two-page VRAM budget so
+/// distant F3/F4 look-aways and station jumps can snap back in <1 ms.
+pub struct Standby<D: AccelerationDevice> {
+    page: Resident<D>,
+    materials: openbve_render::ParkedMaterials<D>,
+}
 pub struct Graphics<'a, D: AccelerationDevice + DesktopDevice> {
     pub inspector: inspect::Inspector,
     pub presenter: Option<D::Swapchain>,
@@ -350,6 +372,7 @@ pub struct Graphics<'a, D: AccelerationDevice + DesktopDevice> {
     pub renderer: LitRenderer<D>,
     pub sources: Sources,
     pub resident: Option<Resident<D>>,
+    pub standby: Option<Standby<D>>,
     pub device: &'a D,
     pub route: std::sync::Arc<Route>,
     pub streaming: Streaming<D>,
@@ -435,14 +458,64 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         &self.cab_draws
     }
     fn reposition(&mut self) {
-        // The swapchain belongs to the window. A station jump releases
-        // camera history, ping-pong storage and page resources only.
+        // The swapchain belongs to the window. A hard reset (such as a graphics
+        // setting change) releases both active and standby GPU pages while
+        // keeping the session's decoded CPU source cache (ExteriorCache, meshes, images).
         self.last_camera = None;
         self.previous.clear();
         self.overlay.reposition();
+        self.standby = None;
         self.renderer.release_page();
-        self.streaming = Default::default();
+        self.streaming.reposition();
         self.resident = None;
+    }
+    fn reposition_for(&mut self, z: f64) {
+        if self
+            .resident
+            .as_ref()
+            .is_some_and(|active| self.page_covers(active, z, false))
+        {
+            self.last_camera = None;
+            self.previous.clear();
+            self.overlay.reposition();
+            self.renderer.reset();
+            self.streaming.cancel_in_flight();
+            if let Some(resident) = &mut self.resident {
+                resident.assets.reset_for_jump();
+            }
+            return;
+        }
+        if self.try_swap_standby(z, false, true) {
+            return;
+        }
+        self.park_and_reposition(true);
+    }
+    fn ensure_camera_page(&mut self, z: f64, exterior: bool) -> bool {
+        if self.sources.route.is_none() {
+            return self.resident.is_none();
+        }
+        let viewing = self.sources.viewing.metres();
+        if let Some(active) = &self.resident {
+            let coverage = PageCoverage {
+                center: active.center,
+                viewing,
+            };
+            if !coverage.outside(z) {
+                return false;
+            }
+            if self.incoming_covers(z, exterior) {
+                return false;
+            }
+            if self.try_swap_standby(z, exterior, false) {
+                return false;
+            }
+            self.park_and_reposition(false);
+            return true;
+        }
+        if self.try_swap_standby(z, exterior, false) {
+            return false;
+        }
+        true
     }
     fn pump(&mut self, t: &Train) -> Result<f64> {
         self.stream_frame(t, false, None, false, 1.)?;

@@ -217,6 +217,7 @@ pub(super) struct Bindings {
     pub modifiers: ModifiersState,
     pub single: bool,
     pub config: Option<openbve_formats::interface::Controls>,
+    pressed: std::collections::HashSet<KeyCode>,
     held: std::collections::HashMap<KeyCode, usize>,
     handle_keys: std::collections::HashMap<KeyCode, bool>,
     camera_keys: std::collections::HashMap<KeyCode, Action>,
@@ -431,6 +432,7 @@ impl Bindings {
     pub fn keyboard(&mut self, code: KeyCode, down: bool, repeat: bool) -> Option<Command> {
         use openbve_formats::interface::ControlInput;
         if !down {
+            self.pressed.remove(&code);
             self.camera_keys.remove(&code);
             if let Some(power) = self.handle_keys.remove(&code) {
                 return Some(Drive(Action::HandleReleased { power }));
@@ -442,6 +444,17 @@ impl Bindings {
             }
             return (self.security() != prev).then_some(release(index));
         }
+        let first_press = self.pressed.insert(code);
+        // Windows tracks WM_KEYDOWN KF_REPEAT per Virtual Key rather than per
+        // physical scancode. With NumLock off, holding ArrowLeft/Right/Up/Down
+        // makes Numpad4/6/8/2 (and vice versa) arrive with repeat=true because
+        // both map to VK_LEFT/VK_RIGHT/VK_UP/VK_DOWN.
+        let repeat = repeat
+            && !(first_press
+                && self
+                    .pressed
+                    .iter()
+                    .any(|&other| other != code && shares_virtual_key(code, other)));
         if self.config.is_none() {
             // Runtime passes the user configuration at window creation.
             // Standalone input tests always start from the shipped defaults.
@@ -505,9 +518,9 @@ impl Bindings {
                     @ (Action::Move(_) | Action::Roll(_) | Action::Pan(..) | Action::Zoom(_)),
                 ) = cmd
                 {
-                    if !repeat {
-                        self.camera_keys.insert(code, action);
-                    }
+                    // Idempotent insert: keep simultaneous camera keys active
+                    // even if the OS marks a shared-VK press as a repeat.
+                    self.camera_keys.insert(code, action);
                     return None;
                 }
                 return Some(cmd);
@@ -607,11 +620,41 @@ impl Bindings {
         self.blocked = 0;
         self.active.clear();
         self.modifiers = ModifiersState::empty();
+        self.pressed.clear();
         self.held.clear();
         self.handle_keys.clear();
         (0..=SUPERVISION)
             .filter_map(move |index| (previous & (1 << index) != 0).then_some(release(index)))
     }
+}
+
+fn shares_virtual_key(a: KeyCode, b: KeyCode) -> bool {
+    use KeyCode::*;
+    matches!(
+        (a, b),
+        (ArrowLeft, Numpad4)
+            | (Numpad4, ArrowLeft)
+            | (ArrowRight, Numpad6)
+            | (Numpad6, ArrowRight)
+            | (ArrowUp, Numpad8)
+            | (Numpad8, ArrowUp)
+            | (ArrowDown, Numpad2)
+            | (Numpad2, ArrowDown)
+            | (PageUp, Numpad9)
+            | (Numpad9, PageUp)
+            | (PageDown, Numpad3)
+            | (Numpad3, PageDown)
+            | (Home, Numpad7)
+            | (Numpad7, Home)
+            | (End, Numpad1)
+            | (Numpad1, End)
+            | (Insert, Numpad0)
+            | (Numpad0, Insert)
+            | (Delete, NumpadDecimal)
+            | (NumpadDecimal, Delete)
+            | (Enter, NumpadEnter)
+            | (NumpadEnter, Enter)
+    )
 }
 
 fn supervision_handle(name: &str) -> Option<bool> {
@@ -1023,6 +1066,46 @@ mod tests {
             Some(Drive(Action::HeadOut(1)))
         );
         assert_eq!(input.camera_motion().yaw, 0.);
+    }
+
+    #[test]
+    fn simultaneous_camera_rotate_and_move_survives_shared_virtual_key_repeat() {
+        let mut input = Bindings::default();
+        // With NumLock off on Windows, ArrowLeft/Numpad4 share VK_LEFT and
+        // ArrowRight/Numpad6 share VK_RIGHT, so the second press arrives with repeat=true.
+        input.keyboard(ArrowLeft, true, false);
+        input.keyboard(Numpad4, true, true);
+        let motion = input.camera_motion();
+        assert_eq!(motion.yaw, -1.);
+        assert_eq!(motion.translation.x, -1.);
+        input.keyboard(ArrowLeft, false, false);
+        let motion = input.camera_motion();
+        assert_eq!(motion.yaw, 0.);
+        assert_eq!(motion.translation.x, -1.);
+        input.keyboard(Numpad4, false, false);
+        assert_eq!(input.camera_motion().translation.x, 0.);
+
+        // Reverse order: hold Numpad6 (move right), then press ArrowRight (rotate right).
+        input.keyboard(Numpad6, true, false);
+        input.keyboard(ArrowRight, true, true);
+        let motion = input.camera_motion();
+        assert_eq!(motion.yaw, 1.);
+        assert_eq!(motion.translation.x, 1.);
+        input.keyboard(Numpad6, false, false);
+        input.keyboard(ArrowRight, false, false);
+        assert_eq!(input.camera_motion().yaw, 0.);
+        assert_eq!(input.camera_motion().translation.x, 0.);
+
+        // Shared-VK digital commands (Home + Numpad7 POI next) also fire on initial press.
+        assert_eq!(
+            input.keyboard(Home, true, false),
+            Some(Drive(Action::Key(3, true)))
+        );
+        assert_eq!(
+            input.keyboard(Numpad7, true, true),
+            Some(Drive(Action::PointOfInterest))
+        );
+        assert_eq!(input.keyboard(Numpad7, true, true), None);
     }
 
     #[test]

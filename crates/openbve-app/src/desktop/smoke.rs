@@ -121,6 +121,7 @@ fn exercise_mode<D: AccelerationDevice + PresentDevice>(
             page_target: 32 << 20,
         },
         resident: None,
+        standby: None,
         device: &device,
         route: route.clone(),
         streaming: Default::default(),

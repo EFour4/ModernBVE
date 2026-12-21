@@ -1273,7 +1273,8 @@ impl Engine<'_> {
         self.finish_jump(c)
     }
     fn finish_jump(&mut self, c: Controls) -> Result<()> {
-        self.display.reposition();
+        let destination = self.train()?.position();
+        self.display.reposition_for(destination);
         self.audio.flush_output();
         self.audio.reset_announcements();
         self.actual = c;
@@ -1352,17 +1353,9 @@ impl Engine<'_> {
         } else {
             self.train()?.position()
         };
-        let Some(active) = self.display.coverage() else {
-            return Ok(true);
-        };
-        if active.outside(z) {
-            if self.display.incoming_covers(z, self.camera != Camera::Cab) {
-                return Ok(false);
-            }
-            self.display.reposition();
-            return Ok(true);
-        }
-        Ok(false)
+        Ok(self
+            .display
+            .ensure_camera_page(z, self.camera != Camera::Cab))
     }
     pub fn preload(&mut self, window: std::sync::Arc<winit::window::Window>) -> Result<bool> {
         let t = self.world.train(self.id).context("missing train")?;

@@ -295,6 +295,9 @@ pub(crate) struct Materials<D: Device> {
     layers: Vec<Layer>,
 }
 
+/// Resident material arrays and pipeline parked off-screen for an instant page swap.
+pub struct ParkedMaterials<D: Device>(pub(crate) Materials<D>);
+
 pub(crate) const MATERIAL_WORDS: usize = 10;
 
 /// Leave memory for the active and incoming pages, geometry, acceleration
@@ -364,8 +367,26 @@ impl PreparedTextures {
         focus: &[ImageId],
         detail: &[ImageId],
     ) -> Result<Self> {
-        let (arrays, layers, masks) =
-            prepare_ranked(images, target.min(budget), budget, pinned, focus, detail)?;
+        Self::prioritized_with_focus_mode(images, target, budget, pinned, focus, detail, false)
+    }
+    pub fn prioritized_with_focus_mode(
+        images: Vec<RawImageRgba8>,
+        target: u64,
+        budget: u64,
+        pinned: &[ImageId],
+        focus: &[ImageId],
+        detail: &[ImageId],
+        foreground: bool,
+    ) -> Result<Self> {
+        let (arrays, layers, masks) = prepare_ranked(
+            images,
+            target.min(budget),
+            budget,
+            pinned,
+            focus,
+            detail,
+            foreground,
+        )?;
         let lookup = groups::lookup_shader(arrays.len());
         let source = [
             crate::texture::SAMPLE_WGSL,
@@ -506,6 +527,10 @@ impl<D: Device> TextureUpload<D> {
     }
     pub(crate) fn finish(self) -> Result<Materials<D>> {
         self.ready.ok_or(Invalid("material upload incomplete"))
+    }
+    /// Extract completed materials so the caller can park a resident page off-screen.
+    pub fn into_parked(self) -> Result<ParkedMaterials<D>> {
+        self.finish().map(ParkedMaterials)
     }
 }
 
@@ -656,7 +681,7 @@ fn prepare(
     budget: u64,
     pinned: &[ImageId],
 ) -> Result<(Vec<TextureArray>, Vec<Layer>, Vec<u32>)> {
-    prepare_ranked(images, target, budget, pinned, &[], &[])
+    prepare_ranked(images, target, budget, pinned, &[], &[], false)
 }
 fn prepare_ranked(
     images: Vec<RawImageRgba8>,
@@ -665,6 +690,7 @@ fn prepare_ranked(
     pinned: &[ImageId],
     focus: &[ImageId],
     detail: &[ImageId],
+    foreground: bool,
 ) -> Result<(Vec<TextureArray>, Vec<Layer>, Vec<u32>)> {
     let mut keep = vec![false; images.len()];
     for &ImageId(id) in pinned {
@@ -795,8 +821,10 @@ fn prepare_ranked(
         let total = layer_bytes
             .checked_mul(job.len())
             .ok_or(Invalid("texture array allocation"))?;
-        array.rgba.clear();
-        array.rgba.resize(total, 0);
+        // Use alloc_zeroed (OS demand-zeroed virtual pages) instead of
+        // single-threaded Vec::resize so page faults execute in parallel across
+        // the mip worker threads when filling each layer slice.
+        array.rgba = vec![0; total];
         let (width, height) = (array.width, array.height);
         for (image, dst) in job
             .into_iter()
@@ -811,7 +839,12 @@ fn prepare_ranked(
             .cmp(&a.3.len().max(a.2.rgba.len()))
     });
     std::thread::scope(|scope| -> Result<()> {
-        let count = openbve_rhi::hardware::workers().max(1);
+        let count = if foreground {
+            openbve_rhi::hardware::loading_workers()
+        } else {
+            openbve_rhi::hardware::workers()
+        }
+        .max(1);
         let mut batches: Vec<Vec<_>> = (0..count).map(|_| Vec::new()).collect();
         let mut loads = vec![0u64; count];
         for task in tasks {
@@ -830,7 +863,9 @@ fn prepare_ranked(
                 std::thread::Builder::new()
                     .name("page-mips".into())
                     .spawn_scoped(scope, move || {
-                        openbve_rhi::hardware::background();
+                        if !foreground {
+                            openbve_rhi::hardware::background();
+                        }
                         batch
                             .into_iter()
                             .try_for_each(|(w, h, image, dst)| fill_layer(w, h, image, dst))
@@ -992,8 +1027,15 @@ mod tests {
             transparency: TransparencyClass::Opaque,
         };
         for (limit, full) in [(1 << 19, true), (1 << 17, false)] {
-            let (_, layers, _) =
-                prepare_ranked(vec![sheet.clone()], limit, limit, &[], &[], &[ImageId(0)])?;
+            let (_, layers, _) = prepare_ranked(
+                vec![sheet.clone()],
+                limit,
+                limit,
+                &[],
+                &[],
+                &[ImageId(0)],
+                false,
+            )?;
             assert_eq!(layers[0].residency.first_mip == 0, full);
         }
         Ok(())

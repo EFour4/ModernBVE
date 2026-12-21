@@ -160,6 +160,26 @@ impl<D: AccelerationDevice> LitRenderer<D> {
         self.pool = scene::Pool::new();
         self.base.materials = crate::material::Materials::empty();
     }
+    /// Park the active page's texture arrays and pipeline off-screen without
+    /// releasing ping-pong storage so a return jump can restore it immediately.
+    pub fn park_page_materials(&mut self) -> crate::ParkedMaterials<D> {
+        self.reset();
+        self.pool = scene::Pool::new();
+        crate::ParkedMaterials(std::mem::replace(
+            &mut self.base.materials,
+            crate::material::Materials::empty(),
+        ))
+    }
+    /// Swap active and parked page materials on an instant camera/station switch.
+    pub fn swap_parked_materials(&mut self, parked: &mut crate::ParkedMaterials<D>) {
+        std::mem::swap(&mut self.base.materials, &mut parked.0);
+        self.reset();
+    }
+    /// Restore parked materials directly when no resident page is currently active.
+    pub fn install_parked_materials(&mut self, parked: crate::ParkedMaterials<D>) {
+        self.base.materials = parked.0;
+        self.reset();
+    }
     pub fn set_diagnostics(&mut self, settings: crate::Diagnostics) {
         let mut previous = self.base.diagnostics;
         previous.pick = settings.pick;

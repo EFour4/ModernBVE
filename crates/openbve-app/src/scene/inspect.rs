@@ -322,6 +322,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             self.sources.temporal = temporal;
         }
         if let Some(mut new) = replacement {
+            self.drop_standby("lighting mode changed");
             new.take_materials(&mut self.renderer);
             self.renderer = new;
         }

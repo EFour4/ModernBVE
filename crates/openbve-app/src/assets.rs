@@ -2,7 +2,10 @@ use anyhow::{Context, Result};
 use glam::DVec3;
 use openbve_formats::{
     Material, RawImageRgba8, StaticMesh32,
-    animated::{AnimationFrame, AnimationInstance, ObjectBlock, TextureOverride, load_animated},
+    animated::{
+        AnimatedCollection, AnimationFrame, AnimationInstance, ObjectBlock, TextureOverride,
+        load_animated,
+    },
     mesh::read_mesh,
     route::{Object, RailId, Route},
     texture::TextureSlot,
@@ -66,13 +69,14 @@ use std::{
     cell::RefCell,
     collections::HashMap,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 
 #[derive(Default)]
 pub struct Assets {
     traffic: Vec<traffic::Service>,
     viewing: ViewingDistance,
+    foreground: bool,
     background: Vec<Part>,
     cab: Vec<Instance>,
     interiors: HashMap<usize, Vec<Instance>>,
@@ -182,30 +186,226 @@ struct Textures {
     sources: HashMap<u32, Arc<Path>>,
     speakers: HashMap<PathBuf, Vec<Arc<crate::sound::world::Speaker>>>,
     legacy_lighting: bool,
+    skip_image_cache: bool,
     report: LoadReport,
     missing_states: std::collections::BTreeMap<(PathBuf, String), Vec<usize>>,
     images: Vec<RawImageRgba8>,
     ids: HashMap<TextureKey, Option<ImageId>>,
-    previous: PageCache,
-    current: PageCache,
+    cache: PageCache,
     prototypes: HashMap<(PathBuf, [bool; 2]), Vec<Part>>,
 }
 
-/// Decoded sources for the immediately adjacent page. Never shared between
-/// routes, and never retains page-local image IDs, GPU handles or animation.
-#[derive(Default)]
+/// Thread-safe session source cache shared across streamed pages, station
+/// jumps, and F3/F4 camera repositions within a single route session. Never
+/// shared between routes, and never retains page-local image IDs, GPU handles,
+/// or animation clocks.
+#[derive(Clone, Default)]
 pub(super) struct PageCache {
-    meshes: HashMap<PathBuf, StaticMesh32>,
-    images: HashMap<TextureKey, RawImageRgba8>,
-    exterior: Option<ExteriorCache>,
-    bytes: usize,
-    limit: usize,
+    inner: Arc<Mutex<SessionCache>>,
+}
+
+#[derive(Default)]
+struct SessionCache {
+    exterior: Option<Arc<ExteriorCache>>,
+    meshes: HashMap<(PathBuf, bool), (u64, usize, Arc<StaticMesh32>)>,
+    animated: HashMap<(PathBuf, bool), (u64, usize, Arc<AnimatedCollection>)>,
+    images: HashMap<TextureKey, (u64, RawImageRgba8)>,
+    tick: u64,
+    mesh_bytes: usize,
+    mesh_limit: usize,
+    image_bytes: usize,
+    image_limit: usize,
+}
+
+fn mesh_size_bytes(mesh: &StaticMesh32) -> usize {
+    std::mem::size_of_val(mesh.vertices.as_slice())
+        + std::mem::size_of_val(mesh.indices.as_slice())
+        + std::mem::size_of_val(mesh.batches.as_slice())
+}
+
+fn animated_size_bytes(collection: &AnimatedCollection) -> usize {
+    collection
+        .objects
+        .iter()
+        .chain(collection.sounds.iter().filter_map(|s| s.object.as_ref()))
+        .flat_map(|o| o.states.iter().flatten())
+        .map(mesh_size_bytes)
+        .sum::<usize>()
+        .max(256)
+}
+
+impl SessionCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.saturating_add(1);
+        self.tick
+    }
+    fn evict_meshes(&mut self, needed: usize) {
+        while self.mesh_bytes.saturating_add(needed) > self.mesh_limit {
+            let oldest_mesh = self
+                .meshes
+                .iter()
+                .min_by_key(|(_, (tick, _, _))| *tick)
+                .map(|(k, (tick, _, _))| (*tick, k.clone()));
+            let oldest_anim = self
+                .animated
+                .iter()
+                .min_by_key(|(_, (tick, _, _))| *tick)
+                .map(|(k, (tick, _, _))| (*tick, k.clone()));
+            match (oldest_mesh, oldest_anim) {
+                (Some((mt, mk)), Some((at, _))) if mt <= at => {
+                    if let Some((_, bytes, _)) = self.meshes.remove(&mk) {
+                        self.mesh_bytes = self.mesh_bytes.saturating_sub(bytes);
+                    }
+                }
+                (_, Some((_, ak))) => {
+                    if let Some((_, bytes, _)) = self.animated.remove(&ak) {
+                        self.mesh_bytes = self.mesh_bytes.saturating_sub(bytes);
+                    }
+                }
+                (Some((_, mk)), None) => {
+                    if let Some((_, bytes, _)) = self.meshes.remove(&mk) {
+                        self.mesh_bytes = self.mesh_bytes.saturating_sub(bytes);
+                    }
+                }
+                (None, None) => break,
+            }
+        }
+    }
+    fn evict_images(&mut self, needed: usize) {
+        while self.image_bytes.saturating_add(needed) > self.image_limit {
+            let Some(oldest) = self
+                .images
+                .iter()
+                .min_by_key(|(_, (tick, _))| *tick)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some((_, image)) = self.images.remove(&oldest) {
+                self.image_bytes = self.image_bytes.saturating_sub(image.rgba.len());
+            }
+        }
+    }
+}
+
+impl PageCache {
+    fn lock(&self) -> std::sync::MutexGuard<'_, SessionCache> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+    fn configure(&self, budget: u64) {
+        let mut cache = self.lock();
+        cache.image_limit = (budget / 4).min(1024 << 20) as usize;
+        cache.mesh_limit = (budget / 8).min(256 << 20) as usize;
+        cache.evict_images(0);
+        cache.evict_meshes(0);
+    }
+    fn image_limit(&self) -> usize {
+        self.lock().image_limit
+    }
+    fn exterior(&self, legacy_lighting: bool) -> Option<Arc<ExteriorCache>> {
+        self.lock()
+            .exterior
+            .as_ref()
+            .filter(|e| e.legacy_lighting == legacy_lighting)
+            .cloned()
+    }
+    fn set_exterior(&self, ext: Arc<ExteriorCache>) {
+        self.lock().exterior = Some(ext);
+    }
+    fn get_image(&self, key: &TextureKey) -> Option<RawImageRgba8> {
+        let mut cache = self.lock();
+        let tick = cache.next_tick();
+        let (entry_tick, image) = cache.images.get_mut(key)?;
+        *entry_tick = tick;
+        Some(image.clone())
+    }
+    fn put_image(&self, key: TextureKey, image: RawImageRgba8) {
+        let bytes = image.rgba.len();
+        let mut cache = self.lock();
+        if bytes == 0 || bytes > cache.image_limit || cache.images.contains_key(&key) {
+            return;
+        }
+        cache.evict_images(bytes);
+        let tick = cache.next_tick();
+        cache.image_bytes = cache.image_bytes.saturating_add(bytes);
+        cache.images.insert(key, (tick, image));
+    }
+    fn get_mesh(&self, path: &Path, legacy_lighting: bool) -> Option<Arc<StaticMesh32>> {
+        let mut cache = self.lock();
+        let tick = cache.next_tick();
+        let (entry_tick, _, mesh) = cache.meshes.get_mut(&(path.to_owned(), legacy_lighting))?;
+        *entry_tick = tick;
+        Some(Arc::clone(mesh))
+    }
+    fn put_mesh(&self, path: PathBuf, legacy_lighting: bool, mesh: Arc<StaticMesh32>) {
+        let bytes = mesh_size_bytes(&mesh);
+        let mut cache = self.lock();
+        let key = (path, legacy_lighting);
+        if bytes > cache.mesh_limit || cache.meshes.contains_key(&key) {
+            return;
+        }
+        cache.evict_meshes(bytes);
+        let tick = cache.next_tick();
+        cache.mesh_bytes = cache.mesh_bytes.saturating_add(bytes);
+        cache.meshes.insert(key, (tick, bytes, mesh));
+    }
+    fn get_animated(&self, path: &Path, legacy_lighting: bool) -> Option<Arc<AnimatedCollection>> {
+        let mut cache = self.lock();
+        let tick = cache.next_tick();
+        let (entry_tick, _, collection) = cache
+            .animated
+            .get_mut(&(path.to_owned(), legacy_lighting))?;
+        *entry_tick = tick;
+        Some(Arc::clone(collection))
+    }
+    fn put_animated(&self, path: PathBuf, legacy_lighting: bool, col: Arc<AnimatedCollection>) {
+        let bytes = animated_size_bytes(&col);
+        let mut cache = self.lock();
+        let key = (path, legacy_lighting);
+        if bytes > cache.mesh_limit || cache.animated.contains_key(&key) {
+            return;
+        }
+        cache.evict_meshes(bytes);
+        let tick = cache.next_tick();
+        cache.mesh_bytes = cache.mesh_bytes.saturating_add(bytes);
+        cache.animated.insert(key, (tick, bytes, col));
+    }
+    #[cfg(test)]
+    fn exterior_atlas_indices(&self) -> Option<usize> {
+        self.lock()
+            .exterior
+            .as_ref()
+            .map(|e| e.atlas.indices().len())
+    }
+    #[cfg(test)]
+    fn cached_bytes(&self) -> usize {
+        let cache = self.lock();
+        let ext_bytes = cache.exterior.as_ref().map_or(0, |ext| {
+            std::mem::size_of_val(ext.atlas.vertex_words())
+                + std::mem::size_of_val(ext.atlas.indices())
+                + ext
+                    .images
+                    .as_ref()
+                    .map_or(0, |imgs| imgs.iter().map(|i| i.rgba.len()).sum::<usize>())
+        });
+        cache.image_bytes + cache.mesh_bytes + ext_bytes
+    }
+    #[cfg(test)]
+    fn clear_exterior_images(&self) {
+        if let Some(ext) = self.lock().exterior.as_mut() {
+            Arc::make_mut(ext).images = None;
+        }
+    }
 }
 
 // The consist never changes within a route session. Keeping it at the
 // beginning of each CPU atlas preserves meshlet offsets and image IDs, even
 // when the rest of the page changes. No GPU handles or animation clocks.
+#[derive(Clone)]
 struct ExteriorCache {
+    legacy_lighting: bool,
     sources: HashMap<u32, Arc<Path>>,
     atlas: MeshAtlas,
     models: HashMap<PathBuf, Vec<Arc<Model>>>,
@@ -213,11 +413,10 @@ struct ExteriorCache {
     ids: HashMap<TextureKey, Option<ImageId>>,
     images: Option<Vec<RawImageRgba8>>,
     report: LoadReport,
-    bytes: usize,
 }
 
 impl ExteriorCache {
-    fn restore_images(&self) -> Option<Vec<RawImageRgba8>> {
+    fn restore_images(&self, foreground: bool) -> Option<Vec<RawImageRgba8>> {
         if let Some(images) = &self.images {
             return Some(images.clone());
         }
@@ -230,7 +429,11 @@ impl ExteriorCache {
             .filter_map(|(key, id)| id.map(|i| (i.0, key)))
             .collect();
         keys.sort_unstable_by_key(|(id, _)| *id);
-        let workers = openbve_rhi::hardware::workers();
+        let workers = if foreground {
+            openbve_rhi::hardware::loading_workers()
+        } else {
+            openbve_rhi::hardware::workers()
+        };
         std::thread::scope(|scope| {
             let mut jobs = Vec::new();
             for chunk in keys.chunks(keys.len().div_ceil(workers).max(1)) {
@@ -238,7 +441,9 @@ impl ExteriorCache {
                     std::thread::Builder::new()
                         .name("train-textures".into())
                         .spawn_scoped(scope, move || {
-                            openbve_rhi::hardware::background();
+                            if !foreground {
+                                openbve_rhi::hardware::background();
+                            }
                             chunk
                                 .iter()
                                 .map(|(_, key)| {
@@ -313,16 +518,15 @@ impl Textures {
         if let Some(id) = self.ids.get(&key) {
             return *id;
         }
-        let loaded = match self.previous.images.remove(&key) {
+        let cached = self.cache.get_image(&key);
+        let loaded = match cached {
             Some(image) => Ok(Some(image)),
             None => material.load_texture(slot),
         };
         let id = match loaded {
             Ok(Some(image)) => {
-                let bytes = image.rgba.len();
-                if bytes <= self.current.limit.saturating_sub(self.current.bytes) {
-                    self.current.bytes += bytes;
-                    self.current.images.insert(key.clone(), image.clone());
+                if !self.skip_image_cache {
+                    self.cache.put_image(key.clone(), image.clone());
                 }
                 let id = ImageId(self.images.len());
                 self.images.push(image);
@@ -350,6 +554,25 @@ impl Textures {
         atlas: &mut MeshAtlas,
         mesh: &StaticMesh32,
         repeat: [bool; 2],
+    ) -> Result<Vec<Part>> {
+        self.parts_inner(atlas, mesh, repeat, false)
+    }
+
+    pub(super) fn parts_no_shadow(
+        &mut self,
+        atlas: &mut MeshAtlas,
+        mesh: &StaticMesh32,
+        repeat: [bool; 2],
+    ) -> Result<Vec<Part>> {
+        self.parts_inner(atlas, mesh, repeat, true)
+    }
+
+    fn parts_inner(
+        &mut self,
+        atlas: &mut MeshAtlas,
+        mesh: &StaticMesh32,
+        repeat: [bool; 2],
+        no_shadow: bool,
     ) -> Result<Vec<Part>> {
         let mut parts = Vec::new();
         // An authored empty prototype (e.g. null.csv) hides just this state.
@@ -382,6 +605,7 @@ impl Textures {
                 self.resolve(m, TextureSlot::Nighttime),
             );
             material.cull_back_face = !batch.double_sided;
+            material.no_shadow |= no_shadow;
             let wrap = m.wrap.unwrap_or(inferred);
             material.wrap = [wrap[0] || repeat[0], wrap[1] || repeat[1]];
             parts.extend(lod.meshlets.into_iter().map(|meshlet| Part {
@@ -393,34 +617,56 @@ impl Textures {
         Ok(parts)
     }
 
+    pub(super) fn load_animated_cached(&self, path: &Path) -> Result<Arc<AnimatedCollection>> {
+        if let Some(collection) = self.cache.get_animated(path, self.legacy_lighting) {
+            return Ok(collection);
+        }
+        let mut collection = load_animated(path, None)?;
+        for object in collection.objects.iter_mut().chain(
+            collection
+                .sounds
+                .iter_mut()
+                .filter_map(|s| s.object.as_mut()),
+        ) {
+            for (slot, source) in object.states.iter_mut().zip(&object.sources) {
+                if let (Some(mesh), Some(source)) = (slot.as_mut(), source.as_deref()) {
+                    mesh.apply_legacy_lighting(source, self.legacy_lighting);
+                }
+            }
+        }
+        let collection = Arc::new(collection);
+        self.cache.put_animated(
+            path.to_owned(),
+            self.legacy_lighting,
+            Arc::clone(&collection),
+        );
+        Ok(collection)
+    }
+
     fn load(&mut self, atlas: &mut MeshAtlas, path: &Path) -> Result<Vec<Model>> {
         if !path
             .extension()
             .is_some_and(|e| e.eq_ignore_ascii_case("animated"))
         {
-            let mesh = match self.previous.meshes.remove(path) {
+            let mesh = match self.cache.get_mesh(path, self.legacy_lighting) {
                 Some(mesh) => mesh,
                 None => {
                     let mut mesh = read_mesh(path)?;
                     mesh.apply_legacy_lighting(path, self.legacy_lighting);
+                    let mesh = Arc::new(mesh);
+                    self.cache
+                        .put_mesh(path.to_owned(), self.legacy_lighting, Arc::clone(&mesh));
                     mesh
                 }
             };
             let parts = self.parts(atlas, &mesh, [false; 2])?;
             self.remember(&parts, path);
-            let bytes = std::mem::size_of_val(mesh.vertices.as_slice())
-                + std::mem::size_of_val(mesh.indices.as_slice())
-                + std::mem::size_of_val(mesh.batches.as_slice());
-            if bytes <= self.current.limit.saturating_sub(self.current.bytes) {
-                self.current.bytes += bytes;
-                self.current.meshes.insert(path.to_owned(), mesh);
-            }
             return Ok(vec![Model {
                 declaration: None,
                 states: vec![parts],
             }]);
         }
-        let collection = load_animated(path, None)?;
+        let collection = self.load_animated_cached(path)?;
 
         if !collection.sounds.is_empty() {
             let speakers = collection
@@ -430,11 +676,11 @@ impl Textures {
                 .collect();
             self.speakers.insert(path.to_owned(), speakers);
         }
-        for warning in collection.warnings {
+        for warning in &collection.warnings {
             if warning.message.starts_with("state ") && warning.message.ends_with(": missing asset")
             {
                 self.missing_states
-                    .entry((warning.path, warning.message))
+                    .entry((warning.path.clone(), warning.message.clone()))
                     .or_default()
                     .push(warning.line);
                 continue;
@@ -454,30 +700,32 @@ impl Textures {
         }
         let objects = collection
             .objects
-            .into_iter()
-            .chain(collection.sounds.into_iter().filter_map(|s| s.object));
+            .iter()
+            .chain(collection.sounds.iter().filter_map(|s| s.object.as_ref()));
         let mut models = Vec::new();
         for object in objects {
             let repeat = object.declaration.texture_repeat();
             let mut states = Vec::new();
-            for (slot, source) in object.states.into_iter().zip(object.sources) {
-                let Some(mut mesh) = slot else {
+            for (slot, source) in object.states.iter().zip(&object.sources) {
+                let Some(mesh) = slot.as_ref() else {
                     states.push(Vec::new());
                     continue;
                 };
-                let key = (source.context("missing animated state source")?, repeat);
+                let key = (
+                    source.clone().context("missing animated state source")?,
+                    repeat,
+                );
                 if let Some(parts) = self.prototypes.get(&key) {
                     states.push(parts.clone());
                 } else {
-                    mesh.apply_legacy_lighting(&key.0, self.legacy_lighting);
-                    let parts = self.parts(atlas, &mesh, repeat)?;
+                    let parts = self.parts(atlas, mesh, repeat)?;
                     self.remember(&parts, &key.0);
                     self.prototypes.insert(key, parts.clone());
                     states.push(parts);
                 }
             }
             models.push(Model {
-                declaration: Some(object.declaration),
+                declaration: Some(object.declaration.clone()),
                 states,
             });
         }
@@ -500,14 +748,16 @@ impl Assets {
     pub(super) fn set_legacy_lighting(&mut self, enabled: bool) {
         self.textures.legacy_lighting = enabled;
     }
-    pub(super) fn reuse_sources(&mut self, previous: PageCache, budget: u64) {
-        self.textures.previous = previous;
-        self.textures.current.limit = (budget / 8).min(512 << 20) as usize;
+    pub(super) fn set_foreground(&mut self, foreground: bool) {
+        self.foreground = foreground;
+    }
+    pub(super) fn reuse_sources(&mut self, cache: PageCache, budget: u64) {
+        cache.configure(budget);
+        self.textures.cache = cache;
     }
 
     pub(super) fn finish_sources(&mut self) -> PageCache {
-        self.textures.previous = PageCache::default();
-        std::mem::take(&mut self.textures.current)
+        self.textures.cache.clone()
     }
     pub fn with_viewing(viewing: ViewingDistance) -> Self {
         Self {
@@ -560,8 +810,8 @@ impl Assets {
         let Some(consist) = consist else {
             return MeshAtlas::default();
         };
-        if let Some(cache) = self.textures.previous.exterior.take()
-            && let Some(images) = cache.restore_images()
+        if let Some(cache) = self.textures.cache.exterior(self.textures.legacy_lighting)
+            && let Some(images) = cache.restore_images(self.foreground)
         {
             let atlas = cache.atlas.clone();
             self.textures.sources.clone_from(&cache.sources);
@@ -570,14 +820,12 @@ impl Assets {
             self.textures.ids.clone_from(&cache.ids);
             self.textures.images = images;
             self.textures.report.clone_from(&cache.report);
-            self.textures.current.bytes = cache.bytes;
-            self.textures.current.exterior = Some(cache);
             return atlas;
         }
         let mut atlas = MeshAtlas::default();
-        // Avoid caching decoded images twice. Reserve the source-cache
-        // quota for the complete train prefix only when it fits.
-        let limit = std::mem::take(&mut self.textures.current.limit);
+        // Avoid caching decoded train exterior images twice in both
+        // ExteriorCache and the route image LRU.
+        self.textures.skip_image_cache = true;
         let mut fallback = Vec::new();
         for (index, car) in consist.cars.iter().enumerate() {
             let body = car
@@ -612,9 +860,10 @@ impl Assets {
                 fallback.join(", ")
             ));
         }
-        self.textures.current.limit = limit;
+        self.textures.skip_image_cache = false;
         self.textures.report_missing_states();
-        let mut bytes =
+        let limit = self.textures.cache.image_limit();
+        let bytes =
             std::mem::size_of_val(atlas.vertex_words()) + std::mem::size_of_val(atlas.indices());
         let pixels = self
             .textures
@@ -623,12 +872,9 @@ impl Assets {
             .map(|im| im.rgba.len())
             .sum::<usize>();
         if bytes <= limit {
-            let images = (pixels <= limit - bytes).then(|| {
-                bytes += pixels;
-                self.textures.images.clone()
-            });
-            self.textures.current.bytes = bytes;
-            self.textures.current.exterior = Some(ExteriorCache {
+            let images = (pixels <= limit - bytes).then(|| self.textures.images.clone());
+            self.textures.cache.set_exterior(Arc::new(ExteriorCache {
+                legacy_lighting: self.textures.legacy_lighting,
                 sources: self.textures.sources.clone(),
                 atlas: atlas.clone(),
                 models: self.models.clone(),
@@ -636,8 +882,7 @@ impl Assets {
                 ids: self.textures.ids.clone(),
                 images,
                 report: self.textures.report.clone(),
-                bytes,
-            });
+            }));
         }
         atlas
     }
@@ -997,6 +1242,13 @@ impl Instance {
             }),
         }
     }
+    pub(super) fn reset_animation(&mut self) {
+        if let Some(animation) = &mut self.animation {
+            let state = animation.get_mut();
+            state.frame = None;
+            state.last_time = None;
+        }
+    }
     fn append<'a>(
         &'a self,
         ctx: &Inputs,
@@ -1169,6 +1421,33 @@ impl Playback {
                 resume(current, prior);
             }
         }
+    }
+
+    /// Re-evaluate animated state and TFO schedules after jumping to a station
+    /// that is already covered by the active resident page.
+    pub fn reset_for_jump(&mut self) {
+        for instance in self
+            .cab
+            .iter_mut()
+            .chain(self.interiors.values_mut().flatten())
+            .chain(
+                self.scenery
+                    .iter_mut()
+                    .flat_map(|(_, _, items, _)| items.iter_mut()),
+            )
+            .chain(
+                self.cars
+                    .iter_mut()
+                    .flatten()
+                    .flat_map(|(_, items)| items.iter_mut()),
+            )
+        {
+            instance.reset_animation();
+        }
+        for head in &mut self.signals {
+            head.reset_animations();
+        }
+        self.reset_traffic_for_jump();
     }
 
     pub fn background(&self, eye: Pose) -> Vec<Draw<'_>> {
@@ -1538,10 +1817,10 @@ mod tests {
             let mut atlas = assets.begin_page(Some(&consist));
             assets.load_cab(&mut atlas, path, false)?;
             cache = assets.finish_sources();
-            assert!(cache.exterior.is_some());
+            assert!(cache.exterior_atlas_indices().is_some());
             if page == 1 {
                 // Replay an oversized exterior where only the atlas fits.
-                cache.exterior.as_mut().context("atlas")?.images = None;
+                cache.clear_exterior_images();
             }
             let images = assets.take_images();
             let playback = assets.playback();
@@ -1563,6 +1842,74 @@ mod tests {
             assert_eq!(current.position.0, DVec3::Z * -2.);
             assert!(part.meshlet.first_index < cab[0].meshlet.first_index);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn session_cache_survives_cancellation_and_reuses_animated_and_static_assets() -> Result<()> {
+        let folder = tempfile::tempdir()?;
+        let path = folder.path();
+        std::fs::write(path.join("extensions.cfg"), "[Car0]\nObject=body.animated")?;
+        std::fs::write(path.join("body.animated"), "[Object]\nStates=body.csv")?;
+        std::fs::write(
+            path.join("body.csv"),
+            "CreateMeshBuilder\nCube,1,1,1\nLoadTexture,body.png",
+        )?;
+        std::fs::write(path.join("panel.animated"), "[Object]\nStates=cab.csv")?;
+        std::fs::write(
+            path.join("cab.csv"),
+            "CreateMeshBuilder\nCube,1,1,1\nLoadTexture,cab.png",
+        )?;
+        std::fs::write(
+            path.join("prop.csv"),
+            "CreateMeshBuilder\nCube,1,1,1\nLoadTexture,prop.png",
+        )?;
+        for (name, rgb) in [
+            ("body.png", [10u8, 20, 30]),
+            ("cab.png", [40u8, 50, 60]),
+            ("prop.png", [70u8, 80, 90]),
+        ] {
+            image::save_buffer(path.join(name), &rgb, 1, 1, image::ColorType::Rgb8)?;
+        }
+        let consist = openbve_formats::train::read_extensions_cfg(
+            &path.join("extensions.cfg"),
+            None,
+            &crate::demo_train()?,
+        )?;
+        let cache = PageCache::default();
+        {
+            let mut assets = Assets::default();
+            assets.reuse_sources(cache.clone(), 16 << 20);
+            let mut atlas = assets.begin_page(Some(&consist));
+            assets.load_cab(&mut atlas, path, false)?;
+            assert!(assets.cache(&mut atlas, &path.join("prop.csv")));
+            // Simulate cancelling an in-flight worker before finish_sources().
+        }
+        assert!(cache.exterior_atlas_indices().is_some());
+        // Overwrite/remove source files on disk: the next load after reposition()
+        // must still succeed completely from the shared session cache.
+        std::fs::write(path.join("panel.animated"), "; empty on disk")?;
+        for name in [
+            "body.animated",
+            "body.csv",
+            "body.png",
+            "cab.csv",
+            "cab.png",
+            "prop.csv",
+            "prop.png",
+        ] {
+            std::fs::remove_file(path.join(name))?;
+        }
+        let mut next = Assets::default();
+        next.reuse_sources(cache, 16 << 20);
+        let mut atlas = next.begin_page(Some(&consist));
+        next.load_cab(&mut atlas, path, false)?;
+        assert!(next.cache(&mut atlas, &path.join("prop.csv")));
+        let images = next.take_images();
+        assert_eq!(images.len(), 3);
+        assert_eq!(images[0].rgba, [10, 20, 30, 255]);
+        assert_eq!(images[1].rgba, [40, 50, 60, 255]);
+        assert_eq!(images[2].rgba, [70, 80, 90, 255]);
         Ok(())
     }
 
@@ -1593,7 +1940,7 @@ mod tests {
                     .map(|i| i.rgba.len())
                     .sum::<usize>()
                     >> 20,
-                assets.textures.current.bytes >> 20
+                assets.textures.cache.cached_bytes() >> 20
             );
             assets.load_cab(&mut atlas, &path, true)?;
             eprintln!(
@@ -1615,13 +1962,7 @@ mod tests {
                 assert!(textured > 0);
             }
             let cache = assets.finish_sources();
-            let count = cache
-                .exterior
-                .as_ref()
-                .context("exterior atlas")?
-                .atlas
-                .indices()
-                .len();
+            let count = cache.exterior_atlas_indices().context("exterior atlas")?;
             drop(assets);
             let mut adjacent = Assets::default();
             adjacent.reuse_sources(cache, 4096 << 20);

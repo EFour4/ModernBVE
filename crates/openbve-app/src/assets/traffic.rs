@@ -177,6 +177,18 @@ impl Playback {
             }
         }
     }
+    pub(super) fn reset_traffic_for_jump(&mut self) {
+        for service in &mut self.traffic {
+            service.start.set(None);
+            service.last.set(None);
+            for body in &mut service.bodies {
+                body.previous.set(None);
+                for instance in &mut body.instances {
+                    instance.reset_animation();
+                }
+            }
+        }
+    }
     pub fn traffic_state(&self) -> Vec<serde_json::Value> {
         self.traffic.iter().filter_map(|t|{
             let v=t.last.get()?;

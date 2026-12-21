@@ -145,7 +145,7 @@ impl Simulator<'_> {
                     self.next = next;
                     event_loop.exit();
                 } else if jumping {
-                    self.loaded = false;
+                    self.loaded = !self.engine.needs_loading()?;
                 }
                 if self.engine.ui.menu != Menu::Hidden {
                     self.grab(false);
@@ -709,12 +709,15 @@ impl ApplicationHandler for Simulator<'_> {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        let next = self.last_frame
-            + if self.low_cpu {
-                self.interval.max(Duration::from_millis(100))
-            } else {
-                self.interval
-            };
+        let delay = if !self.loaded {
+            // Never stall foreground page loading on the FPS limiter or low-CPU timer.
+            Duration::from_millis(2)
+        } else if self.low_cpu {
+            self.interval.max(Duration::from_millis(100))
+        } else {
+            self.interval
+        };
+        let next = self.last_frame + delay;
         if let Some(window) = &self.window
             && Instant::now() >= next
         {

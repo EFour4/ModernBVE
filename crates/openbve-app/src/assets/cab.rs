@@ -3,7 +3,7 @@
 //! relative to the car centre and applies car brightness to the result.
 use super::{Draw, Inputs, Instance, MeshAtlas, Model, Placement, Playing, Pose, Textures};
 use anyhow::{Context, Result};
-use openbve_formats::{animated::load_animated, vfs::combine_file};
+use openbve_formats::vfs::combine_file;
 use std::{cell::RefCell, path::Path, sync::Arc};
 
 // FunctionScripts.cs:1230–1240 returns zero for every SafetyPluginState
@@ -105,9 +105,10 @@ fn load_collection(
     path: &Path,
     live_panel: bool,
 ) -> Result<Vec<Instance>> {
-    let collection =
-        load_animated(path, None).with_context(|| format!("loading {}", path.display()))?;
-    for warning in collection.warnings {
+    let collection = textures
+        .load_animated_cached(path)
+        .with_context(|| format!("loading {}", path.display()))?;
+    for warning in &collection.warnings {
         eprintln!(
             "{}:{} {}",
             warning.path.display(),
@@ -118,8 +119,8 @@ fn load_collection(
     // The train loader installs only Objects from the animated collection.
     // Sound objects and their buffers belong to the audio host.
     let mut instances = Vec::with_capacity(collection.objects.len());
-    for object in collection.objects {
-        let declaration = object.declaration;
+    for object in &collection.objects {
+        let declaration = object.declaration.clone();
         if let Some((_, script)) = declaration.external_scripts.first() {
             eprintln!("Skipping cab element with external script {script}");
             continue;
@@ -131,24 +132,18 @@ fn load_collection(
         } else {
             fixed_state(&declaration)
         };
-        for (index, state) in object.states.into_iter().enumerate() {
+        for (index, state) in object.states.iter().enumerate() {
             if fixed.is_some_and(|value| value != index as f64) {
                 states.push(Vec::new());
                 continue;
             }
-            let Some(mut mesh) = state else {
+            let Some(mesh) = state.as_ref() else {
                 states.push(Vec::new());
                 continue;
             };
-            if let Some(Some(source)) = object.sources.get(index) {
-                mesh.apply_legacy_lighting(source, textures.legacy_lighting);
-            }
             // Interior geometry is local to the cab camera. Keep it out of
             // world shadow passes and reuse the page's decoded texture cache.
-            for batch in &mut mesh.batches {
-                batch.material.no_shadow = true;
-            }
-            let parts = textures.parts(atlas, &mesh, repeat)?;
+            let parts = textures.parts_no_shadow(atlas, mesh, repeat)?;
             if let Some(Some(source)) = object.sources.get(index) {
                 textures.remember(&parts, source);
             }

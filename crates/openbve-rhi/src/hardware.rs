@@ -2,9 +2,20 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 const GIB: u64 = 1 << 30;
 static WORKERS: AtomicUsize = AtomicUsize::new(0);
+static LOADING_WORKERS: AtomicUsize = AtomicUsize::new(0);
 pub fn workers() -> usize {
     match WORKERS.load(Ordering::Relaxed) {
         0 => (std::thread::available_parallelism().map_or(1, usize::from) / 3).clamp(1, 8),
+        n => n,
+    }
+}
+/// Foreground loading gates (initial load, station jumps, distant camera snaps)
+/// have no concurrent 3D render loop and can safely use physical cores.
+pub fn loading_workers() -> usize {
+    match LOADING_WORKERS.load(Ordering::Relaxed) {
+        0 => std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .clamp(1, 16),
         n => n,
     }
 }
@@ -155,8 +166,12 @@ impl HardwareCapabilities {
     pub fn workers(self) -> usize {
         (self.logical / 3).clamp(1, 8)
     }
+    pub fn loading_workers(self) -> usize {
+        self.physical.max(self.workers()).clamp(1, 16)
+    }
     pub fn activate(self) {
         WORKERS.store(self.workers(), Ordering::Relaxed);
+        LOADING_WORKERS.store(self.loading_workers(), Ordering::Relaxed);
     }
     pub fn constrained(self) -> bool {
         self.local_budget <= 4 * GIB

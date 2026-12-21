@@ -569,6 +569,7 @@ Settings
             consist,
         },
         resident: None,
+        standby: None,
         extent,
         last_camera: None,
         previous: Vec::new(),

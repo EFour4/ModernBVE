@@ -86,6 +86,20 @@ impl<D: AccelerationDevice> crate::TextureUpload<D> {
         keys: &mut Vec<BlasKey>,
         limit: usize,
     ) -> Result<bool> {
+        self.prewarm_budgeted(device, page, keys, limit, 1000)
+    }
+
+    /// Prewarm with a caller-chosen CPU extraction budget in microseconds.
+    /// Background driving frames keep 1 ms; foreground loading gates can spend
+    /// longer per batch to finish BLAS construction quickly.
+    pub fn prewarm_budgeted(
+        &self,
+        device: &D,
+        page: &mut RoutePage<'_, D>,
+        keys: &mut Vec<BlasKey>,
+        limit: usize,
+        max_cpu_us: u128,
+    ) -> Result<bool> {
         let materials = self
             .ready
             .as_ref()
@@ -97,7 +111,7 @@ impl<D: AccelerationDevice> crate::TextureUpload<D> {
         let start = std::time::Instant::now();
         let initial = keys.len();
         while batch.len() < limit
-            && (keys.len() == initial || start.elapsed().as_micros() < 1000)
+            && (keys.len() == initial || start.elapsed().as_micros() < max_cpu_us)
             && let Some(key) = keys.pop()
         {
             let Some(cutout) = materials.caster(key.material)? else {

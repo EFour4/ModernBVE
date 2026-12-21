@@ -51,6 +51,13 @@ impl SignalHead<Arc<Model>> {
 }
 
 impl SignalHead<Instance> {
+    pub(super) fn reset_animations(&mut self) {
+        for (_, objects) in &mut self.states {
+            for object in objects {
+                object.reset_animation();
+            }
+        }
+    }
     pub(super) fn append<'a>(
         &'a self,
         ctx: &Inputs,
