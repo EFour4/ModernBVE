@@ -164,7 +164,8 @@ impl HardwareCapabilities {
             || (1..3 * GIB).contains(&self.available_ram)
     }
     pub fn pool(self) -> u64 {
-        let gpu = self.local_budget / 100 * 55;
+        // Leave headroom for desktop apps, driver heaps and two-page overlap.
+        let gpu = self.local_budget / 100 * 45;
         let ram = if self.total_ram == 0 {
             u64::MAX
         } else {

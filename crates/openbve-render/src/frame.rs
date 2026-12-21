@@ -541,7 +541,13 @@ impl<D: Device> Renderer<D> {
             phase: 0,
         })
     }
+    /// Invalidate temporal history while keeping the ping-pong storage alive.
+    /// Dropping multi-hundred-MiB buffers on camera cuts spikes VRAM while
+    /// earlier frames are still in flight.
     pub fn reset(&mut self) {
+        self.invalidate_history();
+    }
+    pub(crate) fn release_storage(&mut self) {
         self.last = None;
         self.spare = None;
         self.invalidate_history();
@@ -1016,27 +1022,38 @@ impl<D: Device> Renderer<D> {
         .then_some((layout.words + 18, display));
         // Ping-pong storage retains the previous image until all three
         // history copies finish. Upload only transforms and draw metadata.
-        let buffer = match self.spare.take() {
-            Some(old) if old.buffer.size_bytes() / 4 >= words => {
-                if let (Some((prev, at)), Some((id, start))) = (&old.resident, &resident)
-                    && std::sync::Arc::ptr_eq(prev, id)
-                    && at == start
+        // Drop an undersized spare before allocating its replacement.
+        let spare = self.spare.take();
+        let buffer = if let Some(old) = spare.filter(|old| old.buffer.size_bytes() / 4 >= words) {
+            if let (Some((prev, at)), Some((id, start))) = (&old.resident, &resident)
+                && std::sync::Arc::ptr_eq(prev, id)
+                && at == start
+            {
+                copies.drain(..2 + usize::from(has_masks));
+            }
+            old.buffer
+        } else {
+            // Desktop HUD text, cab draws and the optional native cab plane
+            // vary between views. Reserve room for F2 <-> F1 switches so
+            // camera changes reuse the already-resident ping-pong buffers.
+            let words = if tail != 0 {
+                let cab_reserve = if cab_plane.is_none()
+                    && self.upscale_target.is_none()
+                    && let Some([ow, oh]) = self.vendor_output
+                    && [ow, oh] != [w, h]
                 {
-                    copies.drain(..2 + usize::from(has_masks));
-                }
-                old.buffer
-            }
-            _ => {
-                // Desktop HUD text and cab draws vary frame to frame. Leave
-                // room for them instead of replacing a multi-MiB buffer when
-                // a glyph or draw is added. Metadata stays at the actual end.
-                let words = if tail != 0 {
-                    (words + 2 * 1024 * 1024).min(u32::MAX / 4)
+                    ow.saturating_mul(oh)
                 } else {
-                    words
+                    0
                 };
-                device.create_zeroed_storage(words)?
-            }
+                words
+                    .saturating_add(cab_reserve)
+                    .saturating_add(4 * 1024 * 1024)
+                    .min(u32::MAX / 4)
+            } else {
+                words
+            };
+            device.create_zeroed_storage(words)?
         };
         encoder.mark(Pass::Upload);
         let input = device.create_buffer(BufferKind::Storage, &data)?;

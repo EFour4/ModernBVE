@@ -413,9 +413,8 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         &self.cab_draws
     }
     fn reposition(&mut self) {
-        // The swapchain belongs to the window. A station jump invalidates
-        // camera history and page resources only.
-        self.renderer.reset();
+        // The swapchain belongs to the window. A station jump releases
+        // camera history, ping-pong storage and page resources only.
         self.last_camera = None;
         self.previous.clear();
         self.overlay.reposition();

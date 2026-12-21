@@ -113,6 +113,7 @@ struct Queued<D: AccelerationDevice> {
     keys: Vec<BlasKey>,
     total_keys: usize,
     total_bytes: u64,
+    idle_since: Option<std::time::Instant>,
 }
 
 /// The same per-frame quota cannot keep up at both 60 and 15 FPS. Track
@@ -629,6 +630,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
                 textures: work.textures.begin_upload(),
                 total_keys: work.keys.len(),
                 keys: work.keys,
+                idle_since: None,
             });
             if !blocking {
                 return Ok(());
@@ -717,6 +719,49 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
                 && !changed
                 && ((request.center - z).abs() >= (active.center - z).abs() || incoming_differs)
             {
+                if speed.abs() < 0.1 && track_anchor.is_none() {
+                    let idle = queued
+                        .idle_since
+                        .get_or_insert_with(std::time::Instant::now)
+                        .elapsed()
+                        .as_secs_f64();
+                    let pressured = self.device.memory_report().is_some_and(|m| m.over_budget());
+                    if should_drop_idle_queue(
+                        idle,
+                        (active.center - z).abs(),
+                        stride_margin(self.sources.viewing.metres()),
+                        pressured,
+                    ) {
+                        if let Some(dropped) = stream.queued.take() {
+                            let peak = self.device.memory_report();
+                            let blas = dropped.page.page.resident_blas();
+                            crate::debug::info(
+                                "rhi",
+                                format!(
+                                    "released idle prefetched page {:.1} m while stationary ({idle:.1} s, {blas} BLAS), {}",
+                                    dropped.page.center,
+                                    peak.map_or_else(|| "unreported".into(), |m| m.summary())
+                                ),
+                            );
+                            if stream.retired.is_none() {
+                                stream.retiring = Some(Retiring {
+                                    center: dropped.page.center,
+                                    started: std::time::Instant::now(),
+                                    blas,
+                                    peak,
+                                });
+                                stream.retired = Some(dropped.page.page);
+                            }
+                            drop(dropped.textures);
+                            let _ = std::thread::Builder::new()
+                                .name("release-page".into())
+                                .spawn(move || drop((dropped.page.assets, dropped.page.models)));
+                        }
+                        stream.request = None;
+                    }
+                } else {
+                    queued.idle_since = None;
+                }
                 return Ok(());
             }
         }
@@ -772,6 +817,20 @@ fn retire_limit(releasing_materials: bool, pressured: bool) -> Option<usize> {
     } else {
         Some(PagePace::MAX_BATCH)
     }
+}
+
+/// Drop a ready prefetched page that cannot activate while the train is
+/// parked well inside the active page, freeing multi-GiB overlap VRAM.
+fn should_drop_idle_queue(
+    idle_seconds: f64,
+    offset_from_active: f64,
+    margin: f64,
+    pressured: bool,
+) -> bool {
+    if offset_from_active > margin * 0.75 {
+        return false;
+    }
+    pressured || idle_seconds >= 10.
 }
 
 fn prefetch(center: f64, z: f64, speed: f64, margin: f64) -> Option<f64> {
@@ -849,6 +908,13 @@ mod tests {
         assert_eq!(retire_limit(false, false), Some(PagePace::MAX_BATCH));
         assert_eq!(retire_limit(true, true), Some(usize::MAX));
         assert_eq!(retire_limit(false, true), Some(usize::MAX));
+    }
+    #[test]
+    fn stationary_idle_prefetch_releases_only_when_well_inside_active_page() {
+        assert!(!should_drop_idle_queue(5., 100., 750., false));
+        assert!(should_drop_idle_queue(10., 100., 750., false));
+        assert!(should_drop_idle_queue(0., 100., 750., true));
+        assert!(!should_drop_idle_queue(60., 600., 750., true));
     }
     #[test]
     fn dense_rt_page_scales_builds_to_the_remaining_redraws() {

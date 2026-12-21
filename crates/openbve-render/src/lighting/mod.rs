@@ -155,7 +155,8 @@ impl<D: AccelerationDevice> LitRenderer<D> {
         std::mem::swap(&mut self.base.materials, &mut old.base.materials);
     }
     pub fn release_page(&mut self) {
-        self.reset();
+        self.base.release_storage();
+        self.environment = None;
         self.pool = scene::Pool::new();
         self.base.materials = crate::material::Materials::empty();
     }

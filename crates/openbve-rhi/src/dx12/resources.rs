@@ -131,6 +131,29 @@ impl Native {
         location: MemoryLocation,
         state: D3D12_RESOURCE_STATES,
     ) -> Result<Allocation> {
+        self.allocate_with(desc, location, state, false)
+    }
+
+    fn allocate_with(
+        self: &Rc<Self>,
+        desc: D3D12_RESOURCE_DESC,
+        location: MemoryLocation,
+        state: D3D12_RESOURCE_STATES,
+        committed: bool,
+    ) -> Result<Allocation> {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            ..Default::default()
+        };
+        let dedicated = committed && location == MemoryLocation::GpuOnly;
+        let resource_type = if dedicated {
+            ga::ResourceType::Committed {
+                heap_properties: &heap,
+                heap_flags: D3D12_HEAP_FLAG_NONE,
+            }
+        } else {
+            ga::ResourceType::Placed
+        };
         let resource = self
             .allocator
             .borrow_mut()
@@ -142,8 +165,11 @@ impl Native {
                 castable_formats: &[],
                 clear_value: None,
                 initial_state_or_layout: ga::ResourceStateOrBarrierLayout::ResourceState(state),
-                resource_type: &ga::ResourceType::Placed,
+                resource_type: &resource_type,
             })?;
+        if dedicated {
+            self.prioritize_high(resource.resource());
+        }
         let bytes = resource.size;
         let host = location != MemoryLocation::GpuOnly;
         self.tally.add(bytes, host);
@@ -155,6 +181,22 @@ impl Native {
         })
     }
 
+    /// Ask WDDM to keep committed frame storage in local VRAM ahead of
+    /// normal-priority background textures and other desktop allocations.
+    fn prioritize_high(&self, resource: &ID3D12Resource) {
+        if let Ok(device1) = self.device.cast::<ID3D12Device1>()
+            && let Ok(pageable) = resource.cast::<ID3D12Pageable>()
+        {
+            let objects = [Some(pageable)];
+            let priorities = [D3D12_RESIDENCY_PRIORITY_HIGH];
+            // SAFETY: both arrays have length 1, the committed resource owns
+            // its implicit heap, and SetResidencyPriority does not retain pointers.
+            unsafe {
+                let _ = device1.SetResidencyPriority(1, objects.as_ptr(), priorities.as_ptr());
+            }
+        }
+    }
+
     pub(super) fn bytes(
         self: &Rc<Self>,
         size: u64,
@@ -162,10 +204,21 @@ impl Native {
         state: D3D12_RESOURCE_STATES,
         writable: bool,
     ) -> Result<Allocation> {
+        self.bytes_with(size, location, state, writable, false)
+    }
+
+    fn bytes_with(
+        self: &Rc<Self>,
+        size: u64,
+        location: MemoryLocation,
+        state: D3D12_RESOURCE_STATES,
+        writable: bool,
+        committed: bool,
+    ) -> Result<Allocation> {
         if size == 0 || size > isize::MAX as u64 {
             return Err(RhiError::Invalid("D3D12 buffer size"));
         }
-        self.allocate(
+        self.allocate_with(
             D3D12_RESOURCE_DESC {
                 Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
                 Width: size,
@@ -186,6 +239,7 @@ impl Native {
             },
             location,
             state,
+            committed,
         )
     }
 
@@ -244,6 +298,15 @@ impl Native {
         })
     }
     pub(super) fn reserve(self: &Rc<Self>, kind: BufferKind, size: u32) -> Result<Dx12Buffer> {
+        self.reserve_with(kind, size, false)
+    }
+
+    fn reserve_with(
+        self: &Rc<Self>,
+        kind: BufferKind,
+        size: u32,
+        committed: bool,
+    ) -> Result<Dx12Buffer> {
         let physical_size = if kind == BufferKind::Indirect {
             (size / 20)
                 .checked_mul(48)
@@ -255,11 +318,12 @@ impl Native {
             size
         };
         let writable = kind != BufferKind::Index;
-        let allocation = self.bytes(
+        let allocation = self.bytes_with(
             physical_size.into(),
             MemoryLocation::GpuOnly,
             D3D12_RESOURCE_STATE_COMMON,
             writable,
+            committed,
         )?;
         let view = |length: u32| -> Result<Rc<Slot>> {
             let slot = self.slot()?;
@@ -290,7 +354,7 @@ impl Native {
         bytes: u32,
         frames: &Frames,
     ) -> Result<Dx12Buffer> {
-        let target = self.reserve(BufferKind::Storage, bytes)?;
+        let target = self.reserve_with(BufferKind::Storage, bytes, true)?;
         let slot = target
             .slot
             .as_ref()

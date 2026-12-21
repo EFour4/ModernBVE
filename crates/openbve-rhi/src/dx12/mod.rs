@@ -646,15 +646,28 @@ impl Device for Dx12Device {
 
 #[test]
 fn gpu_clear_covers_the_full_storage_view() -> Result<()> {
-    let device = Dx12Device::new(AdapterPreference::Warp)?;
-    for count in [1, 257, 262_147] {
-        let buffer = device.create_zeroed_storage(count)?;
-        let data = device.queue().read_buffer(&buffer)?;
-        assert_eq!(data.len(), count as usize);
-        assert!(data.iter().all(|&v| v == 0));
+    for preference in [AdapterPreference::Warp, AdapterPreference::Auto] {
+        let device = Dx12Device::new(preference)?;
+        let baseline = device.memory_report().map_or(0, |m| m.tracked_device);
+        for count in [1, 257, 262_147] {
+            let buffer = device.create_zeroed_storage(count)?;
+            assert!(
+                device.memory_report().map_or(0, |m| m.tracked_device) > baseline,
+                "committed frame storage should be tracked"
+            );
+            let data = device.queue().read_buffer(&buffer)?;
+            assert_eq!(data.len(), count as usize);
+            assert!(data.iter().all(|&v| v == 0));
+            drop(buffer);
+            assert_eq!(
+                device.memory_report().map_or(0, |m| m.tracked_device),
+                baseline,
+                "committed frame storage leaked tracked memory"
+            );
+        }
+        assert!(device.create_zeroed_storage(0).is_err());
+        assert!(device.create_zeroed_storage(u32::MAX).is_err());
     }
-    assert!(device.create_zeroed_storage(0).is_err());
-    assert!(device.create_zeroed_storage(u32::MAX).is_err());
     Ok(())
 }
 
