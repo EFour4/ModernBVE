@@ -179,9 +179,10 @@ pub(super) fn allocate_ranked(
     sizes: &[Extent],
     budget: u64,
     pinned: &[bool],
+    focus: &[bool],
     detail: &[bool],
 ) -> Result<(Vec<TextureArray>, Vec<usize>)> {
-    if !detail.contains(&true) {
+    if !focus.contains(&true) && !detail.contains(&true) {
         return allocate_arrays(sizes, budget, pinned);
     }
     if sizes.len() > ARRAYS * LAYERS || sizes.iter().flatten().any(|v| !(1..=16384).contains(v)) {
@@ -195,8 +196,9 @@ pub(super) fn allocate_ranked(
         *counts.entry(bucket(size)).or_insert(0usize) += 1;
     }
     // Compare areas so a long strip and an equally detailed square
-    // texture keep the same number of texels. Prioritize geometry within
-    // the current page's travel range over distant and alternate states.
+    // texture keep the same number of texels. Prioritize the player's own
+    // train first, then geometry within the current page's travel range,
+    // over distant and alternate states.
     let crowded: Vec<_> = sizes
         .iter()
         .map(|&size| {
@@ -205,27 +207,38 @@ pub(super) fn allocate_ranked(
         })
         .collect();
     let mut previous = Vec::new();
-    for (near, edge) in [
-        (16384u32, 16384u32),
-        (16384, 2048),
-        (16384, 1024),
-        (16384, 768),
-        (4096, 640),
-        (3072, 512),
-        (2560, 448),
-        (2304, 416),
-        (2048, 384),
-        (2048, 288),
-        (2048, 224),
-        (2048, 160),
-        (1792, 160),
-        (1536, 160),
-        (1280, 160),
-        (1024, 128),
-        (768, 128),
-        (512, 128),
-        (384, 96),
-        (256, 64),
+    for (hero, near, edge) in [
+        (16384u32, 16384u32, 16384u32),
+        (16384, 16384, 2048),
+        (16384, 16384, 1024),
+        (16384, 16384, 768),
+        (4096, 4096, 640),
+        (3072, 3072, 512),
+        (2560, 2560, 448),
+        (2304, 2304, 416),
+        (2048, 2048, 384),
+        (2048, 2048, 288),
+        (2048, 2048, 224),
+        (2048, 2048, 160),
+        (2048, 1792, 160),
+        (2048, 1536, 160),
+        (2048, 1280, 160),
+        (2048, 1024, 128),
+        (2048, 768, 128),
+        (2048, 512, 128),
+        (2048, 384, 96),
+        (2048, 256, 64),
+        (1792, 512, 128),
+        (1536, 512, 128),
+        (1536, 384, 96),
+        (1280, 512, 128),
+        (1024, 512, 128),
+        (1024, 384, 96),
+        (1024, 256, 64),
+        (768, 384, 96),
+        (512, 256, 64),
+        (384, 256, 64),
+        (256, 256, 64),
     ] {
         let desired: Vec<_> = sizes
             .iter()
@@ -234,7 +247,9 @@ pub(super) fn allocate_ranked(
                 if pinned[i] {
                     return s;
                 }
-                let limit = u64::from(if detail[i] {
+                let limit = u64::from(if focus[i] {
+                    hero
+                } else if detail[i] {
                     near
                 } else if crowded[i] {
                     (edge / 4).max(32)
@@ -465,7 +480,8 @@ mod tests {
         let mut detail = vec![false; sizes.len()];
         detail[257..259].fill(true);
         let limit = 130 << 20;
-        let (arrays, ids) = super::allocate_ranked(&sizes, limit, &pinned, &detail)?;
+        let focus = vec![false; sizes.len()];
+        let (arrays, ids) = super::allocate_ranked(&sizes, limit, &pinned, &focus, &detail)?;
         let resident = |i: usize| [arrays[ids[i]].width, arrays[ids[i]].height];
         assert!(resident(0)[0] < sizes[0][0]);
         for (i, size) in sizes.iter().enumerate().skip(256) {
@@ -511,6 +527,24 @@ mod tests {
             total += bytes(size) * group.len() as u64;
         }
         assert!(total <= TEST_BUDGET);
+        Ok(())
+    }
+
+    #[test]
+    fn player_train_focus_stays_full_res_when_nearby_scenery_must_downscale() -> Result<()> {
+        let mut sizes = vec![[2048, 2048]; 64]; // dense nearby scenery
+        sizes.push([2048, 2048]); // player train front nose
+        let pinned = vec![false; sizes.len()];
+        let mut focus = vec![false; sizes.len()];
+        focus[64] = true;
+        let detail = vec![true; sizes.len()];
+        // 64 full 2048x2048 textures would need ~1.37 GiB; cap at 512 MiB.
+        let limit = 512 << 20;
+        let (arrays, ids) = super::allocate_ranked(&sizes, limit, &pinned, &focus, &detail)?;
+        let train = [arrays[ids[64]].width, arrays[ids[64]].height];
+        let scenery = [arrays[ids[0]].width, arrays[ids[0]].height];
+        assert_eq!(train, [2048, 2048]);
+        assert!(scenery[0] < 2048 && scenery[1] < 2048);
         Ok(())
     }
 }

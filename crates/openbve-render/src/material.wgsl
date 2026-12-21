@@ -22,21 +22,28 @@ fn lookup(id:u32, flags:u32, uv:vec2f, dx:vec2f, dy:vec2f)->vec4f {
     if id==0u {return vec4f(1.);}
     let glyph=(flags&128u)!=0u;
     let level=frame(50);
-    if !glyph && level==0u {return sample_array(id,flags,uv,dx,dy);}
-    let extent=resident_size(id);
-    let ax=length(dx*extent);
-    let ay=length(dy*extent);
-    let span=select(dy,dx,ax>ay);
-    let width=max(max(ax,ay)/f32(max(1u,level)),max(1.,min(ax,ay)));
-    let taps=select(clamp(u32(ceil(max(ax,ay)/width)),1u,max(1u,level)),
-        select(1u,4u,max(ax,ay)>1.),glyph);
-    let footprint=select(vec2f(width)/extent,vec2f(0.),glyph);
+    let hardware=!glyph && level==0u;
+    var taps=1u;
+    var span=vec2f(0.);
+    var footprint=vec2f(0.);
+    if !hardware {
+        let extent=resident_size(id);
+        let ax=length(dx*extent);
+        let ay=length(dy*extent);
+        span=select(dy,dx,ax>ay);
+        let width=max(max(ax,ay)/f32(max(1u,level)),max(1.,min(ax,ay)));
+        taps=select(clamp(u32(ceil(max(ax,ay)/width)),1u,max(1u,level)),
+            select(1u,4u,max(ax,ay)>1.),glyph);
+        footprint=select(vec2f(width)/extent,vec2f(0.),glyph);
+    }
     var sum=vec4f(0.);
     for(var i=0u;i<taps;i++){
         let offset=vec2f(f32(i&1u),f32(i>>1u))*0.5-0.25;
-        let delta=select(span*((f32(i)+0.5)/f32(taps)-0.5),
-            select(vec2f(0.),dx*offset.x+dy*offset.y,taps>1u),glyph);
-        sum+=sample_array(id,flags,uv+delta,vec2f(footprint.x,0.),vec2f(0.,footprint.y));
+        let delta=select(select(span*((f32(i)+0.5)/f32(taps)-0.5),
+            select(vec2f(0.),dx*offset.x+dy*offset.y,taps>1u),glyph),vec2f(0.),hardware);
+        let gx=select(vec2f(footprint.x,0.),dx,hardware);
+        let gy=select(vec2f(0.,footprint.y),dy,hardware);
+        sum+=sample_array(id,flags,uv+delta,gx,gy);
     }
     return sum/f32(taps);
 }

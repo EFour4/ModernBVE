@@ -31,6 +31,9 @@ impl PageCoverage {
     pub fn outside(&self, z: f64) -> bool {
         (self.center - z).abs() > self.hold_distance()
     }
+    pub fn leaving(&self, position: f64, speed: f64) -> bool {
+        self.outside(position) && (position - self.center) * speed > 0.
+    }
     // Rapid POI jumps or returning to the cab can leave both pages far
     // ahead of the camera. Waiting for their overlap would block forever.
     fn misses_both(&self, incoming: f64, camera: f64) -> bool {
@@ -132,11 +135,21 @@ impl PagePace {
     // would take 30 seconds, even before allowing for texture transfers.
     const MAX_BATCH: usize = 256;
     const UPLOAD_BYTES: u64 = 8 << 20;
+    const MAX_UPLOAD_BYTES: u64 = 64 << 20;
 
     fn dx12_batch(keys: usize, frames_left: usize) -> usize {
         // Keep one in four frames available for delayed fence completion.
         let available = frames_left - frames_left / 4;
         keys.div_ceil(available.max(1)).clamp(64, Self::MAX_BATCH)
+    }
+
+    fn upload_bytes(remaining: u64, frames_left: usize) -> u64 {
+        // Keep one in four frames for headroom and ramp uploads from 8 MiB up
+        // to 64 MiB/frame when 5x travel or a late page narrows the overlap.
+        let available = (frames_left - frames_left / 4).max(1) as u64;
+        remaining
+            .div_ceil(available)
+            .clamp(Self::UPLOAD_BYTES, Self::MAX_UPLOAD_BYTES)
     }
 
     // Use the latest retired streaming batch. Keep headroom for driver
@@ -304,6 +317,7 @@ fn prepare<D: AccelerationDevice>(
     }
     assets.load_timetables(&route, sources.train.as_deref())?;
     let pinned = assets.pinned_images(request.center);
+    let focus = assets.train_images(&route, request.center);
     let detail = assets.detail_images(&route, request.center);
     let models = Models::build(&mut atlas, &train)?;
     let mut keys = Vec::new();
@@ -327,6 +341,7 @@ fn prepare<D: AccelerationDevice>(
     let mut images = assets.take_images();
     let mut fixed = pinned
         .iter()
+        .chain(&focus)
         .chain(&detail)
         .map(|id| id.0)
         .collect::<std::collections::HashSet<_>>();
@@ -341,11 +356,12 @@ fn prepare<D: AccelerationDevice>(
     }
     let cache = assets.finish_sources();
     let count = images.len();
-    let textures = match PreparedTextures::prioritized(
+    let textures = match PreparedTextures::prioritized_with_focus(
         images,
         sources.page_target,
         sources.budget,
         &pinned,
+        &focus,
         &detail,
     ) {
         Err(
@@ -448,24 +464,49 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             self.reposition();
         }
         if self.resident.is_none() {
-            self.advance_stream(train, exterior, false, anchor)?;
+            self.advance_stream(train, exterior, false, anchor, 1.)?;
         }
         Ok(self.resident.is_some() && self.device.uploads_ready()?)
+    }
+    pub(super) fn incoming_covers(&self, z: f64, exterior: bool) -> bool {
+        let Some(request) = self.streaming.request else {
+            return false;
+        };
+        let incoming = PageCoverage {
+            center: request.center,
+            viewing: self.sources.viewing.metres(),
+        };
+        !incoming.outside(z)
+            && (!request.separate || request.exterior == exterior)
+            && !sky_changed(&self.route, request.center, z)
     }
     pub(super) fn stream_frame(
         &mut self,
         train: &Train,
         exterior: bool,
         track_anchor: Option<f64>,
+        interactive: bool,
+        speed_factor: f64,
     ) -> Result<()> {
+        let z = track_anchor.unwrap_or_else(|| train.position());
         // Headless and direct test renders have no window preload events.
-        if self
-            .coverage()
-            .is_some_and(|p| p.outside(track_anchor.unwrap_or_else(|| train.position())))
-        {
-            self.reposition();
+        // Interactive frames must never discard a covering in-flight page or
+        // block the window thread in rx.recv() when a page arrives late.
+        let outside = self.coverage().is_some_and(|p| p.outside(z));
+        if outside && !self.incoming_covers(z, exterior) {
+            if !interactive {
+                self.reposition();
+            } else if self.streaming.request.is_some() {
+                // Drop only an obsolete request for a different corridor; keep
+                // the active resident page until needs_loading() enters the
+                // non-blocking loading screen on the next redraw.
+                self.streaming.request = None;
+                self.streaming.loader = None;
+                self.streaming.staging = None;
+                self.streaming.queued = None;
+            }
         }
-        let blocking = self.resident.is_none();
+        let blocking = self.resident.is_none() || (!interactive && outside);
         let before = std::time::Instant::now();
         let stage = if self
             .streaming
@@ -483,7 +524,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         } else {
             "prepare"
         };
-        let result = self.advance_stream(train, exterior, blocking, track_anchor);
+        let result = self.advance_stream(train, exterior, blocking, track_anchor, speed_factor);
         if !blocking
             && before.elapsed().as_millis() >= 4
             && std::env::var_os("OPENBVE_PAGE_PROFILE").is_some()
@@ -501,12 +542,13 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
         exterior: bool,
         blocking: bool,
         track_anchor: Option<f64>,
+        speed_factor: f64,
     ) -> Result<()> {
         let z = track_anchor.unwrap_or_else(|| train.position());
         let speed = if track_anchor.is_some() {
             0.
         } else {
-            train.speed()
+            train.speed() * speed_factor.max(1.)
         };
         let stream = &mut self.streaming;
         stream.pace.observe(z);
@@ -587,10 +629,13 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             request
         };
         // During the loading gate only staging chunks are bounded, not bytes per driving frame.
+        let frames_left = self.resident.as_ref().map_or(1, |resident| {
+            stream.pace.frames_left(resident.center, request.center, z)
+        });
         let budget = if blocking || self.resident.is_none() {
             u64::MAX
         } else {
-            PagePace::UPLOAD_BYTES
+            PagePace::upload_bytes(PagePace::MAX_UPLOAD_BYTES, frames_left)
         };
         if let Some(rx) = &stream.loader {
             let mut work = if blocking {
@@ -637,11 +682,12 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             }
         }
         let queued = stream.queued.as_mut().context("missing page upload")?;
-        let frames_left = self.resident.as_ref().map_or(1, |resident| {
-            stream.pace.frames_left(resident.center, request.center, z)
-        });
         // Bound peak staging even for a multi-GiB headless first page.
-        let texture_budget = budget.min(64 << 20);
+        let texture_budget = if blocking || self.resident.is_none() {
+            PagePace::MAX_UPLOAD_BYTES
+        } else {
+            PagePace::upload_bytes(queued.textures.remaining_bytes(), frames_left)
+        };
         while !queued.textures.advance(self.device, texture_budget)? {
             if blocking {
                 std::thread::sleep(std::time::Duration::from_micros(200));
@@ -992,5 +1038,30 @@ mod tests {
         assert_eq!(prefetch(1000., 4800., 0., PAGE_MARGIN), Some(4800.));
         assert_eq!(prefetch(1000., 4800., 15., PAGE_MARGIN), Some(4800.));
         assert_eq!(prefetch(1250., 1125., 18., PAGE_MARGIN), Some(1625.));
+    }
+
+    #[test]
+    fn upload_pacing_ramps_for_fast_travel_and_late_pages() {
+        let page_bytes = 2048u64 << 20;
+        // Calm 1x travel keeps the 8 MiB/frame baseline.
+        assert_eq!(
+            PagePace::upload_bytes(page_bytes, 600),
+            PagePace::UPLOAD_BYTES
+        );
+        // 5x travel narrows frames_left and ramps upload bandwidth cleanly.
+        assert!(PagePace::upload_bytes(page_bytes, 100) > PagePace::UPLOAD_BYTES);
+        assert!(PagePace::upload_bytes(page_bytes, 100) < PagePace::MAX_UPLOAD_BYTES);
+        // Late or waiting pages cap at 64 MiB/frame.
+        assert_eq!(
+            PagePace::upload_bytes(page_bytes, 1),
+            PagePace::MAX_UPLOAD_BYTES
+        );
+        let page = PageCoverage {
+            center: 1000.,
+            viewing: 400.,
+        };
+        assert!(!page.leaving(1450., 20.));
+        assert!(page.leaving(1451., 20.));
+        assert!(!page.leaving(1451., -20.));
     }
 }

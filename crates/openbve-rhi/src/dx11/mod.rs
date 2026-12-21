@@ -10,7 +10,7 @@ use windows::Win32::Graphics::Dxgi::{
 };
 use windows::core::Interface;
 
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 use windows::Win32::Graphics::{Direct3D::*, Direct3D11::*};
 
 use crate::{
@@ -27,6 +27,7 @@ struct Native {
     device: ID3D11Device,
     context: ID3D11DeviceContext,
     validation: Option<ID3D11InfoQueue>,
+    material: RefCell<Option<(Vec<u8>, ID3D11ComputeShader)>>,
 }
 
 pub struct Dx11Device {
@@ -202,6 +203,7 @@ impl Dx11Device {
                 validation,
                 device,
                 context: output(context)?,
+                material: RefCell::new(None),
             }),
             caps: BackendCapabilities {
                 adapter,
@@ -307,8 +309,19 @@ impl Device for Dx11Device {
             .sm5
             .get()
             .ok_or(RhiError::Driver("missing SM5 material program"))?;
-        let views = self.native.upload_images(images)?;
-        self.native.compute_bytecode(shader, Some(Rc::new(views)))
+        let views = Some(Rc::new(self.native.upload_images(images)?));
+        let mut cache = self.native.material.borrow_mut();
+        if let Some((_, cs)) = cache.as_ref().filter(|(key, _)| key == shader) {
+            return Ok(Dx11Pipeline {
+                owner: self.native.clone(),
+                state: pipeline::State::Compute(cs.clone(), views),
+            });
+        }
+        let compiled = self.native.compute_bytecode(shader, views)?;
+        if let pipeline::State::Compute(cs, _) = &compiled.state {
+            *cache = Some((shader.clone(), cs.clone()));
+        }
+        Ok(compiled)
     }
 
     fn capabilities(&self) -> BackendCapabilities {

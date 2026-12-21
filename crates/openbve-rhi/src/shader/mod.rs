@@ -29,7 +29,7 @@ use naga::valid::{Capabilities, ModuleInfo, ValidationFlags, Validator};
 pub(crate) use ray::ray_dxil;
 pub(crate) use ray::ray_spirv;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum Stage {
     Vertex,
     Fragment,
@@ -110,8 +110,26 @@ pub(crate) fn translate_dx12_vertex(input: crate::Shader<'_>) -> crate::Result<T
     crate::validate::layout(translated, Stage::Vertex)
 }
 
+type TranslationCache = std::sync::Mutex<std::collections::HashMap<(String, String), Translation>>;
+
 pub(crate) fn translate_sampled(input: crate::Shader<'_>) -> Result<Translation, ShaderError> {
-    translate_stage(input.wgsl, Stage::Compute, input.entry, None, true)
+    static CACHE: std::sync::OnceLock<TranslationCache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let key = (input.entry.to_owned(), input.wgsl.to_owned());
+    if let Some(hit) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        return Ok(hit);
+    }
+    let translated = translate_stage(input.wgsl, Stage::Compute, input.entry, None, true)?;
+    cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(key, translated.clone());
+    Ok(translated)
 }
 
 fn translate_stage(

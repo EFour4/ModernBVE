@@ -839,13 +839,7 @@ impl<'a> Engine<'a> {
             }
         }
         self.ui.elapsed += dt;
-        let requested = if let Some(run) = &self.trial {
-            run.rate(self.train()?)
-        } else if self.ui.fast {
-            self.time_factor
-        } else {
-            1.
-        };
+        let requested = self.requested_time_factor()?;
         // Track and fly-by views stream around a stationary camera. That
         // page's distance from the moving train must not pause simulation.
         let coverage = self
@@ -854,7 +848,14 @@ impl<'a> Engine<'a> {
             .filter(|_| self.camera != Camera::Track);
         let factor = if let Some(page) = &coverage {
             let train = self.train()?;
-            page.time_factor(train.position(), train.speed(), requested)
+            let pos = train.position();
+            let speed = train.speed();
+            let factor = page.time_factor(pos, speed, requested);
+            if factor > 0. && page.leaving(pos, speed) {
+                0.
+            } else {
+                factor
+            }
         } else {
             requested
         };
@@ -873,17 +874,31 @@ impl<'a> Engine<'a> {
             }
             // A user can configure up to 100x acceleration. Recheck within
             // that frame so even a large timestep cannot cross the overlap.
-            if factor > 1.
-                && let Some(page) = &coverage
-            {
+            if let Some(page) = &coverage {
                 let train = self.train()?;
-                if page.time_factor(train.position(), train.speed(), factor) < factor {
+                let pos = train.position();
+                let speed = train.speed();
+                let next = if page.leaving(pos, speed) {
+                    0.
+                } else {
+                    page.time_factor(pos, speed, factor)
+                };
+                if next < factor {
                     self.remainder = self.remainder.fract();
                     break;
                 }
             }
         }
         Ok(())
+    }
+    fn requested_time_factor(&self) -> Result<f64> {
+        Ok(if let Some(run) = &self.trial {
+            run.rate(self.train()?)
+        } else if self.ui.fast {
+            self.time_factor
+        } else {
+            1.
+        })
     }
     fn fallback(&mut self, error: anyhow::Error) -> Result<()> {
         if !self.display.recover_temporal(&error) {
@@ -909,11 +924,12 @@ impl<'a> Engine<'a> {
             crate::debug::log(crate::debug::Level::Warn, "audio", e);
         }
         self.ui.audio_error = error;
+        let speed_factor = self.requested_time_factor()?;
         let train = self.world.train(self.id).context("missing player train")?;
         crate::crash::position(train.position());
-        let mode = self
-            .display
-            .prepare_view(train, self.camera, self.anchor, &output)?;
+        let mode =
+            self.display
+                .prepare_view(train, self.camera, self.anchor, speed_factor, &output)?;
         let t = self.train()?;
         let (eye, zoom) = self.pose_for_mode(t, self.remainder, mode)?;
         let cab_car = self.cab_car(t);
@@ -1332,6 +1348,9 @@ impl Engine<'_> {
             return Ok(true);
         };
         if active.outside(z) {
+            if self.display.incoming_covers(z, self.camera != Camera::Cab) {
+                return Ok(false);
+            }
             self.display.reposition();
             return Ok(true);
         }

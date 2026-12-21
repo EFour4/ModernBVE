@@ -1,6 +1,11 @@
 use super::{ShaderError, Stage, Translation};
-use std::path::{Path, PathBuf};
-use std::{env, fs, process::Command};
+use std::{
+    collections::HashMap,
+    env, fs,
+    path::{Path, PathBuf},
+    process::Command,
+    sync::{Mutex, OnceLock},
+};
 
 /// Prefer the portable compiler/validator pair, then DXC, PATH and the Windows SDK.
 pub fn find_dxc() -> Option<PathBuf> {
@@ -49,12 +54,31 @@ impl Translation {
     }
 }
 
+type DxilCacheKey = (PathBuf, Stage, String, String);
+type DxilCache = Mutex<HashMap<DxilCacheKey, Vec<u8>>>;
+
 impl super::Hlsl {
     pub(crate) fn compile_dxil(
         &self,
         compiler: &Path,
         stage: Stage,
     ) -> Result<Vec<u8>, ShaderError> {
+        static CACHE: OnceLock<DxilCache> = OnceLock::new();
+        let cache = CACHE.get_or_init(Default::default);
+        let key = (
+            compiler.to_path_buf(),
+            stage,
+            self.entry.clone(),
+            self.source.clone(),
+        );
+        if let Some(hit) = cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&key)
+            .cloned()
+        {
+            return Ok(hit);
+        }
         let profile = match stage {
             Stage::Vertex => "vs_6_6",
             Stage::Fragment => "ps_6_6",
@@ -65,8 +89,17 @@ impl super::Hlsl {
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("dll"))
         {
-            let bytes = native::compile(compiler, &self.source, &self.entry, profile)?;
-            return validate(bytes);
+            let bytes = validate(native::compile(
+                compiler,
+                &self.source,
+                &self.entry,
+                profile,
+            )?)?;
+            cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key, bytes.clone());
+            return Ok(bytes);
         }
         let dir = tempfile::tempdir()?;
         fs::write(dir.path().join("shader.hlsl"), &self.source)?;
@@ -95,7 +128,12 @@ impl super::Hlsl {
                 String::from_utf8_lossy(&output.stdout)
             )));
         }
-        validate(fs::read(dir.path().join("shader.dxil"))?)
+        let bytes = validate(fs::read(dir.path().join("shader.dxil"))?)?;
+        cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(key, bytes.clone());
+        Ok(bytes)
     }
 }
 

@@ -354,8 +354,18 @@ impl PreparedTextures {
         pinned: &[ImageId],
         detail: &[ImageId],
     ) -> Result<Self> {
+        Self::prioritized_with_focus(images, target, budget, pinned, &[], detail)
+    }
+    pub fn prioritized_with_focus(
+        images: Vec<RawImageRgba8>,
+        target: u64,
+        budget: u64,
+        pinned: &[ImageId],
+        focus: &[ImageId],
+        detail: &[ImageId],
+    ) -> Result<Self> {
         let (arrays, layers, masks) =
-            prepare_ranked(images, target.min(budget), budget, pinned, detail)?;
+            prepare_ranked(images, target.min(budget), budget, pinned, focus, detail)?;
         let lookup = groups::lookup_shader(arrays.len());
         let source = [
             crate::texture::SAMPLE_WGSL,
@@ -646,13 +656,14 @@ fn prepare(
     budget: u64,
     pinned: &[ImageId],
 ) -> Result<(Vec<TextureArray>, Vec<Layer>, Vec<u32>)> {
-    prepare_ranked(images, target, budget, pinned, &[])
+    prepare_ranked(images, target, budget, pinned, &[], &[])
 }
 fn prepare_ranked(
     images: Vec<RawImageRgba8>,
     target: u64,
     budget: u64,
     pinned: &[ImageId],
+    focus: &[ImageId],
     detail: &[ImageId],
 ) -> Result<(Vec<TextureArray>, Vec<Layer>, Vec<u32>)> {
     let mut keep = vec![false; images.len()];
@@ -679,6 +690,10 @@ fn prepare_ranked(
         .filter(|im| im.width >= 16 && im.height >= 16)
         .count() as u64
         * 1024;
+    let mut hero = vec![false; images.len()];
+    for &ImageId(id) in focus {
+        *hero.get_mut(id).ok_or(Invalid("focus image index"))? = true;
+    }
     let mut priority = vec![false; images.len()];
     for &ImageId(id) in detail {
         *priority.get_mut(id).ok_or(Invalid("detail image index"))? = true;
@@ -690,12 +705,14 @@ fn prepare_ranked(
                 &extents,
                 available.saturating_sub(tile_bytes),
                 &keep,
+                &hero,
                 &priority,
             )
         {
             return Ok((layout, true));
         }
-        groups::allocate_ranked(&extents, available, &keep, &priority).map(|layout| (layout, false))
+        groups::allocate_ranked(&extents, available, &keep, &hero, &priority)
+            .map(|layout| (layout, false))
     };
     let ((mut arrays, assignments), tiles) = match allocate(target) {
         Err(crate::RenderError::MaterialBudget { .. }) if target < budget => allocate(budget)?,
@@ -930,7 +947,7 @@ mod tests {
         };
         for (limit, full) in [(1 << 19, true), (1 << 17, false)] {
             let (_, layers, _) =
-                prepare_ranked(vec![sheet.clone()], limit, limit, &[], &[ImageId(0)])?;
+                prepare_ranked(vec![sheet.clone()], limit, limit, &[], &[], &[ImageId(0)])?;
             assert_eq!(layers[0].residency.first_mip == 0, full);
         }
         Ok(())
@@ -1085,6 +1102,42 @@ mod tests {
             &[0, 0, 0, 0, 255, 0, 254, 255, 128, 0, 127, 128]
         );
         assert_eq!(&by_id(1)[..], &[0, 255, 0, 255]);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn dx11_sixteen_array_material_shader_caches_across_pages() -> anyhow::Result<()> {
+        let make = || {
+            let images = (0..16)
+                .map(|i| RawImageRgba8 {
+                    width: 1 << (i / 4 + 1),
+                    height: 1 << (i % 4 + 1),
+                    rgba: vec![255; 4 << (i / 4 + i % 4 + 2)],
+                    transparency: TransparencyClass::Opaque,
+                })
+                .collect();
+            PreparedTextures::new(images, 1 << 28, &[])
+        };
+        let first = make()?;
+        assert_eq!(first.uploads(), 16);
+        let t0 = std::time::Instant::now();
+        first.compile_for::<openbve_rhi::dx11::Dx11Device>()?;
+        let cold = t0.elapsed();
+        let second = make()?;
+        assert_eq!(second.uploads(), 16);
+        let t1 = std::time::Instant::now();
+        second.compile_for::<openbve_rhi::dx11::Dx11Device>()?;
+        let warm = t1.elapsed();
+        eprintln!(
+            "DX11 16-array material shader: cold={:.2} ms warm={:.2} ms",
+            cold.as_secs_f64() * 1000.,
+            warm.as_secs_f64() * 1000.
+        );
+        assert!(
+            warm < std::time::Duration::from_millis(50),
+            "cached material compile took {warm:?}"
+        );
         Ok(())
     }
 }

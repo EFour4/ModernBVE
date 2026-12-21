@@ -95,6 +95,34 @@ struct Model {
     states: Vec<Vec<Part>>,
 }
 
+/// Cap individual pinned animated scenery display textures so giant PSD doors,
+/// buildings or animated trains cannot crowd out the player's own exterior.
+/// 1 Mpx covers PIDS screens (e.g. 1264x711), clocks and signal aspects.
+const MAX_PINNED_DISPLAY_TEXELS: u64 = 1_048_576;
+
+fn is_destination_bank(model: &Model) -> bool {
+    use openbve_formats::script::{Instruction, Variable};
+    model
+        .declaration
+        .as_ref()
+        .and_then(|d| d.state_function.as_ref())
+        .is_some_and(|program| {
+            program
+                .instructions()
+                .contains(&Instruction::Query(Variable::TrainDestination))
+        })
+}
+
+fn is_animated_display(model: &Model) -> bool {
+    let Some(decl) = model.declaration.as_deref() else {
+        return false;
+    };
+    if is_destination_bank(model) {
+        return false;
+    }
+    decl.state_function.is_some() || decl.texture_shift.iter().any(Option::is_some)
+}
+
 #[derive(Clone, Default)]
 pub struct LoadReport {
     pub missing: Vec<String>,
@@ -687,17 +715,26 @@ impl Assets {
             .flatten()
             .chain(self.timetables.values().flatten().flatten().copied())
             .collect();
-        // Pin every state of an animated platform display before upload.
-        // Include the camera travel until the following page takes over.
+        // Pin animated platform displays (PIDS, clocks, station indicators)
+        // before upload without pinning unrelated animated trains, doors or
+        // buildings whose oversized sheets would starve the player's train.
         for ((_, _, path), [lo, hi]) in self.scenery.iter().zip(&self.spans) {
             if (lo - center).max(center - hi) > 120. + page_reserve(self.viewing.metres()) {
                 continue;
             }
             if let Some(models) = self.models.get(path) {
-                for model in models.iter().filter(|m| m.declaration.is_some()) {
+                for model in models.iter().filter(|m| is_animated_display(m)) {
                     for part in model.states.iter().flatten() {
                         let m = part.material;
-                        pinned.extend([m.day, m.night, m.texture_override].into_iter().flatten());
+                        for id in [m.day, m.night, m.texture_override].into_iter().flatten() {
+                            let within_cap = self.textures.images.get(id.0).is_some_and(|im| {
+                                u64::from(im.width) * u64::from(im.height)
+                                    <= MAX_PINNED_DISPLAY_TEXELS
+                            });
+                            if within_cap {
+                                pinned.push(id);
+                            }
+                        }
                     }
                 }
             }
@@ -705,6 +742,59 @@ impl Assets {
         pinned.sort_unstable_by_key(|id| id.0);
         pinned.dedup();
         pinned
+    }
+    /// Player train exterior and active station destination artwork. Prioritized
+    /// ahead of surrounding scenery under page memory pressure while remaining
+    /// gracefully downscalable on small VRAM budgets.
+    pub fn train_images(&self, route: &Route, center: f64) -> Vec<ImageId> {
+        let mut focus = vec![false; self.textures.images.len()];
+        for (path, _) in self.cars.iter().flatten() {
+            if let Some(models) = self.models.get(path) {
+                for model in models {
+                    if is_destination_bank(model) {
+                        continue;
+                    }
+                    for part in model.states.iter().flatten() {
+                        let m = part.material;
+                        for id in [m.day, m.night, m.texture_override].into_iter().flatten() {
+                            if let Some(flag) = focus.get_mut(id.0) {
+                                *flag = true;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let next = route.stations.partition_point(|s| s.position.0 <= center);
+        let stations: Vec<_> = route
+            .stations
+            .iter()
+            .skip(next.saturating_sub(1))
+            .take(2)
+            .map(|s| s.name.trim().to_lowercase())
+            .filter(|s| s.chars().count() >= 2)
+            .collect();
+        for (key, id) in &self.textures.ids {
+            let Some(id) = id else { continue };
+            let Some(flag) = focus.get_mut(id.0) else {
+                continue;
+            };
+            if *flag {
+                continue;
+            }
+            let path = key.path.to_lowercase();
+            let name = path.rsplit(['/', '\\']).next().unwrap_or_default();
+            if stations.iter().any(|s| {
+                name.starts_with(s) || name.strip_prefix("to").is_some_and(|n| n.starts_with(s))
+            }) {
+                *flag = true;
+            }
+        }
+        focus
+            .into_iter()
+            .enumerate()
+            .filter_map(|(i, keep)| keep.then_some(ImageId(i)))
+            .collect()
     }
     /// Use the material references of all nearby geometry, independent of
     /// asset names and folders. A texture shared with a far instance gets
@@ -715,17 +805,7 @@ impl Assets {
         let mut mark = |model: &Model| {
             // Large animated banks hold mutually exclusive variants. Keep
             // their active station artwork separately below.
-            use openbve_formats::script::{Instruction, Variable};
-            if model
-                .declaration
-                .as_ref()
-                .and_then(|d| d.state_function.as_ref())
-                .is_some_and(|program| {
-                    program
-                        .instructions()
-                        .contains(&Instruction::Query(Variable::TrainDestination))
-                })
-            {
+            if is_destination_bank(model) {
                 return;
             }
             for part in model.states.iter().flatten() {
@@ -2015,6 +2095,76 @@ With Track
                 visible
             );
         }
+        Ok(())
+    }
+
+    #[test]
+    fn pinned_scenery_keeps_animated_displays_without_pinning_animated_trains() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let write_png = |name: &str, w: u32, h: u32| -> Result<()> {
+            image::save_buffer(
+                dir.path().join(name),
+                &vec![180u8; (w * h * 3) as usize],
+                w,
+                h,
+                image::ColorType::Rgb8,
+            )?;
+            Ok(())
+        };
+        write_png("pids_a.png", 64, 32)?;
+        write_png("pids_b.png", 64, 32)?;
+        write_png("clock.png", 16, 160)?;
+        write_png("lrt_body.png", 128, 128)?;
+        write_png("psd_door.png", 128, 64)?;
+        write_png("huge_scroll.png", 2048, 2048)?;
+        for (mesh, tex) in [
+            ("pids_a.csv", "pids_a.png"),
+            ("pids_b.csv", "pids_b.png"),
+            ("clock.csv", "clock.png"),
+            ("lrt_body.csv", "lrt_body.png"),
+            ("psd_door.csv", "psd_door.png"),
+            ("huge_scroll.csv", "huge_scroll.png"),
+        ] {
+            std::fs::write(
+                dir.path().join(mesh),
+                format!("CreateMeshBuilder\nCube,1,1,1\nLoadTexture,{tex}"),
+            )?;
+        }
+        std::fs::write(
+            dir.path().join("pids.animated"),
+            "[Object]\nStates = pids_a.csv, pids_b.csv\nStateFunction = mod[time, 2]\n\
+             [Object]\nStates = clock.csv\nTextureShiftYFunction = 0.1 * floor[time]\n",
+        )?;
+        std::fs::write(
+            dir.path().join("lrt.animated"),
+            "[Object]\nStates = lrt_body.csv\nRotateYFunction = 3.14159\n\
+             [Object]\nStates = psd_door.csv\nTranslateXFunction = leftdoors\n\
+             [Object]\nStates = huge_scroll.csv\nTextureShiftYFunction = time\n",
+        )?;
+        let path = dir.path().join("route.csv");
+        let route = openbve_formats::route::parse_route(
+            &path,
+            "Structure.FreeObj(1) pids.animated\nStructure.FreeObj(2) lrt.animated\n\
+             With Track\n0,.Pitch 0\n20,.FreeObj 0;1\n25,.FreeObj 0;2\n200,.Pitch 0",
+            1,
+        )?;
+        let mut assets = Assets::default();
+        assets.load_route(&mut MeshAtlas::default(), &route, &path, 0.)?;
+        let pinned = assets.pinned_images(0.);
+        let id_of = |suffix: &str| -> Result<ImageId> {
+            assets
+                .textures
+                .ids
+                .iter()
+                .find_map(|(k, v)| k.path.ends_with(suffix).then_some(*v).flatten())
+                .with_context(|| format!("missing texture {suffix}"))
+        };
+        assert!(pinned.contains(&id_of("pids_a.png")?));
+        assert!(pinned.contains(&id_of("pids_b.png")?));
+        assert!(pinned.contains(&id_of("clock.png")?));
+        assert!(!pinned.contains(&id_of("lrt_body.png")?));
+        assert!(!pinned.contains(&id_of("psd_door.png")?));
+        assert!(!pinned.contains(&id_of("huge_scroll.png")?));
         Ok(())
     }
 }

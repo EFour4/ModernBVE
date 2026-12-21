@@ -269,6 +269,7 @@ pub trait Display {
         t: &Train,
         requested: Camera,
         anchor: f64,
+        speed_factor: f64,
         output: &Output,
     ) -> Result<Camera>;
     fn profile_frame(&self, _frame: u64) -> Result<Option<(u64, openbve_rhi::profile::Times)>> {
@@ -289,6 +290,9 @@ pub trait Display {
     }
     fn reposition(&mut self);
     fn coverage(&self) -> Option<PageCoverage>;
+    fn incoming_covers(&self, _z: f64, _exterior: bool) -> bool {
+        false
+    }
     fn cab_draws(&self) -> &[crate::assets::CabGlyph];
     fn pump(&mut self, t: &Train) -> Result<f64>;
     fn loading(
@@ -409,6 +413,9 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             viewing: self.sources.viewing.metres(),
         })
     }
+    fn incoming_covers(&self, z: f64, exterior: bool) -> bool {
+        Graphics::incoming_covers(self, z, exterior)
+    }
     fn cab_draws(&self) -> &[crate::assets::CabGlyph] {
         &self.cab_draws
     }
@@ -423,7 +430,7 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         self.resident = None;
     }
     fn pump(&mut self, t: &Train) -> Result<f64> {
-        self.stream_frame(t, false, None)?;
+        self.stream_frame(t, false, None, false, 1.)?;
         Ok(self.resident.as_ref().context("no scene page")?.center)
     }
     fn loading(
@@ -527,9 +534,11 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         t: &Train,
         requested: Camera,
         anchor: f64,
+        speed_factor: f64,
         output: &Output,
     ) -> Result<Camera> {
-        if matches!(output, Output::Window { .. }) {
+        let interactive = matches!(output, Output::Window { .. });
+        if interactive {
             self.device.begin_render()?;
         }
         openbve_rhi::profile::switch(openbve_rhi::profile::Pass::Upload);
@@ -537,6 +546,8 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             t,
             requested != Camera::Cab,
             (requested == Camera::Track).then_some(anchor),
+            interactive,
+            speed_factor,
         )?;
         let mode = resident_camera(
             requested,
