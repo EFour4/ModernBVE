@@ -125,3 +125,15 @@ action.logs;action;Logs folder;日誌資料夾;ログフォルダー
 verbosity.console;-;Show console window;顯示主控台視窗;コンソールを表示
 verbosity.terminal;+;In-game terminal (~ / F12);遊戲內終端機（~ / F12）;ゲーム内端末（~ / F12）
 verbosity.mcpBridge;-;Live MCP debug bridge;即時 MCP 除錯橋接;MCP デバッグ接続
+@40;Solar, sky and atmosphere;日照、天空與大氣;太陽・空・大気
+environment.look;bve|photorealistic;Visual style;視覺風格;ビジュアルスタイル
+environment.sky;route|physical;Sky & atmosphere;天空與大氣;空と大気
+environment.sunDate;current|spring|summer|autumn|winter;Solar season;日照季節;太陽の季節
+environment.tunnelSkyCut;+;Tunnel daylight sky-cut;隧道日光遮斷;トンネル日光遮断
+@40;Exposure and horizon;曝光與遠景;露出と遠景
+environment.autoExposure;+;Auto exposure;自動曝光;自動露出
+environment.farFade;+;Smooth far scenery fade-in;遠景平滑淡入;遠景フェードイン
+@41;Weather and windscreen;天氣與擋風玻璃;天候とワイパー
+environment.weather;route|clear|sunny|partly_cloudy|cloudy|light_rain|rain|heavy_rain;Weather;天氣;天候
+@41;Headlights;列車前照燈;列車前照灯
+environment.headlight;low|high|off;Headlight beam;前照燈模式;前照灯ビーム

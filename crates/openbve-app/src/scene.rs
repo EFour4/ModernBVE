@@ -378,6 +378,7 @@ pub struct EnvRuntimeState {
     last_time: Option<f64>,
     scenery_appear: std::collections::HashMap<u64, f64>,
     seeded: bool,
+    wiper: openbve_sim::windscreen::WiperSweepState,
 }
 
 impl EnvRuntimeState {
@@ -738,7 +739,33 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
         view.ui
             .record_load(&self.sources, &resident.assets.report, r);
         let m = &resident.models;
-        let inputs = resident.assets.inputs(&view, t, r);
+        let mut inputs = resident.assets.inputs(&view, t, r);
+        let env_cfg = self.inspector.settings;
+        let classic_mode = env_cfg.mode == "classic";
+        let weather_params = env_cfg.weather.params(inputs.weather[0]);
+        if !classic_mode && env_cfg.weather != openbve_render::lighting::WeatherStage::RouteDefault
+        {
+            inputs.weather[0] = (weather_params.rain_intensity * 100.0).round() as i32;
+        }
+        let now_sim = view.world.time();
+        let dt_sim = self
+            .env_state
+            .last_time
+            .map(|prev| now_sim - prev)
+            .filter(|d| (0.0..=2.0).contains(d))
+            .unwrap_or(0.0) as f32;
+        self.env_state.last_time = Some(now_sim);
+        let fresh_section_early = self.previous.is_empty();
+        let external_blade = self.overlay.instruments.wiper_position();
+        let outdoor_rain = weather_params.rain_intensity * (1.0 - self.env_state.sky_cut);
+        if fresh_section_early {
+            self.env_state.wiper.reset(outdoor_rain);
+        } else {
+            self.env_state
+                .wiper
+                .update(dt_sim, outdoor_rain, view.wiper_speed, external_blade);
+        }
+        inputs.wiper_position_fallback = Some(self.env_state.wiper.blade_position());
         let temporal = self.sources.temporal;
         self.renderer
             .set_ray_reconstruction(temporal.ray_reconstruction())?;
@@ -773,8 +800,6 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             }
         }
         self.renderer.set_diagnostics(settings);
-        let env_cfg = self.inspector.settings;
-        let classic_mode = env_cfg.mode == "classic";
         let route_env = self.env_state.route_entry(self.sources.route.as_deref());
         let ephemeris_heading = if !classic_mode {
             env_cfg
@@ -1045,18 +1070,9 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
             }
         }
         let leading = track_pose(view.world.track_at(t.position()), t.position())?;
-        let now_sim = view.world.time();
-        let dt_sim = self
-            .env_state
-            .last_time
-            .map(|prev| now_sim - prev)
-            .filter(|d| (0.0..=2.0).contains(d))
-            .unwrap_or(0.0) as f32;
-        self.env_state.last_time = Some(now_sim);
         let darkness = panel_inputs
             .track_darkness
             .max(inputs.car(r, z, leading).track_darkness);
-        let weather_params = env_cfg.weather.params(inputs.weather[0]);
         let raw_sky_cut = if resident.assets.background_is_dark() {
             1.0f32
         } else {
@@ -1116,6 +1132,11 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 darkness,
                 seconds: now_sim,
             });
+        let driver_body = t.driver_motion(view.alpha);
+        let car_sway = t
+            .render(CarIndex(view.cab_car), view.alpha)
+            .map_or(0.0, |s| s.suspension_roll);
+        let cab_sway_x = ((driver_body.roll + car_sway) as f32 * 4.5).clamp(-1.0, 1.0);
         self.renderer
             .set_atmosphere(openbve_render::lighting::Atmosphere {
                 look: env_cfg.look,
@@ -1137,11 +1158,15 @@ impl<D: AccelerationDevice + DesktopDevice> Display for Graphics<'_, D> {
                 sim_time: (now_sim % 86_400.0) as f32,
                 dt_seconds: dt_sim,
                 rain_intensity: weather_params.rain_intensity,
-                wiper_position: 0.0,
+                wiper_position: self.env_state.wiper.blade_position(),
                 train_speed_mps: t.speed() as f32,
                 headlight_on: env_cfg.headlight_on,
                 headlight_high_beam: env_cfg.headlight_high_beam,
-                wiper_freshness: 0.0,
+                wiper_freshness: 1.0 - self.env_state.wiper.average_wetness(),
+                in_3d_cab: !exterior && !classic_mode && !view.ui.hide_cab,
+                cab_sway_x,
+                wiper_mask: self.env_state.wiper.pack_u32_words(),
+                wiper_mask_active: true,
             });
         self.renderer.set_draw_dissolve(draw_dissolve);
         let roughness: Vec<_> = draws

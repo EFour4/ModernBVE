@@ -659,6 +659,7 @@ impl Textures {
                 self.resolve(m, TextureSlot::Daytime),
                 self.resolve(m, TextureSlot::Nighttime),
             );
+            crate::lighting_rules::global().apply(source_path, m, &mut material);
             material.cull_back_face = !batch.double_sided;
             material.no_shadow |= no_shadow;
             let wrap = m.wrap.unwrap_or(inferred);

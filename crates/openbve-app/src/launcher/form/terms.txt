@@ -10,10 +10,11 @@ panel.updates;Check for updates;檢查更新;更新を確認
 panel.reportbug;Report problem;報告問題;問題を報告
 panel.about;About;關於;このソフトについて
 panel.close;Close;結束;終了
-tab0;Display, sound and controls;顯示、音效與控制;表示・音声・操作
-tab1;Visual effects, quality and shadows;視覺效果、品質與陰影;視覚効果・画質・影
-tab2;Packages and input;套件管理與輸入裝置插件;パッケージと入力機器
-tab3;Modern graphics, upscaling and RT;現代圖形、超解析度與光線追蹤;最新描画・超解像・レイトレース
+tab0;Display & sound;顯示、音效與控制;表示・音声・操作
+tab1;Visuals & shadows;視覺、品質與陰影;視覚・画質・影
+tab2;Packages & input;套件與輸入插件;パッケージ・入力
+tab3;Modern graphics & RT;現代圖形與光追;最新描画・光線追跡
+tab4;Environment & realism;環境與擬真光影;環境・リアル表現
 folder;Choose…;選擇…;選択…
 calibration;Launch;啟動;起動
 logs;Open;開啟;開く
@@ -150,3 +151,22 @@ update.download;Download;下載;ダウンロード
 update.restart;Install and restart;安裝並重新啟動;更新して再起動
 update.retry;Check again;再次檢查;再確認
 update.close;Close;關閉;閉じる
+bve;BVE brightness + shadows;原版亮度＋立體光影;原版明るさ＋立体光影
+photorealistic;Photorealistic;物理寫實測光;物理リアル測光
+skyRoute;Route sky texture;路線原版天空;路線既定の空
+physical;Physical atmosphere & clouds;物理大氣與動態雲層;物理大気と動的雲
+current;Route / current date;路線／今日日期;路線／現在の日付
+spring;Spring Equinox (Mar 20);春分（3月20日）;春分（3月20日）
+summer;Summer Solstice (Jun 21);夏至（6月21日）;夏至（6月21日）
+autumn;Autumn Equinox (Sep 23);秋分（9月23日）;秋分（9月23日）
+winter;Winter Solstice (Dec 21);冬至（12月21日）;冬至（12月21日）
+weatherRoute;Route default;路線原版天氣;路線既定の天候
+clear;Clear;快晴;快晴
+sunny;Sunny;晴;晴
+partly_cloudy;Partly cloudy;薄曇;薄曇
+cloudy;Cloudy;曇;曇
+light_rain;Light rain;小雨;小雨
+rain;Rain;雨;雨
+heavy_rain;Heavy rain;大雨;大雨
+headlightLow;Low beam;近光燈;ロービーム
+headlightHigh;High beam;遠光燈;ハイビーム

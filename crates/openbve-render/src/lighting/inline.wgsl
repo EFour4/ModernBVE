@@ -101,7 +101,8 @@ fn noisy(@builtin(global_invocation_id) id:vec3u) {
     let base=albedo(i);
     let lit=shade_surface(i,base.rgb,irradiance(i))+unpack4x8unorm(data[light(19)+i]).rgb;
     let empty_sky=select(vec3f(148.,197.,237.)/255.,physical_sky_color(view_ray(id.xy),true),physical_sky_enabled());
-    var c=select(empty_sky,route_fog(i,vec4f(lit,base.a)).rgb,base.a>0.);
+    let fogged=select(vec4f(empty_sky,1.),route_fog(i,vec4f(lit,base.a)),base.a>0.);
+    var c=apply_windscreen_rain(id.xy,i,fogged).rgb;
     if frame(57)!=0u {c=unpack4x8unorm(data[frame(56)+i]).rgb;}
     if frame(67)!=0u {data[frame(4)+i]=pack4x8unorm(vec4f(c,base.a));}
     let linear=select(pow((c+0.055)/1.055,vec3f(2.4)),c/12.92,c<=vec3f(0.04045));
@@ -231,7 +232,8 @@ fn wavelet_two(@builtin(global_invocation_id) id:vec3u){
     let i=id.x+data[1]*id.y;
     let base=albedo(i);
     if data[frame(6)+i]==0u && physical_sky_enabled() {
-        data[frame(4)+i]=pack4x8unorm(vec4f(physical_sky_color(view_ray(id.xy),true),1.));
+        let sky=vec4f(physical_sky_color(view_ray(id.xy),true),1.);
+        data[frame(4)+i]=pack4x8unorm(apply_windscreen_rain(id.xy,i,sky));
         return;
     }
     let lit=shade_surface(i,base.rgb,wavelet(id.xy,i,2));
@@ -239,5 +241,5 @@ fn wavelet_two(@builtin(global_invocation_id) id:vec3u){
     // boundary for the final additive emission composite.
     let shaded=unpack4x8unorm(pack4x8unorm(vec4f(lit,base.a)));
     let emission=unpack4x8unorm(data[light(19)+i]);
-    data[frame(4)+i]=pack4x8unorm(route_fog(i,shaded+emission));
+    data[frame(4)+i]=pack4x8unorm(apply_windscreen_rain(id.xy,i,route_fog(i,shaded+emission)));
 }

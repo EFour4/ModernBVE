@@ -477,7 +477,7 @@ impl<D: Device> LightingPlan<'_, D> {
     ) -> Result<Packed> {
         let n = data[1] * data[2];
         let input = data.len();
-        let mut header = [0u32; 72];
+        let mut header = [0u32; 88];
         if let Some(fog) = self.fog
             && let Some((start, end)) = fog.range
             && (end as f32) > start as f32

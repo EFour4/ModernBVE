@@ -52,7 +52,15 @@ pub(crate) fn apply_mode(key: &str) -> &'static str {
         | "nearclipcab"
         | "enabled"
         | "maxMib"
-        | "clearCache" => "live",
+        | "clearCache"
+        | "look"
+        | "sky"
+        | "sunDate"
+        | "tunnelSkyCut"
+        | "autoExposure"
+        | "farFade"
+        | "weather"
+        | "headlight" => "live",
         _ if key.starts_with("shadow") => "live",
         _ => "routeReload",
     }

@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{bail, ensure};
 use serde_json::{Value, json};
 
-const HELP: &str = "help status where fps jump <station or metres> pause step <ticks> dump_frame [aov] [path] filter <channel> view cab|saloon|stickers|<yaw pitch zoom>|world <x y z yaw pitch> cache.status cache.clear quit (debug hold) | r.anisotropy 1..16, r.mip_bias -2..2, r.force_mip0 r.scenery_bc7 r.taa light.legacy_glow_fix light.capsule_fit on|off, light.mode classic|enhanced|rt|pt, debug.aov final|albedo|normal|roughness|mip|clusters|gi";
+const HELP: &str = "help status where fps jump <station or metres> pause step <ticks> dump_frame [aov] [path] filter <channel> view cab|saloon|stickers|<yaw pitch zoom>|world <x y z yaw pitch> cache.status cache.clear quit (debug hold) | r.anisotropy 1..16, r.mip_bias -2..2, r.force_mip0 r.scenery_bc7 r.taa light.legacy_glow_fix light.capsule_fit on|off, light.mode classic|enhanced|rt|pt, debug.aov final|albedo|normal|roughness|mip|clusters|gi, env.sun_date current|spring|summer|autumn|winter|YYYY-MM-DD, env.heading route|<deg>, env.look bve|photorealistic, env.sky route|physical, env.weather route|clear|sunny|partly_cloudy|cloudy|light_rain|rain|heavy_rain, env.auto_exposure env.tunnel_sky_cut env.far_fade on|off, env.headlight off|low|high";
 #[derive(Default)]
 pub struct Session {
     pub hold: bool,

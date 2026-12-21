@@ -260,8 +260,12 @@ impl Inspector {
                     .get("environment", "weather")
                     .and_then(openbve_render::lighting::WeatherStage::parse)
                     .unwrap_or_default(),
-                headlight_on: true,
-                headlight_high_beam: false,
+                headlight_on: !cfg
+                    .get("environment", "headlight")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("off")),
+                headlight_high_beam: cfg
+                    .get("environment", "headlight")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("high")),
             },
             blur_strength: match get("motionBlur") {
                 "Low" => 0.0025,
@@ -378,6 +382,7 @@ impl<D: AccelerationDevice + DesktopDevice> Graphics<'_, D> {
             next.settings.render.anisotropy = aniso;
         }
         next.settings.bc7 = self.sources.bc7;
+        next.settings.heading = self.inspector.settings.heading;
         let replacement = if mode != self.inspector.settings.mode {
             let mut new = LitRenderer::new(self.device, if trace { opts.rt } else { RtMode::Off })?;
             ensure!(
@@ -618,4 +623,45 @@ fn cvars_validate_before_replacing_live_state() {
     }
     assert!(initial.change("r.mip_bias", "-2").is_ok());
     assert_eq!(initial.json()["r.anisotropy"], 8);
+}
+
+#[test]
+fn env_cvars_round_trip_and_reject_invalid_values() -> Result<()> {
+    let mut s = Inspector::new("enhanced", &crate::Config::default(), 8, 1, 512).settings;
+    s = s.change("env.look", "photorealistic")?;
+    s = s.change("env.sky", "physical")?;
+    s = s.change("env.sun_date", "winter")?;
+    s = s.change("env.heading", "135.5")?;
+    s = s.change("env.weather", "heavy_rain")?;
+    s = s.change("env.auto_exposure", "on")?;
+    s = s.change("env.tunnel_sky_cut", "on")?;
+    s = s.change("env.far_fade", "off")?;
+    s = s.change("env.headlight", "high")?;
+    let js = s.json();
+    assert_eq!(js["env.look"], "photorealistic");
+    assert_eq!(js["env.sky"], "physical");
+    assert_eq!(js["env.sun_date"], "winter");
+    assert_eq!(js["env.heading"], 135.5);
+    assert_eq!(js["env.weather"], "heavy_rain");
+    assert_eq!(js["env.auto_exposure"], true);
+    assert_eq!(js["env.tunnel_sky_cut"], true);
+    assert_eq!(js["env.far_fade"], false);
+    assert_eq!(js["env.headlight"], "high");
+
+    s = s.change("env.heading", "route")?;
+    assert!(s.heading.is_none());
+    s = s.change("env.headlight", "off")?;
+    assert_eq!(s.json()["env.headlight"], "off");
+
+    for (name, bad) in [
+        ("env.look", "cartoon"),
+        ("env.sky", "space"),
+        ("env.sun_date", "2026-13-40"),
+        ("env.heading", "north"),
+        ("env.weather", "typhoon"),
+        ("env.headlight", "strobe"),
+    ] {
+        assert!(s.change(name, bad).is_err(), "{name}={bad} should fail");
+    }
+    Ok(())
 }

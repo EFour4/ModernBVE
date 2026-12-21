@@ -247,6 +247,21 @@ mod groups;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ImageId(pub usize);
 
+/// Optional per-material emitter override from `Settings/lighting-rules.toml`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EmitterOverride {
+    /// Linear RGB color override (all zero keeps authored material/draw color).
+    pub color: [f32; 3],
+    /// Radiance multiplier (`> 0.0` scales emitter strength).
+    pub intensity: f32,
+    /// Effective illumination radius in metres (`> 0.0` overrides default `9.0` m).
+    pub radius: f32,
+    /// Strip length in metres (`> 0.0` builds a linear capsule of that length; `< 0.0` forces a point light).
+    pub capsule_length: f32,
+    /// Optional opaque luminaire housing cutoff cosine (`> 0.0` overrides default downward housing).
+    pub housing_cutoff: f32,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct MaterialState {
     pub day: Option<ImageId>,
@@ -271,6 +286,8 @@ pub struct MaterialState {
     pub additive: bool,
     pub cross_fade: bool,
     pub no_shadow: bool,
+    /// Optional luminaire override from `Settings/lighting-rules.toml`.
+    pub emitter: Option<EmitterOverride>,
 }
 
 /// Hints for modern lighting only. Do not change the texture, its sampling
@@ -500,7 +517,18 @@ impl MaterialState {
             additive: material.blend == BlendMode::Additive,
             cross_fade: material.cross_fade,
             no_shadow: material.no_shadow,
+            emitter: None,
         }
+    }
+
+    /// Mark or clear this material as a legacy glow halo sheet (used by `Settings/lighting-rules.toml`).
+    pub fn set_glow_sheet(&mut self, value: bool) {
+        self.glow_sheet = value;
+    }
+
+    /// Whether this material is classified as a suppressible legacy glow halo sheet.
+    pub const fn is_glow_sheet(&self) -> bool {
+        self.glow_sheet
     }
 }
 

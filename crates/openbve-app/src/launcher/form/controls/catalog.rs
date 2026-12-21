@@ -57,6 +57,8 @@ pub(super) const COMMANDS: &[&str] = &[
     "WIPER_SPEED_DOWN",
     "FILL_FUEL",
     "HEADLIGHTS",
+    "HEADLIGHT_TOGGLE",
+    "HEADLIGHT_BEAM",
     "LIVE_STEAM_INJECTOR",
     "EXHAUST_STEAM_INJECTOR",
     "INCREASE_CUTOFF",

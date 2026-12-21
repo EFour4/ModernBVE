@@ -37,6 +37,11 @@ impl Instruments {
             face.advance(inputs);
         }
     }
+    /// Normalized blade position (`0.0..=1.0`) from the active `panel2.cfg` `[Windscreen]` if present.
+    pub fn wiper_position(&self) -> Option<f32> {
+        let screen = self.face.as_ref()?.screens.first()?;
+        Some((screen.state.position() as f32 / 100.0).clamp(0.0, 1.0))
+    }
     pub fn draw(
         &mut self,
         ui: &mut Ui,

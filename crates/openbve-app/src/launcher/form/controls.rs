@@ -368,7 +368,9 @@ impl Form {
                 ed.reset = true;
             }
             ConfirmReset => {
-                self.controls = Controls::read(&asset().join("Controls/Default.controls"))?;
+                let mut defaults = Controls::read(&asset().join("Controls/Default.controls"))?;
+                crate::ui::ensure_modern_control_defaults(&mut defaults);
+                self.controls = defaults;
                 *ed = Editor::default();
             }
             Import => ed.locate_files()?,

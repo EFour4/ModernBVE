@@ -65,6 +65,29 @@ fn key_label(l: &Language, raw: &str) -> String {
     }
 }
 fn description<'a>(l: &'a Language, name: &'a str) -> &'a str {
+    let zh = l.code.eq_ignore_ascii_case("zh-HK") || l.code.eq_ignore_ascii_case("zh-TW");
+    let ja = l.code.eq_ignore_ascii_case("ja-JP");
+    match name {
+        "HEADLIGHT_TOGGLE" => {
+            if zh {
+                return "切換列車前照燈（開／關）";
+            }
+            if ja {
+                return "列車前照灯のオン／オフ";
+            }
+            return "Toggle train headlights (On / Off)";
+        }
+        "HEADLIGHT_BEAM" => {
+            if zh {
+                return "切換前照燈遠近（近光燈／遠光燈）";
+            }
+            if ja {
+                return "前照灯ビーム切替（ロー／ハイ）";
+            }
+            return "Switch headlight beam (Low / High)";
+        }
+        _ => {}
+    }
     tr(l, &format!("commands.{}", name.to_ascii_lowercase()), name)
 }
 fn direction_label(l: &Language, component: &str, n: i32) -> String {
@@ -914,10 +937,9 @@ mod tests {
         assert_eq!(f.controls.bindings.len(), 2);
         f.edit(Reset, false)?;
         f.edit(ConfirmReset, false)?;
-        assert_eq!(
-            f.controls,
-            Controls::read(&asset().join("Controls/Default.controls"))?
-        );
+        let mut expected = Controls::read(&asset().join("Controls/Default.controls"))?;
+        crate::ui::ensure_modern_control_defaults(&mut expected);
+        assert_eq!(f.controls, expected);
         Ok(())
     }
     #[test]

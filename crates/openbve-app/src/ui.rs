@@ -203,12 +203,46 @@ pub fn options() -> Result<openbve_formats::interface::Options> {
     options.canonical_filtering()?;
     Ok(options)
 }
+/// Append ModernBVE dual-beam headlight bindings (`Shift+L`, `Shift+K`) if not already
+/// bound, keeping OpenBVE's `K` (`BLOWERS`) and `Ctrl+Shift+L` (`ACCESSIBILITY_NEXT_LIMIT`) intact.
+pub fn ensure_modern_control_defaults(controls: &mut openbve_formats::interface::Controls) {
+    use openbve_formats::interface::{Binding, ControlInput};
+    for (cmd, key, modifiers) in [
+        ("HEADLIGHT_TOGGLE", "L", 1i32),
+        ("HEADLIGHT_BEAM", "K", 1i32),
+    ] {
+        let has_cmd = controls
+            .bindings
+            .iter()
+            .any(|b| b.command.eq_ignore_ascii_case(cmd));
+        let key_taken = controls.bindings.iter().any(|b| {
+            matches!(
+                &b.input,
+                ControlInput::Keyboard { key: k, modifiers: m }
+                if *m == modifiers && k.eq_ignore_ascii_case(key)
+            )
+        });
+        if !has_cmd && !key_taken {
+            controls.bindings.push(Binding {
+                command: cmd.into(),
+                option: 0,
+                input: ControlInput::Keyboard {
+                    key: key.into(),
+                    modifiers,
+                },
+            });
+        }
+    }
+}
+
 pub fn controls() -> Result<openbve_formats::interface::Controls> {
     let mut p = settings().join("Default.controls");
     if !p.is_file() {
         p = asset().join("Controls/Default.controls");
     }
-    Ok(openbve_formats::interface::Controls::read(&p)?)
+    let mut loaded = openbve_formats::interface::Controls::read(&p)?;
+    ensure_modern_control_defaults(&mut loaded);
+    Ok(loaded)
 }
 #[derive(Clone, Copy)]
 struct Glyph {

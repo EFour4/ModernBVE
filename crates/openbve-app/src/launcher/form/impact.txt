@@ -69,3 +69,11 @@
 010;enabled;Cache compiled shaders, GPU PSOs, meshlets and mipmaps outside LegacyContent for faster warm loads.;在 LegacyContent 外部快取已編譯著色器、GPU PSO、網格塊與多級貼圖，大幅加快再次載入速度。;LegacyContent 外にシェーダー・PSO・メッシュレット・ミップマップを保存し、次回読込を高速化します。
 000;maxMib;Maximum disk space used by the local cache before older entries are automatically pruned.;本機快取可使用的最大磁碟空間，超出上限時會自動清除最舊項目。;ローカルキャッシュの最大容量。上限を超えると古い項目から自動削除されます。
 000;clearCache;Deletes all cached shaders, PSOs and derived assets without touching routes, trains or settings.;刪除所有已快取的著色器、PSO 與衍生資源，不會影響路線、列車或設定。;路線・車両・設定には触れず、キャッシュ済みのシェーダー・PSO・派生アセットを削除します。
+100;look;Chooses physical illuminance grading or familiar BVE brightness with dynamic shadows.;選擇物理寫實測光，或保留 BVE 原版亮度並加上動態光影。;物理ベースの測光、または従来の明るさに立体光影を加えた表示を選びます。
+100;sky;Switches between the route sky texture and physical Rayleigh/Mie sky, clouds and sunset fog.;在路線原版天空與物理大氣散射、動態雲層及日落霧色之間切換。;路線既定の空と、物理大気散乱・動的雲・夕焼け霧を切り替えます。
+000;sunDate;Selects the astronomical season used with the route compass heading for live solar angles.;選擇搭配路線方位角使用的天文季節，決定即時太陽高度與光向。;出発方位角と組み合わせて太陽高度・方位を計算する季節を選びます。
+000;tunnelSkyCut;Attenuates outdoor sun and sky fill inside dark tunnel sections so daylight never leaks underground.;在地下隧道段落遮斷室外日光與天空環境光，避免日光滲入隧道內部。;暗いトンネル区間で太陽光と空の間接光を遮断し、光漏れを防ぎます。
+100;autoExposure;Adapts camera exposure smoothly via a GPU luminance histogram while protecting 3D cab displays.;以 GPU 亮度直方圖平滑調整曝光，同時保護駕駛室儀表發光不被過曝。;GPU 輝度ヒストグラムで露出を滑らかに追従させ、運転台計器の発光を保護します。
+100;farFade;Fades newly streamed far-horizon buildings smoothly over ~1.8 s to eliminate pop-in.;讓剛進入視距邊界的遠景建築在約 1.8 秒內平滑淡入，消除突兀彈出。;描画距離の端で新しく現れる遠景を約 1.8 秒かけて滑らかに表示します。
+100;weather;Overrides route weather with 7 stages controlling clouds, haze, wet rail/platform reflections and windscreen rain.;以 7 段天氣覆寫路線天候，控制雲層、霧霾、濕滑鋼軌月台反光與擋風玻璃雨滴。;7 段階の天候で雲量・霧・濡れたレールやホームの反射・前面ガラスの雨滴を制御します。
+100;headlight;Controls asymmetric twin-lamp Low Beam (wide near-track) and High Beam (long narrow range) headlights.;切換不對稱雙燈近光燈（近距寬域照軌）與遠光燈（長距聚光照明）。;非対称ツイン前照灯のロービーム（近距離広角）とハイビーム（遠距離照射）を切り替えます。

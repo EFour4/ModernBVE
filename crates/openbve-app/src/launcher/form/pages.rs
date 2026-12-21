@@ -156,6 +156,14 @@ impl Setting {
             "shadowstrength" | "joystickAxisthreshold" | "sharpness" | "roughness" => {
                 format!("{:.0}%", val.parse::<f64>().unwrap_or_default() * 100.)
             }
+            "sky" if val == "route" => t("skyRoute").into(),
+            "weather" if val == "route" => t("weatherRoute").into(),
+            "headlight" => t(match val {
+                "high" => "headlightHigh",
+                "off" => "off",
+                _ => "headlightLow",
+            })
+            .into(),
             "D" | "E" | "F" => val.into(),
             _ => t(val).into(),
         }
@@ -468,7 +476,7 @@ impl Form {
         self.widgets.tabs(
             ui,
             [162, 65, w - 164, h - 68],
-            &["tab0", "tab1", "tab2", "tab3"].map(|k| term(lang, k)),
+            &["tab0", "tab1", "tab2", "tab3", "tab4"].map(|k| term(lang, k)),
             self.options_tab,
             Hit::OptionsTab,
         );

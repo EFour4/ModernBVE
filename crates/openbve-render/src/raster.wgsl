@@ -483,14 +483,37 @@ fn pixel_main(xy:vec2u,depth_only:bool){
             rough=bitcast<u32>(1.);
         } else if data[header+23]==2u && nearest.nearest>0. {
             finish=data[data[header+24]+nearest.draw_id]&255u;
-            let wet=bitcast<f32>(data[header+25])*smoothstep(0.45,0.95,nearest.normal.y);
-            // Reflect only the running face of rail profiles, not their sides.
+            let flags=data[header+44];
+            let outdoor_f=select(1.,1.-bitcast<f32>(data[header+45]),(flags&16u)!=0u);
+            let raw_wet=bitcast<f32>(data[header+25])*outdoor_f;
+            let up_f=smoothstep(0.45,0.95,nearest.normal.y);
+            let wet=raw_wet*up_f;
+            var puddle=0.5;
+            if wet>0.01 {
+                let cell=floor(nearest.position.xz*0.35);
+                let fr=fract(nearest.position.xz*0.35);
+                let sm=fr*fr*(3.-2.*fr);
+                let h00=fract(sin(dot(cell,vec2f(127.1,311.7)))*43758.5453);
+                let h10=fract(sin(dot(cell+vec2f(1.,0.),vec2f(127.1,311.7)))*43758.5453);
+                let h01=fract(sin(dot(cell+vec2f(0.,1.),vec2f(127.1,311.7)))*43758.5453);
+                let h11=fract(sin(dot(cell+vec2f(1.,1.),vec2f(127.1,311.7)))*43758.5453);
+                puddle=smoothstep(0.28,0.76,mix(mix(h00,h10,sm.x),mix(h01,h11,sm.x),sm.y));
+            }
+            // Reflect only the running face of dry rail profiles; wet weather adds crisp sheen on
+            // rails, sleepers/ballast puddles, platforms, metal fittings, and car windows.
             if finish==2u {
-                rough=bitcast<u32>(mix(0.38,0.13,smoothstep(0.45,0.94,nearest.normal.y))-0.045*wet);
-            } else if finish==3u {rough=bitcast<u32>(0.12);}
-            else if finish==4u {rough=bitcast<u32>(mix(0.84,0.19,sqrt(wet)));}
-            else if finish==6u {rough=bitcast<u32>(0.28-0.12*wet);}
-            else if finish==1u || finish==5u || finish==8u {rough=bitcast<u32>(1.);}
+                let base_r=mix(0.38,0.13,smoothstep(0.45,0.94,nearest.normal.y));
+                rough=bitcast<u32>(max(0.055,base_r-0.065*wet-0.03*raw_wet));
+            } else if finish==3u {
+                rough=bitcast<u32>(max(0.06,0.12-0.055*raw_wet));
+            } else if finish==4u {
+                rough=bitcast<u32>(mix(0.84,mix(0.22,0.08,puddle),sqrt(wet)));
+            } else if finish==6u {
+                rough=bitcast<u32>(max(0.09,0.28-0.15*wet-0.03*raw_wet));
+            } else if finish==0u && wet>0.18 {
+                let damp_r=mix(0.46,0.15,puddle);
+                rough=bitcast<u32>(mix(bitcast<f32>(rough),damp_r,smoothstep(0.18,0.95,wet)));
+            } else if finish==1u || finish==5u || finish==8u {rough=bitcast<u32>(1.);}
         }
         // Authored shading normals can be tangent to the triangle. Keep
         // the independent geometric normal in the unused finish bytes.

@@ -11,6 +11,7 @@ pub struct LocalLight {
     pub bounds: [glam::DVec3; 2],
     pub intensity: Vec3,
     pub radius: f32,
+    pub housing_cutoff: f32,
 }
 pub struct Environment {
     pub background: Range<usize>,
@@ -73,6 +74,24 @@ impl Environment {
                 .map(f32::to_bits),
         );
         h[33] = self.darkness.clamp(0., 1.).to_bits();
+        h[76..79].copy_from_slice(
+            &self
+                .headlamp
+                .orientation
+                .side
+                .as_vec3()
+                .to_array()
+                .map(f32::to_bits),
+        );
+        h[79..82].copy_from_slice(
+            &self
+                .headlamp
+                .orientation
+                .up
+                .as_vec3()
+                .to_array()
+                .map(f32::to_bits),
+        );
         let projection =
             camera.projection * origin.view_matrix(camera.eye.position, camera.eye.orientation);
         let frustum = openbve_math::Frustum::from_view_projection(projection)
@@ -114,9 +133,13 @@ impl Environment {
                     .orientation
                     .transform_vector(center.as_dvec3())
                     .as_vec3();
+            let emitter_rule = d.material.and_then(|m| m.emitter);
+            let light_radius = emitter_rule
+                .filter(|r| r.radius.is_finite() && r.radius > 0.0)
+                .map_or(RADIUS, |r| r.radius.clamp(2.0, 64.0));
             let sphere = openbve_math::BoundingSphere {
                 center: pos.into(),
-                radius: RADIUS + extent.max_element() * 0.5,
+                radius: light_radius + extent.max_element() * 0.5,
             };
             if frustum.classify_sphere(sphere) == openbve_math::Classification::Outside {
                 continue;
@@ -134,7 +157,16 @@ impl Environment {
                 .map(|m| m.emission)
                 .filter(|c| *c != [0; 3])
                 .unwrap_or([d.color[0], d.color[1], d.color[2]]);
-            let tint = Vec3::from_array(color.map(f32::from)) / 255.;
+            let mut tint = Vec3::from_array(color.map(f32::from)) / 255.;
+            if let Some(rule) = emitter_rule {
+                let rule_rgb = Vec3::from_array(rule.color);
+                if rule_rgb.max_element() > 0.001 {
+                    tint = rule_rgb;
+                }
+                if rule.intensity.is_finite() && rule.intensity > 0.0 {
+                    tint *= rule.intensity.clamp(0.05, 16.0);
+                }
+            }
             let t = ((relative - 0.8) * 5.).clamp(0., 1.);
             let fade = (1. - 0.35 * relative) * (1. - t * t * (3. - 2. * t));
             let half = extent * 0.5;
@@ -144,7 +176,7 @@ impl Environment {
             let size =
                 (rot.x_axis.abs() * half.x + rot.y_axis.abs() * half.y + rot.z_axis.abs() * half.z)
                     .as_dvec3();
-            let axis = if half.x >= half.y.max(half.z) {
+            let dominant = if half.x >= half.y.max(half.z) {
                 rot.x_axis * half.x
             } else if half.y >= half.z {
                 rot.y_axis * half.y
@@ -154,18 +186,33 @@ impl Environment {
             // A billboard, square light box or point lamp has no strip axis.
             let mut dimensions = extent.to_array();
             dimensions.sort_by(f32::total_cmp);
-            let axis = if dimensions[2] >= 0.4 && dimensions[2] >= 2. * dimensions[1] {
-                axis
+            let axis = if let Some(rule) = emitter_rule {
+                if rule.capsule_length < 0.0 {
+                    Vec3::ZERO
+                } else if rule.capsule_length > 0.0 {
+                    let dir = dominant.try_normalize().unwrap_or(rot.z_axis);
+                    dir * (rule.capsule_length * 0.5).clamp(0.1, 6.0)
+                } else if dimensions[2] >= 0.4 && dimensions[2] >= 2. * dimensions[1] {
+                    dominant
+                } else {
+                    Vec3::ZERO
+                }
+            } else if dimensions[2] >= 0.4 && dimensions[2] >= 2. * dimensions[1] {
+                dominant
             } else {
                 Vec3::ZERO
             };
+            let housing_cutoff = emitter_rule
+                .filter(|r| r.housing_cutoff.is_finite() && r.housing_cutoff > 0.0)
+                .map_or(0.0, |r| r.housing_cutoff.clamp(0.01, 0.95));
             lamps.push(LocalLight {
                 draw: i,
                 center: world,
                 half_axis: axis,
                 bounds: [world - size, world + size],
                 intensity: tint * fade,
-                radius: RADIUS,
+                radius: light_radius,
+                housing_cutoff,
             });
         }
         if draws.is_empty() {
@@ -204,10 +251,16 @@ fn pack_grid(
         let pos = (lamp.center - origin.anchor.0).as_vec3();
         let tint = lamp.intensity;
         let address = base + i as u32 * 12;
-        data.extend(pos.extend(RADIUS * RADIUS).to_array().map(f32::to_bits));
+        let radius = lamp.radius.max(1.0);
+        data.extend(pos.extend(radius * radius).to_array().map(f32::to_bits));
         data.extend(tint.extend(1.).to_array().map(f32::to_bits));
-        data.extend(lamp.half_axis.extend(0.).to_array().map(f32::to_bits));
-        let margin = RADIUS + lamp.half_axis.abs();
+        data.extend(
+            lamp.half_axis
+                .extend(lamp.housing_cutoff)
+                .to_array()
+                .map(f32::to_bits),
+        );
+        let margin = radius + lamp.half_axis.abs();
         let lo = ((pos - margin) / 16.).floor().as_ivec3();
         let hi = ((pos + margin) / 16.).floor().as_ivec3();
         for x in lo.x..=hi.x {

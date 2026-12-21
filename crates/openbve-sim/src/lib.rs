@@ -11,6 +11,7 @@ mod inverter;
 mod score;
 mod service;
 pub mod traffic;
+pub mod windscreen;
 mod world;
 
 pub use dynamics::{Axle, Car, DriverMotion, Roll, Track};

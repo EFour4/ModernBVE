@@ -228,6 +228,14 @@ pub struct Atmosphere {
     pub headlight_high_beam: bool,
     /// Wiper clear arc freshness (`0.0..=1.0`, updated as wiper sweeps the windscreen).
     pub wiper_freshness: f32,
+    /// True when the camera is inside the player train's 3D cab view (enables windscreen raindrops).
+    pub in_3d_cab: bool,
+    /// Lateral cab sway acceleration/tilt in `-1.0..=1.0` for raindrop streak inertia.
+    pub cab_sway_x: f32,
+    /// Packed 32-sector (4 bits/sector) dynamic wiper clear mask (`0` = wiped clean, `15` = wet).
+    pub wiper_mask: [u32; 4],
+    /// True when `wiper_mask` carries live wiper-blade sweep state.
+    pub wiper_mask_active: bool,
 }
 
 impl Default for Atmosphere {
@@ -256,12 +264,16 @@ impl Default for Atmosphere {
             headlight_on: true,
             headlight_high_beam: false,
             wiper_freshness: 0.0,
+            in_3d_cab: false,
+            cab_sway_x: 0.0,
+            wiper_mask: [0u32; 4],
+            wiper_mask_active: false,
         }
     }
 }
 
 impl Atmosphere {
-    /// Pack Stage E parameters into lighting header words `44..72`.
+    /// Pack Stage E parameters into lighting header words `44..76`.
     pub(super) fn pack_header(&self, h: &mut [u32], camera: Camera) {
         let mut flags = 0u32;
         if self.look == LookStyle::Photorealistic {
@@ -287,6 +299,12 @@ impl Atmosphere {
         }
         if self.headlight_on {
             flags |= 1 << 7;
+        }
+        if self.in_3d_cab {
+            flags |= 1 << 8;
+        }
+        if self.wiper_mask_active {
+            flags |= 1 << 9;
         }
         h[44] = flags;
         h[45] = self.sky_cut.clamp(0.0, 1.0).to_bits();
@@ -329,6 +347,7 @@ impl Atmosphere {
         h[68] = self.wiper_position.clamp(0.0, 1.0).to_bits();
         h[69] = self.train_speed_mps.abs().to_bits();
         h[70] = self.wiper_freshness.clamp(0.0, 1.0).to_bits();
-        h[71] = 0;
+        h[71] = self.cab_sway_x.clamp(-1.0, 1.0).to_bits();
+        h[72..76].copy_from_slice(&self.wiper_mask);
     }
 }

@@ -160,6 +160,8 @@ pub enum Action {
     PointOfInterest,
     ToggleMute,
     ToggleConstantSpeed,
+    HeadlightToggle,
+    HeadlightBeam,
 }
 
 pub struct Engine<'a> {
@@ -558,6 +560,33 @@ impl<'a> Engine<'a> {
                     .train_mut(self.id)
                     .context("missing player train")?;
                 train.set_constant_speed(!train.constant_speed());
+            }
+            HeadlightToggle => {
+                let settings = &mut self.display.inspector().settings;
+                settings.headlight_on = !settings.headlight_on;
+                let msg = if !settings.headlight_on {
+                    "Headlights: Off"
+                } else if settings.headlight_high_beam {
+                    "Headlights: High Beam"
+                } else {
+                    "Headlights: Low Beam"
+                };
+                self.ui.notice = Some((self.ui.elapsed + 3.0, msg.into()));
+            }
+            HeadlightBeam => {
+                let settings = &mut self.display.inspector().settings;
+                if !settings.headlight_on {
+                    settings.headlight_on = true;
+                    settings.headlight_high_beam = false;
+                } else {
+                    settings.headlight_high_beam = !settings.headlight_high_beam;
+                }
+                let msg = if settings.headlight_high_beam {
+                    "Headlights: High Beam"
+                } else {
+                    "Headlights: Low Beam"
+                };
+                self.ui.notice = Some((self.ui.elapsed + 3.0, msg.into()));
             }
             LocoBrake(delta) => {
                 let train = self.world.train_mut(self.id).context("missing train")?;

@@ -37,6 +37,7 @@ pub struct Inputs<'a> {
     pub embedded_table: bool,
     pub(super) wiper_speed: u8,
     pub(super) glass: Option<&'a openbve_formats::cab::Glass>,
+    pub wiper_position_fallback: Option<f32>,
     pub weather: [i32; 2],
     pub track_darkness: f32,
     pub(super) overrides: [Option<ImageId>; 2],
@@ -177,7 +178,10 @@ impl ScriptHost for Inputs<'_> {
                     -1.
                 }
             }
-            WiperPosition => self.glass.map_or(0., |g| f64::from(g.position())),
+            WiperPosition => self.glass.map_or_else(
+                || f64::from(self.wiper_position_fallback.unwrap_or(0.0) * 100.0),
+                |g| f64::from(g.position()),
+            ),
             WiperState => f64::from(self.wiper_speed),
             _ => 0.,
         }
@@ -246,6 +250,7 @@ impl<'a> Inputs<'a> {
             table_paths: [None; 2],
             embedded_table: false,
             glass: None,
+            wiper_position_fallback: None,
             wiper_speed: view.wiper_speed,
             track_darkness: 0.,
             weather: weather(r, front_axle, view.ui.legacy_rain),

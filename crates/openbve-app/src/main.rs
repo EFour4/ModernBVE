@@ -38,6 +38,7 @@ mod desktop;
 mod engine;
 mod env_config;
 mod hardware;
+mod lighting_rules;
 mod safety;
 mod scene;
 mod sound;

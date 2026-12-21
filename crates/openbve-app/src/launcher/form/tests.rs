@@ -269,7 +269,7 @@ fn options_pages_round_trip_each_control_and_preserve_unrelated_scalars() -> Res
     );
     for code in ["en-US", "zh-HK", "zh-TW", "ja-JP"] {
         form.lang = pages::language(code)?;
-        for tab in 0..4 {
+        for tab in 0..5 {
             form.options_preview(tab);
             ui.begin([859, 661]);
             form.draw(&mut ui, 859, 661)?;

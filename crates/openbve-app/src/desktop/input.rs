@@ -107,6 +107,8 @@ fn digital(name: &str, single: bool, repeat: bool) -> Option<Command> {
         "MISC_AI" => Drive(Action::ToggleAi),
         "MISC_MUTE" => Drive(Action::ToggleMute),
         "DEVICE_CONSTSPEED" => Drive(Action::ToggleConstantSpeed),
+        "HEADLIGHT_TOGGLE" => Drive(Action::HeadlightToggle),
+        "HEADLIGHT_BEAM" => Drive(Action::HeadlightBeam),
         "TIMETABLE_TOGGLE" => Drive(Action::ToggleTimetable),
         "MISC_INTERFACE" => ToggleHud,
         "MISC_FULLSCREEN" => Command::Fullscreen,
@@ -458,10 +460,14 @@ impl Bindings {
         if self.config.is_none() {
             // Runtime passes the user configuration at window creation.
             // Standalone input tests always start from the shipped defaults.
-            self.config = openbve_formats::interface::Controls::read(
+            let mut loaded = openbve_formats::interface::Controls::read(
                 &crate::ui::asset().join("Controls/Default.controls"),
             )
             .ok();
+            if let Some(cfg) = loaded.as_mut() {
+                crate::ui::ensure_modern_control_defaults(cfg);
+            }
+            self.config = loaded;
         }
         let name = super::key_name(code);
         let mods = super::modifier_bits(self.modifiers);
@@ -544,6 +550,8 @@ impl Bindings {
                 (F12, 2, _) if !repeat => return Some(Command::CpuMode),
                 (F3, 2, Some(_)) if !repeat => return Some(Drive(Action::FlyBy)),
                 (F4, 1, Some((_, true))) => return Some(Drive(Action::Scroll(-46))),
+                (KeyL, 1, _) if !repeat => return Some(Drive(Action::HeadlightToggle)),
+                (KeyK, 1, _) if !repeat => return Some(Drive(Action::HeadlightBeam)),
                 _ => {}
             }
         }
@@ -1415,5 +1423,29 @@ mod tests {
         );
         assert_eq!(b.keyboard(KeyC, true, false), Some(Command::Clock));
         assert_eq!(b.keyboard(KeyF, true, false), Some(Command::Fullscreen));
+    }
+
+    #[test]
+    fn headlight_toggle_and_beam_do_not_conflict_with_blowers_k() {
+        let mut b = Bindings::default();
+        // Plain K remains BLOWERS (virtual key 27) in OpenBVE Default.controls.
+        assert_eq!(
+            b.keyboard(KeyK, true, false),
+            Some(Drive(Action::Key(27, true)))
+        );
+        assert_eq!(
+            b.keyboard(KeyK, false, false),
+            Some(Drive(Action::Key(27, false)))
+        );
+        // Shift+L toggles headlights, Shift+K switches Low/High beam cleanly.
+        b.modifiers = ModifiersState::SHIFT;
+        assert_eq!(
+            b.keyboard(KeyL, true, false),
+            Some(Drive(Action::HeadlightToggle))
+        );
+        assert_eq!(
+            b.keyboard(KeyK, true, false),
+            Some(Drive(Action::HeadlightBeam))
+        );
     }
 }
